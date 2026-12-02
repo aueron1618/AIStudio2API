@@ -9,7 +9,7 @@ AIStudio2API 使用 Go 调用 Google AI Studio 的 MakerSuite 私有协议，由
 | 场景 | 必需组件 | 说明 |
 | --- | --- | --- |
 | Release 运行 | `aistudio2api` | 默认 SpiderMonkey 生成链路不准备浏览器；浏览器登录、浏览器 Cookie 验证或选择 Camoufox 后端时才按需后台准备，无需安装编译器、Node.js 或 Playwright |
-| 源码运行 | Go 1.27.3+、CGO、C/C++ 编译器与 SpiderMonkey、libwebp 静态库；推荐 Node.js 24.15/npm 11（也支持 22.18+、24.11+ 或 26+） | SQLite、WAA 与 WebP 都依赖原生编译，不支持 `CGO_ENABLED=0`；Node.js 用 Vite+ 构建前端 |
+| 源码运行 | Go 1.27.4+、CGO、C/C++ 编译器与 SpiderMonkey、libwebp 静态库；推荐 Node.js 24.15/npm 11（也支持 22.18+、24.11+ 或 26+） | SQLite、WAA 与 WebP 都依赖原生编译，不支持 `CGO_ENABLED=0`；Node.js 用 Vite+ 构建前端 |
 | Windows Chrome 导入 | Windows amd64、稳定版 Chrome | Go 程序直接读取本机 Profile 的 OAuth/DBSC 材料 |
 
 Windows 用户解压发布包后双击 `aistudio2api.exe`。程序启动后自动打开管理页面，生成服务初始保持停止；账户登录、日志查看和生成服务启停均在该页面完成。
@@ -40,7 +40,7 @@ go run ./cmd/aistudio2api
 
 ### Windows 开发服务器
 
-以下命令在项目根目录执行，使用 Windows PowerShell 5.1+、Go 1.27.3+ 和 README 所述的 llvm-mingw / SpiderMonkey / libwebp 原生环境，推荐 Node.js 24.15 与 npm 11。命令行开发版不需要管理员权限、Wails CLI 或 WebView2。使用 `npm.cmd` 避免 `npm.ps1` 的执行策略限制，不修改系统执行策略。
+以下命令在项目根目录执行，使用 Windows PowerShell 5.1+、Go 1.27.4+ 和 README 所述的 llvm-mingw / SpiderMonkey / libwebp 原生环境，推荐 Node.js 24.15 与 npm 11。命令行开发版不需要管理员权限、Wails CLI 或 WebView2。使用 `npm.cmd` 避免 `npm.ps1` 的执行策略限制，不修改系统执行策略。
 
 本节不依赖私人的 `dev.bat`、`dev.ps1` 或 `vite.local.config.ts`，这些文件不属于发行包。保留这些脚本的本地环境也必须配置 CGO 与原生库；旧脚本若强制 `CGO_ENABLED=0`，不能用于当前源码。
 
@@ -482,7 +482,10 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `MODEL_MAPPING` | 逗号分隔，每项以最后一个 `:` 分成别名与模型 ID；保存后用于新请求与模型列表 | 空 |
 | `MODEL_CHANNELS` | 逗号分隔，每项以最后一个 `:` 分成模型 ID 与通道 `playground` 或 `build`；保存后立即生效 | 空 |
 | `MODEL_ACCOUNTS` | 逗号分隔，每项以最后一个 `:` 分成模型 ID 与以 `\|` 分隔的账户 ID，该模型的自动选号只在这些账户中进行并与 `API_KEY_ACCOUNTS` 取交集，指定账户与绑定文件的请求不受限，未列出的模型可用全部账户；保存后立即生效 | 空 |
+| `HIDE_MODELS` | 逗号分隔的模型 ID；公开目录和请求都限制这些模型及映射到它们的别名，管理端目录照常列出；保存后立即生效 | 空 |
+| `GENERATE_CONTENT_ACCOUNTS` | 逗号分隔的账户 ID；仅对已迁移到后台任务接口的模型改用 `GenerateContent`，不改变 Agent 的路由；保存后立即生效 | 空 |
 | `BUILD_NATIVE_NONSTREAM` | 自动路由的非流式请求优先 Build 原生单次调用；固定 URL 优先 | `true` |
+| `BUILD_CHAT_MODELS` | 关闭时公开 API 不列出或接受 `-build` 对话模型，不改变固定 Build 入口的通道路由；保存后立即生效 | `true` |
 | `NONSTREAM_KEEPALIVE` | 非流式请求等待结果期间每 10 秒写出一个换行 | `true` |
 | `FAKE_STREAM` | 流式请求按非流式取得完整结果后再以流式输出 | `false` |
 | `YOUTUBE_LINKS` | 用户消息文本中的 YouTube 链接作为视频外部媒体发送 | `false` |
@@ -495,6 +498,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `AUTO_CONTINUATION` | Playground 分轮自动续写；关闭时不再发下一轮，管理页保存立即生效，包括尚未触发下一轮的在途请求；与输入前缀改写独立 | `true` |
 | `CONTINUATION_PROMPT` | 改写时与末尾 assistant 正文一起写入系统指令的续写提示词；键存在且为空时末尾 assistant 正文作为最后一轮 user；保存后用于新请求 | 内置英文续写句 |
 | `THINKING_GUARD` | 独立思考引导，仅作用于支持思考的文本生成，强度至多 `low`、预算至多 1024 token，不抬高更低设置，非文本请求不变；保存后用于新请求 | `false` |
+| `SILLYTAVERN_API_KEYS` | 指定 `THINKING_GUARD` 与 `USER_MESSAGE_REWRITE` 生效的已配置 API key；以逗号分隔，未指定有效 key 时作用于所有请求 | 空 |
 | `USER_MESSAGE_REWRITE` | 仅改写 user 消息文本中的中文，不改 tools、assistant 或非文本内容；`off`、`traditional`、`martian`，并追加默认简体中文回复指令；保存后用于新请求 | `off` |
 | `FIRST_EVENT_HEDGE` | 首字超时备用请求：`off`、`auto`（各模型与通道近 24 小时原请求首字等待的 p95）或正整数秒 | `off` |
 | `FIRST_EVENT_HEDGE_MODELS` | 发起备用请求的模型 ID，逗号分隔；仍受空闲 Worker 和单账户并发预算约束 | `gemini-4-argon` |

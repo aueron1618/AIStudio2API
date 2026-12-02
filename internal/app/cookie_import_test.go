@@ -104,8 +104,9 @@ func newAccountTestAdmin(t *testing.T) *runtimeAdmin {
 	t.Cleanup(func() { _ = workers.Close() })
 	service := &trackedService{
 		lifecycle: t.Context(), catalog: &cookieCatalogStub{pool: pool}, pool: pool, requests: registry,
-		workers: workers, timeout: time.Second, modelRetries: make(map[string]struct{}),
+		workers: workers, modelRetries: make(map[string]struct{}),
 	}
+	service.timeout.Store(int64(time.Second))
 	admin := &runtimeAdmin{
 		lifecycle: t.Context(), config: config.Default(), pool: pool, workers: workers, service: service,
 		store: aistudio.NewAccountStore(t.TempDir()), requests: registry,
@@ -203,8 +204,9 @@ func TestAdminCookieImportPublishAndRollback(t *testing.T) {
 			catalog := &cookieCatalogStub{pool: pool}
 			service := &trackedService{
 				lifecycle: ctx, catalog: catalog, pool: pool, requests: registry,
-				workers: workers, timeout: time.Second, modelRetries: make(map[string]struct{}),
+				workers: workers, modelRetries: make(map[string]struct{}),
 			}
+			service.timeout.Store(int64(time.Second))
 			admin := &runtimeAdmin{pool: pool, store: aistudio.NewAccountStore(root), login: driver,
 				requests: registry, workers: workers, service: service,
 				checkAccess:        func(context.Context, *aistudio.StorageState, string, int) error { return nil },

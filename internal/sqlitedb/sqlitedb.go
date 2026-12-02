@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/mattn/go-sqlite3"
@@ -36,8 +37,9 @@ func Open(path string, schema string, statements int) (*sql.DB, error) {
 	return OpenWithMigration(path, schema, statements, nil)
 }
 
-// OpenWithMigration migrates legacy data in the same transaction as schema cleanup.
-func OpenWithMigration(path string, schema string, statements int, migrate func(*sql.Tx) error) (*sql.DB, error) {
+// OpenWithMigration runs migrate after creating the new schema and before dropping obsolete objects.
+// Tables listed in derived are recreated when their definitions change; migrate can repopulate them in the same transaction.
+func OpenWithMigration(path string, schema string, statements int, migrate func(*sql.Tx) error, derived ...string) (*sql.DB, error) {
 	db, err := sql.Open(driverName, fmt.Sprintf("file:%s?_stmt_cache_size=%d", filepath.ToSlash(path), statements))
 	if err != nil {
 		return nil, err
@@ -45,7 +47,7 @@ func OpenWithMigration(path string, schema string, statements int, migrate func(
 	if err := useIncrementalVacuum(db); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
-	if err := applySchema(db, schema, migrate); err != nil {
+	if err := applySchema(db, schema, migrate, derived); err != nil {
 		return nil, errors.Join(fmt.Errorf("同步表结构: %w", err), db.Close())
 	}
 	return db, nil
@@ -75,8 +77,7 @@ func useIncrementalVacuum(db *sql.DB) error {
 	return nil
 }
 
-// applySchema 为已有表补上 schema 定义而缺少的列，执行 schema，再删除 schema 没有定义的表、索引、视图与触发器
-func applySchema(db *sql.DB, schema string, migrate func(*sql.Tx) error) (err error) {
+func applySchema(db *sql.DB, schema string, migrate func(*sql.Tx) error, derived []string) (err error) {
 	defined, err := sql.Open(driverName, ":memory:")
 	if err != nil {
 		return err
@@ -99,17 +100,21 @@ func applySchema(db *sql.DB, schema string, migrate func(*sql.Tx) error) (err er
 			err = errors.Join(err, tx.Rollback())
 		}
 	}()
-	if migrate != nil {
-		if err = migrate(tx); err != nil {
-			return err
-		}
-	}
 	have, err := schemaObjects(tx)
 	if err != nil {
 		return err
 	}
-	for name, kind := range want {
-		if kind == "table" && have[name] == "table" {
+	for name, object := range want {
+		current := have[name]
+		if current.kind != object.kind {
+			continue
+		}
+		switch {
+		case current.definition != object.definition && (object.kind == "index" || object.kind == "table" && slices.Contains(derived, name)):
+			if _, err := tx.Exec(`DROP ` + strings.ToUpper(object.kind) + ` IF EXISTS ` + quoteIdentifier(name)); err != nil {
+				return err
+			}
+		case object.kind == "table":
 			if err := addMissingColumns(defined, tx, name); err != nil {
 				return err
 			}
@@ -118,9 +123,14 @@ func applySchema(db *sql.DB, schema string, migrate func(*sql.Tx) error) (err er
 	if _, err := tx.Exec(schema); err != nil {
 		return err
 	}
-	for name, kind := range have {
+	if migrate != nil {
+		if err := migrate(tx); err != nil {
+			return err
+		}
+	}
+	for name, object := range have {
 		if _, ok := want[name]; !ok {
-			if _, err := tx.Exec(`DROP ` + strings.ToUpper(kind) + ` IF EXISTS ` + quoteIdentifier(name)); err != nil {
+			if _, err := tx.Exec(`DROP ` + strings.ToUpper(object.kind) + ` IF EXISTS ` + quoteIdentifier(name)); err != nil {
 				return err
 			}
 		}
@@ -133,20 +143,25 @@ type schemaDatabase interface {
 	Exec(string, ...any) (sql.Result, error)
 }
 
-// schemaObjects 返回库中除 SQLite 内部对象外的表、索引、视图与触发器的名称与类型
-func schemaObjects(db schemaDatabase) (map[string]string, error) {
-	rows, err := db.Query(`SELECT name, type FROM sqlite_master WHERE type IN ('table', 'index', 'view', 'trigger') AND name NOT LIKE 'sqlite_%'`)
+type schemaObject struct {
+	kind, definition string
+}
+
+// schemaObjects reads the names and definitions of non-internal tables, indexes, views, and triggers.
+func schemaObjects(db schemaDatabase) (map[string]schemaObject, error) {
+	rows, err := db.Query(`SELECT name, type, COALESCE(sql, '') FROM sqlite_master WHERE type IN ('table', 'index', 'view', 'trigger') AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	objects := make(map[string]string)
+	objects := make(map[string]schemaObject)
 	for rows.Next() {
-		var name, kind string
-		if err := rows.Scan(&name, &kind); err != nil {
+		var name string
+		var object schemaObject
+		if err := rows.Scan(&name, &object.kind, &object.definition); err != nil {
 			return nil, err
 		}
-		objects[name] = kind
+		objects[name] = object
 	}
 	return objects, rows.Err()
 }

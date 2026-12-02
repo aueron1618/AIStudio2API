@@ -30,8 +30,17 @@ func readTestEnv(t *testing.T, path string) string {
 	return string(data)
 }
 
-// TestSaveWritesOnlyChangedKeys 核对保存只写与默认值不同的键，未写的键取当前默认值
+// TestSaveWritesOnlyChangedKeys 核对首次加载缺少 .env 时不创建文件，保存只写入与默认值不同的键，未写的键取当前默认值
 func TestSaveWritesOnlyChangedKeys(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), ".env")
+	fresh, err := Load(missing)
+	if err != nil || fresh.WAABackend != WAABackendSpiderMonkey {
+		t.Fatalf("fresh = %+v, err = %v", fresh, err)
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatalf("加载不存在的 .env 创建了文件: %v", err)
+	}
+
 	path := writeTestEnv(t, "")
 	cfg := Default()
 	cfg.RoutingStrategy = "fill-first"
@@ -49,13 +58,14 @@ func TestSaveWritesOnlyChangedKeys(t *testing.T) {
 
 // TestLoadInvalidValueUsesDefault 核对取值无效的项按默认值加载并记录键与原值
 func TestLoadInvalidValueUsesDefault(t *testing.T) {
-	path := writeTestEnv(t, "ROUTING_STRATEGY=fill-first\nWAA_BACKEND=unknown\nPER_ACCOUNT_CONCURRENCY=abc\nWARM_WORKER_LIMIT=20\n")
+	path := writeTestEnv(t, "ROUTING_STRATEGY=fill-first\nMEDIA_OUTPUT=file\nWAA_BACKEND=unknown\nPER_ACCOUNT_CONCURRENCY=abc\nWARM_WORKER_LIMIT=20\n")
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.WAABackend != WAABackendSpiderMonkey || cfg.PerAccountConcurrency != defaultAccountConcurrency ||
-		cfg.WarmWorkerLimit != defaultWarmWorkerLimit || cfg.MaxActiveWorkers != defaultMaxActiveWorkers || cfg.RoutingStrategy != "fill-first" {
+	if cfg.MediaOutput != MediaOutputInline || cfg.PerAccountConcurrency != defaultAccountConcurrency ||
+		cfg.WarmWorkerLimit != defaultWarmWorkerLimit || cfg.MaxActiveWorkers != defaultMaxActiveWorkers ||
+		cfg.WAABackend != WAABackendSpiderMonkey || cfg.RoutingStrategy != "fill-first" {
 		t.Fatalf("cfg = %+v", cfg)
 	}
 	var keys []string
@@ -63,7 +73,7 @@ func TestLoadInvalidValueUsesDefault(t *testing.T) {
 		keys = append(keys, item.Key+"="+item.Value)
 	}
 	slices.Sort(keys)
-	if !slices.Equal(keys, []string{"PER_ACCOUNT_CONCURRENCY=abc", "WAA_BACKEND=unknown", "WARM_WORKER_LIMIT=20"}) {
+	if !slices.Equal(keys, []string{"MEDIA_OUTPUT=file", "PER_ACCOUNT_CONCURRENCY=abc", "WAA_BACKEND=unknown", "WARM_WORKER_LIMIT=20"}) {
 		t.Fatalf("invalid = %v", keys)
 	}
 }
@@ -91,6 +101,35 @@ func TestEnvironmentKeepsSavedFile(t *testing.T) {
 	}
 	if got := readTestEnv(t, path); got != "ROUTING_STRATEGY=fill-first\nREQUEST_BODY_LOG=true\n" {
 		t.Fatalf(".env = %q", got)
+	}
+}
+
+func TestModelAndSillyTavernSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
+	cfg := Default()
+	if !cfg.BuildChatModels || cfg.HideModels != "" || cfg.GenerateContentAccounts != "" || cfg.SillyTavernAPIKeys != "" {
+		t.Fatal("unexpected defaults for model visibility, account routes or key scoping")
+	}
+	cfg.BuildChatModels = false
+	cfg.HideModels = "models/gemini-a, gemini-b"
+	cfg.GenerateContentAccounts = "a@example.com, , a@example.com, b@example.com"
+	cfg.ProxyAPIKey = "sk-a, sk-b"
+	cfg.SillyTavernAPIKeys = "sk-unused, sk-b"
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil || !reflect.DeepEqual(loaded, cfg) {
+		t.Fatal("new settings did not round trip", err)
+	}
+	if got := AccountList(loaded.GenerateContentAccounts); !slices.Equal(got, []string{"a@example.com", "b@example.com"}) {
+		t.Fatalf("accounts = %v", got)
+	}
+	if got := ScopedAPIKeys(loaded.SillyTavernAPIKeys, loaded.ProxyAPIKey); !slices.Equal(got, []string{"sk-b"}) {
+		t.Fatalf("scoped API keys = %v", got)
+	}
+	if got := ScopedAPIKeys(loaded.SillyTavernAPIKeys, "sk-a"); len(got) != 0 {
+		t.Fatalf("unknown API keys matched: %v", got)
 	}
 }
 
@@ -301,6 +340,8 @@ func TestLocalAndNewKeysKeepEnvironmentAndSavedValues(t *testing.T) {
 		"WARM_WORKER_LIMIT": "2", "MAX_ACTIVE_WORKERS": "4", "WARM_STARTUP_CONCURRENCY": "3", "PER_ACCOUNT_CONCURRENCY": "2",
 		"UPSTREAM_CHANNELS": "build", "WAA_BACKEND": WAABackendCamoufox, "FIRST_EVENT_HEDGE": FirstEventHedgeOff,
 		"FIRST_EVENT_HEDGE_MODELS": "file-model", "API_KEY_ACCOUNTS": "file-key:a@example.com",
+		"HIDE_MODELS": "file-hidden", "BUILD_CHAT_MODELS": "false",
+		"GENERATE_CONTENT_ACCOUNTS": "a@example.com", "SILLYTAVERN_API_KEYS": "file-key",
 	}
 	environment := map[string]string{
 		"STRIP_THOUGHT_SIGNATURES": "false",
@@ -308,6 +349,8 @@ func TestLocalAndNewKeysKeepEnvironmentAndSavedValues(t *testing.T) {
 		"WARM_WORKER_LIMIT": "0", "MAX_ACTIVE_WORKERS": "1", "WARM_STARTUP_CONCURRENCY": "1", "PER_ACCOUNT_CONCURRENCY": "1",
 		"UPSTREAM_CHANNELS": "playground,build", "WAA_BACKEND": "go", "FIRST_EVENT_HEDGE": FirstEventHedgeAuto,
 		"FIRST_EVENT_HEDGE_MODELS": "env-model", "API_KEY_ACCOUNTS": "env-key:b@example.com",
+		"HIDE_MODELS": "env-hidden", "BUILD_CHAT_MODELS": "true",
+		"GENERATE_CONTENT_ACCOUNTS": "b@example.com", "SILLYTAVERN_API_KEYS": "env-key",
 	}
 	path := writeTestEnv(t, "")
 	if err := writeEnv(path, file); err != nil {

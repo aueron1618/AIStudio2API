@@ -13,7 +13,8 @@ func (s *server) models(ctx context.Context) ([]aistudio.Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.antiTruncationModels(aistudio.FilterModelsByChannel(models, aistudio.ChannelFromContext(ctx))), nil
+	models = s.antiTruncationModels(aistudio.FilterModelsByChannel(models, aistudio.ChannelFromContext(ctx)))
+	return s.filterPublicModels(models, false), nil
 }
 
 func channelMiddleware(channel aistudio.Channel, next http.Handler) http.Handler {

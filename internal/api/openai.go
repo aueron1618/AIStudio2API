@@ -259,7 +259,11 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	generateRequest = s.prepareSearch(generateRequest)
+	generateRequest, err = s.prepareSearch(generateRequest)
+	if err != nil {
+		writeOpenAIRequestError(w, err)
+		return
+	}
 	generateRequest.Unary = !request.Stream || s.responseModes().FakeStream
 	media := s.mediaOutputFor(r)
 	if !request.Stream {

@@ -116,6 +116,48 @@ func TestAntiTruncationModelLists(t *testing.T) {
 	}
 }
 
+func TestPublicModelVisibilityRejectsVirtualAliases(t *testing.T) {
+	service := &antiTruncationTestService{models: []aistudio.Model{
+		{ID: "test", Methods: []string{"generateContent"}, Channels: []string{"build", "playground"},
+			Capabilities:      map[string]bool{"chat_model": true, "google_search": true},
+			CapabilityOptions: map[string][]string{"aliases": {"hidden-provider-alias", "visible-provider-alias"}}},
+	}}
+	service.generate = func(_ context.Context, request aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
+		t.Fatalf("hidden model reached generation: %s", request.Model)
+		return nil, nil
+	}
+	handler := NewHandler(service, Config{
+		AntiTruncation: func() bool { return true },
+		ModelUnavailable: func(id string) error {
+			if id == "test-search" || id == "hidden-provider-alias" {
+				return aistudio.ErrModelNotFound
+			}
+			return nil
+		},
+	})
+	for _, prefix := range []string{"/v1/models", "/build/v1/models", "/v1beta/models"} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, prefix, nil))
+		if body := w.Body.String(); w.Code != http.StatusOK || strings.Contains(body, "test-search") ||
+			strings.Contains(body, "hidden-provider-alias") || !strings.Contains(body, antiTruncationModelPrefix+"test") || !strings.Contains(body, "visible-provider-alias") {
+			t.Fatalf("unexpected public catalog at %s: status=%d, body=%s", prefix, w.Code, body)
+		}
+		w = httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, prefix+"/"+url.PathEscape(antiTruncationModelPrefix+"test-search"), nil))
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("hidden alias was returned by %s: status=%d, body=%s", prefix, w.Code, w.Body)
+		}
+	}
+	for _, protocol := range []string{"chat", "messages", "responses", "gemini", "interactions"} {
+		path, body := antiTruncationProtocolRequest(protocol, antiTruncationModelPrefix+"test-search", false)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("hidden alias was accepted by %s: status=%d, body=%s", protocol, w.Code, w.Body)
+		}
+	}
+}
+
 func antiTruncationProtocolRequest(protocol, model string, stream bool) (string, string) {
 	switch protocol {
 	case "chat":

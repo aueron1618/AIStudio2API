@@ -20,6 +20,7 @@ func TestOpenAppliesSchema(t *testing.T) {
 	if _, err := old.Exec(`CREATE TABLE items (id TEXT PRIMARY KEY, name TEXT NOT NULL);
 INSERT INTO items VALUES ('a', 'first'), ('b', 'second');
 CREATE INDEX items_name_legacy ON items(name);
+CREATE INDEX items_size ON items(name);
 CREATE TABLE legacy (data BLOB);
 INSERT INTO legacy SELECT zeroblob(4096) FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 256) SELECT i FROM n);`); err != nil {
 		t.Fatal(err)
@@ -39,12 +40,16 @@ CREATE INDEX IF NOT EXISTS items_size ON items(size);`
 		t.Fatal(err)
 	}
 	names := make([]string, 0, len(objects))
-	for name, kind := range objects {
-		names = append(names, kind+":"+name)
+	for name, object := range objects {
+		names = append(names, object.kind+":"+name)
 	}
 	slices.Sort(names)
 	if strings.Join(names, ",") != "index:items_size,table:items" {
 		t.Fatalf("表结构对象 = %v", names)
+	}
+	var indexedColumn string
+	if err := db.QueryRow(`SELECT name FROM pragma_index_info('items_size')`).Scan(&indexedColumn); err != nil || indexedColumn != "size" {
+		t.Fatalf("index used column %q, err=%v", indexedColumn, err)
 	}
 	var sizes string
 	if err := db.QueryRow(`SELECT group_concat(id || '=' || size, ',') FROM (SELECT id, size FROM items ORDER BY id)`).Scan(&sizes); err != nil || sizes != "a=0,b=0" {
@@ -71,26 +76,27 @@ func TestMigrationAndSchemaCleanupAreAtomic(t *testing.T) {
 				t.Fatal(err)
 			}
 			if _, err := old.Exec(`CREATE TABLE states (seq INTEGER PRIMARY KEY, id TEXT UNIQUE, data BLOB);
-INSERT INTO states VALUES (7, 'fixture', X'010203');`); err != nil {
+INSERT INTO states VALUES (7, 'fixture', X'010203');
+CREATE TABLE totals (row_count INTEGER);
+INSERT INTO totals VALUES (100);`); err != nil {
 				t.Fatal(err)
 			}
 			if err := old.Close(); err != nil {
 				t.Fatal(err)
 			}
-			const schema = `CREATE TABLE IF NOT EXISTS nodes (seq INTEGER PRIMARY KEY, id TEXT UNIQUE, data BLOB)`
+			const schema = `CREATE TABLE IF NOT EXISTS nodes (seq INTEGER PRIMARY KEY, id TEXT UNIQUE, data BLOB);
+CREATE TABLE IF NOT EXISTS totals (api_key TEXT PRIMARY KEY, row_count INTEGER NOT NULL) WITHOUT ROWID;`
 			sentinel := errors.New("migration failed")
 			db, err := OpenWithMigration(path, schema, 0, func(tx *sql.Tx) error {
-				if _, err := tx.Exec(schema); err != nil {
-					return err
-				}
-				if _, err := tx.Exec(`INSERT INTO nodes SELECT seq, id, data FROM states`); err != nil {
+				if _, err := tx.Exec(`INSERT INTO nodes SELECT seq, id, data FROM states;
+INSERT INTO totals SELECT '', COUNT(*) FROM nodes;`); err != nil {
 					return err
 				}
 				if fail {
 					return sentinel
 				}
 				return nil
-			})
+			}, "totals")
 			if fail {
 				if !errors.Is(err, sentinel) || db != nil {
 					t.Fatalf("failed migration returned %v, %v", db, err)
@@ -109,13 +115,21 @@ INSERT INTO states VALUES (7, 'fixture', X'010203');`); err != nil {
 			if fail {
 				want, absent = absent, want
 			}
-			if objects[want] != "table" || objects[absent] != "" {
+			if objects[want].kind != "table" || objects[absent].kind != "" {
 				t.Fatalf("migration left partial schema: %v", objects)
 			}
 			var seq int
 			var data string
 			if err := db.QueryRow(`SELECT seq, hex(data) FROM `+want+` WHERE id = 'fixture'`).Scan(&seq, &data); err != nil || seq != 7 || data != "010203" {
 				t.Fatalf("migration changed ordering or payload: %d, %q, %v", seq, data, err)
+			}
+			wantTotal := 1
+			if fail {
+				wantTotal = 100
+			}
+			var total int
+			if err := db.QueryRow(`SELECT row_count FROM totals`).Scan(&total); err != nil || total != wantTotal {
+				t.Fatalf("migration left partial aggregate: %d, %v", total, err)
 			}
 		})
 	}

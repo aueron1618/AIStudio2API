@@ -62,6 +62,7 @@ type accessLogMetadata struct {
 	proof           ProofTiming
 	attempts        []RequestAttempt
 	authorized      bool
+	apiKey          string
 }
 
 type accessLogResponseWriter struct {
@@ -120,6 +121,7 @@ func (metadata *accessLogMetadata) start(force bool) {
 		MaxOutputTokens: metadata.maxOutputTokens, Generation: metadata.generation, RequestID: metadata.requestID,
 		InputMessages: metadata.inputMessages, InputTextChars: metadata.inputTextChars,
 		InputMedia: metadata.inputMedia, InputMediaBytes: metadata.inputMediaBytes, InputFiles: metadata.inputFiles,
+		Authorized: metadata.authorized, APIKey: metadata.apiKey,
 	}
 	metadata.mu.Unlock()
 	if admin != nil {
@@ -145,7 +147,7 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 		RequestID: metadata.requestID, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
 		RequestedModel: metadata.requestedModel, ResponseModel: metadata.responseModel,
 		FinishReason: metadata.finishReason, Error: metadata.err, Canceled: metadata.canceled, Generation: metadata.generation,
-		Attempts: slices.Clone(metadata.attempts), Authorized: metadata.authorized,
+		Attempts: slices.Clone(metadata.attempts), Authorized: metadata.authorized, APIKey: metadata.apiKey,
 	}
 }
 
@@ -176,13 +178,24 @@ func DetachAccessLog(ctx context.Context) {
 	}
 }
 
-// markAccessLogAuthorized 标记请求已通过公开 API key 校验
-func markAccessLogAuthorized(ctx context.Context) {
+// markAccessLogAuthorized 标记请求已通过公开 API key 校验，apiKey 是所用 key 的标识，没有配置 key 时为空
+func markAccessLogAuthorized(ctx context.Context, apiKey string) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
 		metadata.authorized = true
+		metadata.apiKey = apiKey
 		metadata.mu.Unlock()
 	}
+}
+
+// accessLogAPIKey 返回请求已记下的 API key 标识
+func accessLogAPIKey(ctx context.Context) string {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		defer metadata.mu.Unlock()
+		return metadata.apiKey
+	}
+	return ""
 }
 
 // AddAccessLogAttempt 追加一次未成功的上游尝试
@@ -550,25 +563,15 @@ func loopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// browserOriginMiddleware 在未配置 API key 时拒绝外部网页与 null 来源的浏览器请求
-func browserOriginMiddleware(requiredKey string, next http.Handler) http.Handler {
-	if len(apiKeys(requiredKey)) != 0 {
-		return next
+// publicBrowserOriginAllowed rejects external web origins when no API key is configured.
+func publicBrowserOriginAllowed(r *http.Request) bool {
+	originValue := strings.TrimSpace(r.Header.Get("Origin"))
+	if originValue == "" {
+		return true
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		originValue := strings.TrimSpace(r.Header.Get("Origin"))
-		if originValue == "" {
-			next.ServeHTTP(w, r)
-			return
-		}
-		origin, err := url.Parse(originValue)
-		webOrigin := err != nil || originValue == "null" || origin.Scheme == "http" || origin.Scheme == "https"
-		if webOrigin && (err != nil || !loopbackHost(origin.Host)) {
-			writeAuthError(w, r)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+	origin, err := url.Parse(originValue)
+	webOrigin := err != nil || originValue == "null" || origin.Scheme == "http" || origin.Scheme == "https"
+	return !webOrigin || err == nil && loopbackHost(origin.Host)
 }
 
 // maxPublicBodyBytes 为公开接口请求体上限，可容纳 Base64 编码后的最大文件
@@ -643,27 +646,39 @@ func sameOriginMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// apiKeyMiddleware uses one snapshot for admission, account scope, and the masked log label.
 func apiKeyMiddleware(config Config, next http.Handler) http.Handler {
-	wrap := func(keys string, accounts map[string][]string) http.Handler {
-		return browserOriginMiddleware(keys, authMiddleware(keys, apiKeyContextMiddleware(keys, accounts, next)))
-	}
-	if config.APIKeys == nil {
-		return wrap(config.APIKey, nil)
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		keys, accounts := config.APIKeys()
-		wrap(keys, accounts).ServeHTTP(w, r)
-	})
-}
-
-func authMiddleware(configuredKeys string, next http.Handler) http.Handler {
-	keys := apiKeys(configuredKeys)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if len(keys) > 0 && !checkAPIKeyMatches(r, keys) {
-			writeAuthError(w, r)
-			return
+		configuredKeys := config.APIKey
+		var accounts map[string][]string
+		if config.APIKeys != nil {
+			configuredKeys, accounts = config.APIKeys()
 		}
-		markAccessLogAuthorized(r.Context())
+		keys := apiKeys(configuredKeys)
+		label := ""
+		if len(keys) == 0 {
+			if !publicBrowserOriginAllowed(r) {
+				writeAuthError(w, r)
+				return
+			}
+		} else {
+			key, ok := matchedAPIKey(r, keys)
+			if !ok {
+				writeAuthError(w, r)
+				return
+			}
+			label = apiKeyLabel(key)
+			ctx := aistudio.ContextWithAPIKey(r.Context(), key)
+			if scope, bound := accounts[key]; bound {
+				ctx = aistudio.ContextWithAccountScope(ctx, scope)
+			}
+			if r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens" {
+				// Derive the cipher from the admitted configuration without retaining the full key list.
+				ctx = context.WithValue(ctx, anthropicCipherContextKey{}, anthropicSearchCipher(configuredKeys))
+			}
+			r = r.WithContext(ctx)
+		}
+		markAccessLogAuthorized(r.Context(), label)
 		next.ServeHTTP(w, r)
 	})
 }
@@ -678,31 +693,6 @@ func accountContextMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if accountID := requestedAccount(r); accountID != "" {
 			r = r.WithContext(aistudio.ContextWithAccount(r.Context(), accountID))
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-// apiKeyContextMiddleware 把请求所用的已配置 API key 放进请求上下文，供账户池按 key 绑定的账户选号
-func apiKeyContextMiddleware(configuredKeys string, accounts map[string][]string, next http.Handler) http.Handler {
-	keys := apiKeys(configuredKeys)
-	if len(keys) == 0 {
-		return next
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		for _, candidate := range apiKeyCandidates(r) {
-			if candidate != "" && slices.Contains(keys, candidate) {
-				ctx := aistudio.ContextWithAPIKey(r.Context(), candidate)
-				if r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens" {
-					// Bind search history to the admission snapshot without propagating the full key list.
-					ctx = context.WithValue(ctx, anthropicCipherContextKey{}, anthropicSearchCipher(configuredKeys))
-				}
-				if scope, bound := accounts[candidate]; bound {
-					ctx = aistudio.ContextWithAccountScope(ctx, scope)
-				}
-				r = r.WithContext(ctx)
-				break
-			}
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -733,19 +723,25 @@ func apiKeyCandidates(r *http.Request) []string {
 	return candidates
 }
 
-// checkAPIKeyMatches 判断请求头或 URL 中任一 API key 是否与配置的某个 key 相同
-func checkAPIKeyMatches(r *http.Request, keys []string) bool {
+// matchedAPIKey 返回请求头或 URL 中与配置相同的第一个 API key
+func matchedAPIKey(r *http.Request, keys []string) (string, bool) {
 	for _, cand := range apiKeyCandidates(r) {
 		if cand == "" {
 			continue
 		}
 		for _, key := range keys {
 			if subtle.ConstantTimeCompare([]byte(cand), []byte(key)) == 1 {
-				return true
+				return key, true
 			}
 		}
 	}
-	return false
+	return "", false
+}
+
+// apiKeyLabel 返回请求记录中 API key 的标识：圆点加 key 的末 4 个字符，不足 8 个字符的 key 只取后一半；末几位相同的 key 为同一个标识
+func apiKeyLabel(key string) string {
+	runes := []rune(key)
+	return "••••" + string(runes[len(runes)-min(4, len(runes)/2):])
 }
 
 // bearerToken 返回 Authorization Bearer 凭据

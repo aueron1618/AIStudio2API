@@ -139,16 +139,18 @@ type goWAARuntime struct {
 	// storage 是页面写入、随账户保存的 localStorage 项
 	storage *pageStorage
 	// startupDone 在页面启动请求全部返回后关闭；preferencesReady 在其中 GetUserPreferences 返回、preferences 记下响应正文后关闭；tokenReady 在第二个 GenerateAccessToken 返回、accessToken 记下 Drive access token 与取得时刻 tokenAt 后关闭；cookieBarDone 在本次启动的 2a.json 请求结束后关闭
-	startupDone      chan struct{}
-	preferencesReady chan struct{}
-	tokenReady       chan struct{}
-	cookieBarOnce    sync.Once
-	cookieBarDone    chan struct{}
-	preferences      []byte
-	accessToken      string
-	tokenAt          time.Time
-	// mediaAcknowledged 表示页面已确认首次上传素材提示，skippedInserts 是空闲不够而没有做、尚未计入取 proof 跳过步数的插入附件操作步数
+	startupDone       chan struct{}
+	preferencesReady  chan struct{}
+	tokenReady        chan struct{}
+	cookieBarOnce     sync.Once
+	cookieBarDone     chan struct{}
+	preferences       []byte
+	accessToken       string
+	tokenAt           time.Time
+	driveAccessDenied bool // Published with tokenReady, only for a confirmed Drive grant denial.
+	// mediaAcknowledged 表示页面已确认首次上传素材提示，appFolderCalled 表示本页已按官网 shareReplay(1) 发出过 GetAppFolder，skippedInserts 是空闲不够而没有做、尚未计入取 proof 跳过步数的插入附件操作步数
 	mediaAcknowledged atomic.Bool
+	appFolderCalled   atomic.Bool
 	skippedInserts    atomic.Int64
 	// attachedFiles 是页面上传后显示在输入框中、尚未随 GenerateContent 发出的附件，键为 Drive 文件 ID，值为读取它的 pageDrive
 	attachedFiles sync.Map
@@ -379,6 +381,7 @@ func (runtime *goWAARuntime) Reload(ctx context.Context) (workerRuntime, error) 
 	}
 	next.windowID = runtime.windowID
 	next.previous = runtime
+	next.storage = runtime.storage
 	if err := next.open(ctx, fingerprint); err != nil {
 		return nil, err
 	}
@@ -413,10 +416,12 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 			runtime.profile.LocalStorage[item.Name] = item.Value
 		}
 	}
-	if runtime.storage, err = loadPageStorage(options.StorageStatePath); err != nil {
-		return err
+	if runtime.storage == nil {
+		if runtime.storage, err = loadPageStorage(options.StorageStatePath); err != nil {
+			return err
+		}
 	}
-	maps.Copy(runtime.profile.LocalStorage, runtime.storage.items)
+	maps.Copy(runtime.profile.LocalStorage, runtime.storage.snapshot())
 	appVersion, _ := fingerprint["navigator.appVersion"].(string)
 	platform, _ := fingerprint["navigator.platform"].(string)
 	runtime.clientDetails = clientDetails(appVersion, platform, runtime.userAgent)
@@ -465,7 +470,7 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 			return err
 		}
 	}
-	runtime.loadPageIcons(ctx, document)
+	runtime.loadPageIcons(document)
 	runtime.schedule(0, runtime.authWarmup)
 	visitID, err := newVisitID()
 	if err != nil {
@@ -513,7 +518,7 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 		catalogAt = time.Now()
 		catalogDone <- bodies
 	}()
-	runtime.requestStartup(runtime.ctx, apiKey, visitID, pageStarted, offsets)
+	runtime.requestStartup(apiKey, visitID, pageStarted, offsets)
 	type startedVM struct {
 		vm  *waa.Runtime
 		err error
@@ -558,10 +563,8 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 	}
 	reportGoStartup(options, camoufoxnative.StartupBootstrappingWAA)
 	runtime.schedule(0, func(ctx context.Context) {
-		select {
-		case <-runtime.startupDone:
+		if closedBefore(ctx, runtime.startupDone) {
 			runtime.sendFollowupRPCs(ctx, apiKey, visitID, extension)
-		case <-ctx.Done():
 		}
 	})
 	started := <-vmDone
@@ -938,7 +941,7 @@ func (runtime *goWAARuntime) loggingContextHeader(ctx context.Context, apiKey st
 		return "", nil, err
 	}
 	headers.Set("X-AIStudio-Visit-Id", visitID)
-	response, err := runtime.do(ctx, http.MethodPost, loggingContextURL, loggingContextRequest(runtime.storage.items, runtime.pageFlags.loggingContextMaxAge, time.Now()), headers)
+	response, err := runtime.do(ctx, http.MethodPost, loggingContextURL, loggingContextRequest(runtime.storage.snapshot(), runtime.pageFlags.loggingContextMaxAge, time.Now()), headers)
 	if err != nil {
 		return "", nil, fmt.Errorf("读取官网日志上下文: %w", err)
 	}
@@ -966,19 +969,26 @@ func (runtime *goWAARuntime) sendPageRPCs(ctx context.Context, apiKey string, vi
 	var group sync.WaitGroup
 	for index, rpc := range rpcs {
 		group.Go(func() {
-			headers, err := runtime.rpcHeaders(apiKey)
-			if err != nil {
-				return
-			}
-			headers.Set("X-AIStudio-Visit-Id", visitID)
-			if extension != "" {
-				headers.Set("X-Goog-Ext-519733851-Bin", extension)
-			}
-			bodies[index] = runtime.drain(runtime.do(ctx, http.MethodPost, makerSuiteRPCURL+rpc.method, []byte(rpc.body), headers))
+			bodies[index] = runtime.drain(runtime.doPageRPC(ctx, apiKey, visitID, extension, rpc))
 		})
 	}
 	group.Wait()
 	return bodies
+}
+
+func (runtime *goWAARuntime) doPageRPC(ctx context.Context, apiKey, visitID, extension string, rpc pageRPC) (*http.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	headers, err := runtime.rpcHeaders(apiKey)
+	if err != nil {
+		return nil, err
+	}
+	headers.Set("X-AIStudio-Visit-Id", visitID)
+	if extension != "" {
+		headers.Set("X-Goog-Ext-519733851-Bin", extension)
+	}
+	return runtime.do(ctx, http.MethodPost, makerSuiteRPCURL+rpc.method, []byte(rpc.body), headers)
 }
 
 // sendFollowupRPCs 发出官网页面在启动请求完成后接着发出的请求，带已返回的日志上下文 extension：最近应用与提示词列表存放在 Drive，与官网导航栏一样只在启动时的 GenerateAccessToken 取得 Drive access token 后读取
@@ -1834,7 +1844,7 @@ func (runtime *goWAARuntime) MergeSetCookieHeaders(_ context.Context, headers []
 	return runtime.session.state.MergeSetCookieHeaders(headers, requestURL, time.Now())
 }
 
-// Close 结束 VM 生命周期
+// Close 结束 VM 生命周期、停止遥测并取消等待所有页面后台任务退出
 func (runtime *goWAARuntime) Close() error {
 	runtime.closeOnce.Do(func() {
 		runtime.surveys.close(runtime.stopTimer)

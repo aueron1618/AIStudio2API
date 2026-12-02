@@ -13,6 +13,7 @@ import { readPreference, writePreference } from '@/preference'
 type Column =
   | 'model'
   | 'account'
+  | 'api_key'
   | 'channel'
   | 'protocol'
   | 'tokens'
@@ -28,6 +29,8 @@ const props = defineProps<{
   total: number
   statusOptions: string[]
   refreshKey: number
+  // apiKeys 表示提供 API key 列
+  apiKeys: boolean
 }>()
 const emit = defineEmits<{ 'update:status': [value: string]; 'update:search': [value: string] }>()
 
@@ -39,6 +42,7 @@ const pageSizes = [20, 50, 100]
 const allColumns: Column[] = [
   'model',
   'account',
+  'api_key',
   'channel',
   'protocol',
   'tokens',
@@ -49,6 +53,7 @@ const allColumns: Column[] = [
 const columnLabels: Record<Column, () => string> = {
   model: () => t('usage.dimension.model'),
   account: () => t('usage.dimension.account'),
+  api_key: () => t('usage.dimension.api_key'),
   channel: () => t('usage.dimension.channel'),
   protocol: () => t('usage.dimension.protocol'),
   tokens: () => t('usage.tokens'),
@@ -65,9 +70,23 @@ const pageSize = ref(
 const visible = ref<Column[]>(
   readPreference<Column[]>(
     'usage.columns',
-    ['model', 'account', 'channel', 'tokens', 'latency', 'attempts'],
+    ['model', 'account', 'api_key', 'channel', 'tokens', 'latency', 'attempts'],
     (value) => Array.isArray(value) && value.every((item) => allColumns.includes(item as Column)),
   ),
+)
+// columns 是可选的列，API key 列只在提供时出现
+const columns = computed(() => allColumns.filter((item) => item !== 'api_key' || props.apiKeys))
+// shownColumns 是表格中显示的列
+const shownColumns = computed(() => columns.value.filter((item) => visible.value.includes(item)))
+// dense 表示显示 API key 列，此时完成时间以外的列收窄内边距、耗时列收窄，宽度让给模型与账户列
+const dense = computed(() => shownColumns.value.includes('api_key'))
+// cellX 是完成时间以外各列的左右内边距
+const cellX = computed(() => (dense.value ? 'px-2.5' : 'px-4'))
+// nameWidths 是模型与账户两列分到的剩余宽度，内容区不足 66rem 时模型列多分
+const nameWidths = computed(() =>
+  dense.value
+    ? { model: 'w-3/5 @min-[66rem]:w-1/2', account: 'w-2/5 @min-[66rem]:w-1/2' }
+    : { model: 'w-1/2', account: 'w-1/2' },
 )
 watch(pageSize, (value) => writePreference('usage.pageSize', value))
 watch(visible, (value) => writePreference('usage.columns', value), { deep: true })
@@ -235,7 +254,7 @@ function stateClass(record: UsageRecord): string {
             <fieldset>
               <legend class="sr-only">{{ t('usage.columns') }}</legend>
               <label
-                v-for="column in allColumns"
+                v-for="column in columns"
                 :key="column"
                 :for="`${id}-column-${column}`"
                 class="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-xs text-gray-300 hover:bg-raised"
@@ -295,15 +314,16 @@ function stateClass(record: UsageRecord): string {
               <th scope="col" class="px-4 py-2 font-normal whitespace-nowrap">
                 {{ t('usage.time') }}
               </th>
-              <th scope="col" class="px-4 py-2 font-normal whitespace-nowrap">
+              <th scope="col" class="py-2 font-normal whitespace-nowrap" :class="cellX">
                 {{ t('usage.result') }}
               </th>
               <th
-                v-for="column in allColumns.filter((item) => visible.includes(item))"
+                v-for="column in shownColumns"
                 :key="column"
                 scope="col"
-                class="px-4 py-2 font-normal whitespace-nowrap"
+                class="py-2 font-normal whitespace-nowrap"
                 :class="[
+                  cellX,
                   ['tokens', 'queue', 'attempts'].includes(column) ? 'text-right' : '',
                   secondary.includes(column) ? secondaryClass : '',
                 ]"
@@ -330,7 +350,7 @@ function stateClass(record: UsageRecord): string {
                   {{ dateTime(record.time, true) }}
                 </button>
               </td>
-              <td class="px-4 py-2 whitespace-nowrap">
+              <td class="py-2 whitespace-nowrap" :class="cellX">
                 <span class="inline-block rounded px-1.5 py-0.5" :class="stateClass(record)">
                   {{ dimensionLabel('state', record.state) }}
                   <span v-if="record.state === 'tool_calls'" class="ml-1 tabular-nums">{{
@@ -342,11 +362,12 @@ function stateClass(record: UsageRecord): string {
                   {{ t('usage.toolCalls') }} {{ integer(record.tool_calls) }}
                 </div>
               </td>
-              <template
-                v-for="column in allColumns.filter((item) => visible.includes(item))"
-                :key="column"
-              >
-                <td v-if="column === 'model'" class="w-1/2 max-w-0 px-4 py-2">
+              <template v-for="column in shownColumns" :key="column">
+                <td
+                  v-if="column === 'model'"
+                  class="max-w-0 py-2"
+                  :class="[cellX, nameWidths.model]"
+                >
                   <template v-if="record.status !== 401">
                     <span
                       v-tooltip="displayModelName(record.requested_model || record.model)"
@@ -365,26 +386,34 @@ function stateClass(record: UsageRecord): string {
                   </template>
                   <span v-else>—</span>
                 </td>
-                <td v-else-if="column === 'account'" class="w-1/2 max-w-0 px-4 py-2">
+                <td
+                  v-else-if="column === 'account'"
+                  class="max-w-0 py-2"
+                  :class="[cellX, nameWidths.account]"
+                >
                   <span
                     v-tooltip="record.status === 401 ? '' : record.account"
                     class="block truncate"
                     >{{ record.status === 401 ? '—' : record.account || '—' }}</span
                   >
                 </td>
-                <td v-else-if="column === 'channel'" class="px-4 py-2 whitespace-nowrap">
+                <td v-else-if="column === 'api_key'" class="py-2 whitespace-nowrap" :class="cellX">
+                  {{ dimensionLabel('api_key', record.status === 401 ? '' : record.api_key) }}
+                </td>
+                <td v-else-if="column === 'channel'" class="py-2 whitespace-nowrap" :class="cellX">
                   {{ record.channel ? dimensionLabel('channel', record.channel) : '—' }}
                 </td>
                 <td
                   v-else-if="column === 'protocol'"
-                  class="px-4 py-2 whitespace-nowrap"
-                  :class="secondaryClass"
+                  class="py-2 whitespace-nowrap"
+                  :class="[cellX, secondaryClass]"
                 >
                   {{ dimensionLabel('protocol', record.protocol) }}
                 </td>
                 <td
                   v-else-if="column === 'tokens'"
-                  class="px-4 py-2 text-right whitespace-nowrap tabular-nums"
+                  class="py-2 text-right whitespace-nowrap tabular-nums"
+                  :class="cellX"
                 >
                   <div class="text-gray-200">{{ compact(record.total_tokens) }}</div>
                   <div class="text-xs text-gray-500">
@@ -395,7 +424,8 @@ function stateClass(record: UsageRecord): string {
                 </td>
                 <td
                   v-else-if="column === 'latency'"
-                  class="px-4 py-2 text-right whitespace-nowrap tabular-nums"
+                  class="py-2 text-right whitespace-nowrap tabular-nums"
+                  :class="cellX"
                 >
                   <div
                     v-tooltip="`${t('usage.duration')} / ${t('logs.firstToken')}`"
@@ -412,12 +442,16 @@ function stateClass(record: UsageRecord): string {
                 </td>
                 <td
                   v-else-if="column === 'queue'"
-                  class="px-4 py-2 text-right tabular-nums"
-                  :class="secondaryClass"
+                  class="py-2 text-right tabular-nums"
+                  :class="[cellX, secondaryClass]"
                 >
                   {{ duration(record.queue_ms) }}
                 </td>
-                <td v-else-if="column === 'attempts'" class="px-4 py-2 text-right tabular-nums">
+                <td
+                  v-else-if="column === 'attempts'"
+                  class="py-2 text-right tabular-nums"
+                  :class="cellX"
+                >
                   <span :class="record.attempts.length > 0 ? 'text-yellow-400' : 'text-gray-600'">{{
                     record.attempts.length
                   }}</span>
@@ -475,6 +509,9 @@ function stateClass(record: UsageRecord): string {
                     class="truncate"
                     >{{ record.status === 401 ? '—' : record.account || '—' }}</span
                   >
+                  <span v-if="apiKeys && record.status !== 401 && record.api_key" class="shrink-0">
+                    {{ dimensionLabel('api_key', record.api_key) }}
+                  </span>
                   <span class="ml-auto shrink-0">{{ compact(record.total_tokens) }}</span>
                 </div>
               </div>

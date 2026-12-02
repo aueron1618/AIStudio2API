@@ -47,9 +47,6 @@ func migrateLegacyStates(tx *sql.Tx) error {
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'states')`).Scan(&exists); err != nil || !exists {
 		return err
 	}
-	if _, err := tx.Exec(schema); err != nil {
-		return err
-	}
 	rows, err := tx.Query(`SELECT seq, id, data FROM states ORDER BY seq`)
 	if err != nil {
 		return err

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -33,6 +34,16 @@ func (service *configTestService) SetAPIKeyAccounts(bindings map[string][]string
 
 type configStartAdmin struct {
 	*runtimeAdmin
+}
+
+type requestSettingsService struct {
+	managedService
+	request aistudio.GenerateRequest
+}
+
+func (service *requestSettingsService) Generate(_ context.Context, request aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
+	service.request = request
+	return nil, nil
 }
 
 func (admin configStartAdmin) StartService(context.Context) (api.AdminStatus, error) {
@@ -178,12 +189,20 @@ func TestAdminConfig(t *testing.T) {
 	value.FirstEventHedgeModels = "gemini-2.5-pro"
 	value.UpstreamChannels = []string{"playground", "build"}
 	value.DiscoverHiddenModels = true
+	value.BuildChatModels = false
+	value.HideModels = "models/gemini-hidden"
+	value.GenerateContentAccounts = "offline@example.test"
+	value.SillyTavernAPIKeys = value.APIKey
 	value, err = manager.UpdateRuntimeConfig(ctx, value)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if value.ManagementRestartRequired || value.ServiceRestartRequired || value.AdminPassword != nil || value.ActiveRequests != 1 {
 		t.Fatalf("hot reload fields should not require restart and should report active_requests=1: %+v", value)
+	}
+	if value.BuildChatModels || value.HideModels != "models/gemini-hidden" || value.GenerateContentAccounts != "offline@example.test" || value.SillyTavernAPIKeys != value.ActiveAPIKey ||
+		!errors.Is(manager.modelUnavailable("gemini-hidden"), aistudio.ErrModelNotFound) {
+		t.Fatalf("new settings were not saved and published: %+v", value)
 	}
 	// 仅修改监听地址或预览监听地址才触发管理进程重启
 	value.ListenAddr = "127.0.0.1:2999"
@@ -234,6 +253,31 @@ func TestAdminConfig(t *testing.T) {
 	value.AdminAuthEnabled = false
 	if _, err := manager.UpdateRuntimeConfig(ctx, value); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSillyTavernTransformationsUseAuthenticatedKey(t *testing.T) {
+	service := &requestSettingsService{}
+	manager := &runtimeManager{current: &runtimeGeneration{service: service}}
+	cfg := config.Default()
+	cfg.ProxyAPIKey, cfg.SillyTavernAPIKeys = "chat-key, other-key", "unknown, chat-key"
+	cfg.UserMessageRewrite, cfg.ThinkingGuard = config.UserMessageRewriteTraditional, true
+	manager.settings.Store(requestSettingsOf(cfg))
+	request := aistudio.GenerateRequest{AntiTruncation: true}
+	for _, key := range []string{"chat-key", "other-key", ""} {
+		ctx := aistudio.ContextWithAPIKey(t.Context(), key)
+		if _, err := manager.Generate(ctx, request); err != nil {
+			t.Fatal(err)
+		}
+		want := key == "chat-key"
+		if !service.request.AntiTruncation || service.request.ThinkingGuard != want || (service.request.UserMessageRewrite == cfg.UserMessageRewrite) != want {
+			t.Fatalf("SillyTavern transformations for key %q: %+v", key, service.request)
+		}
+	}
+	cfg.SillyTavernAPIKeys = ""
+	manager.settings.Store(requestSettingsOf(cfg))
+	if _, err := manager.Generate(t.Context(), request); err != nil || !service.request.ThinkingGuard || service.request.UserMessageRewrite != cfg.UserMessageRewrite {
+		t.Fatalf("unset scope did not apply transformations to an unkeyed request: %+v, %v", service.request, err)
 	}
 }
 
@@ -372,7 +416,7 @@ func TestRequestPolicySaveAppliesWithoutRestart(t *testing.T) {
 		t.Fatal("saved request policy did not reach the active service")
 	}
 	settings := manager.settings.Load()
-	if settings == previous || *previous != *requestSettingsOf(cfg) || *settings != *requestSettingsOf(generation.config) {
+	if settings == previous || !reflect.DeepEqual(previous, requestSettingsOf(cfg)) || !reflect.DeepEqual(settings, requestSettingsOf(generation.config)) {
 		t.Fatal("saving request settings mutated the old snapshot or failed to publish the new one")
 	}
 	if settings.modes.NonstreamKeepalive != value.NonstreamKeepalive || settings.modes.FakeStream != value.FakeStream ||

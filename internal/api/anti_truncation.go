@@ -57,6 +57,9 @@ func (s *server) antiTruncationModels(models []aistudio.Model) []aistudio.Model 
 }
 
 func (s *server) resolveAntiTruncationModel(model string) (string, bool, error) {
+	if err := s.checkPublicModel(model, false); err != nil {
+		return "", false, err
+	}
 	name := strings.TrimPrefix(strings.TrimSpace(model), "models/")
 	base, prefixed := strings.CutPrefix(name, antiTruncationModelPrefix)
 	if !prefixed {
@@ -77,6 +80,12 @@ func (s *server) generate(ctx context.Context, request aistudio.GenerateRequest)
 		return nil, err
 	}
 	request.Model, request.AntiTruncation = model, enabled
+	if request.Config.SpeechConfig != nil {
+		request, err = s.resolveVoices(ctx, request)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return s.service.Generate(ctx, request)
 }
 

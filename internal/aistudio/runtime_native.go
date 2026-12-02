@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
@@ -33,16 +34,21 @@ type NativeWorker struct {
 	closeMu     sync.Mutex
 	closing     *nativeCloseAttempt
 	closeHolds  []func() error
+	// camoufox 指向 Camoufox 后端 Worker，供无锁读取可用标签页数
+	camoufox    *camoufoxnative.Worker
 	reloadMu    sync.Mutex
 	operationMu sync.Mutex
 	stateMu     sync.RWMutex
 	state       WorkerState
-	// tabsMu 保护 tabs 与各页面的 holder、used、retired；tabs 是账户的各页面，第一个是主页面，其余是账户并发时按需打开的页面与重新载入前仍有请求在用、等其租约归还后关闭的页面
+	// tabsMu 保护 tabs、onPage 与各页面的 holder、used、retired；tabs 是账户的各页面，第一个是主页面，其余是账户并发时按需打开的页面与重新载入前仍有请求在用、等其租约归还后关闭的页面
 	tabsMu sync.Mutex
 	tabs   []*pageTab
-	// openingMu 串行化按需新开页面，关闭页面时先等进行中的新开结束；spare 表示后台正在打开一个页面，openErr 是最近一次后台新开失败的原因，tabsChanged 在有页面空出、新开结束或 Worker 关闭时关闭并换新，都由 tabsMu 保护
-	openingMu     sync.Mutex
-	spare         bool
+	// onPage 保存等待页面就绪的租约回调，租约取得页面时执行并移除，租约归还时清理
+	onPage map[*AccountLease][]func(context.Context, workerRuntime)
+	// readyPages 是 SpiderMonkey 后端当前未退役的可用页面数（0 表示仅主页面，-1 表示已关闭），供选号路径无锁读取
+	readyPages atomic.Int32
+	// openingDone is non-nil while a tab is opening. It and the other opening fields are protected by tabsMu.
+	openingDone   chan struct{}
 	openingCancel context.CancelFunc
 	openErr       error
 	tabsChanged   chan struct{}
@@ -117,6 +123,7 @@ func NewNativeWorker(ctx context.Context, accountID string, options camoufoxnati
 	worker := &NativeWorker{
 		accountID: accountID,
 		runtime:   camoufoxRuntime{runtime},
+		camoufox:  runtime,
 		state: WorkerState{
 			AccountID: accountID,
 			Phase:     WorkerReady,
@@ -388,7 +395,11 @@ func (worker *NativeWorker) SendProtected(ctx context.Context, request Protected
 	if err != nil {
 		return nil, err
 	}
-	runtime := worker.tabPage(tab)
+	return worker.sendOnPage(ctx, worker.tabPage(tab), request)
+}
+
+// sendOnPage tracks the chosen runtime and lease until the response closes.
+func (worker *NativeWorker) sendOnPage(ctx context.Context, runtime workerRuntime, request ProtectedRequest) (*RPCResponse, error) {
 	worker.runtimeMu.Lock()
 	if worker.stopping {
 		worker.runtimeMu.Unlock()
@@ -617,7 +628,11 @@ func countTokensBody(generate ProtectedRequest) ([]byte, time.Duration, bool) {
 
 // BrowserStorageState 返回账户 WAA runtime 当前 Cookie 状态
 func (worker *NativeWorker) BrowserStorageState(ctx context.Context) (StorageState, error) {
-	encoded, err := worker.current().StorageCookies(ctx)
+	return browserStorageState(ctx, worker.current())
+}
+
+func browserStorageState(ctx context.Context, runtime workerRuntime) (StorageState, error) {
+	encoded, err := runtime.StorageCookies(ctx)
 	if err != nil {
 		return StorageState{}, err
 	}
@@ -634,7 +649,8 @@ func (worker *NativeWorker) BrowserStorageState(ctx context.Context) (StorageSta
 
 // SendPageRPC 像官网页面一样在当前页面中发出一次 MakerSuite RPC：带页面的公共协议头与 rpc 的请求头，以页面当前的 Cookie 签名，Cookie 由页面自己附带
 func (worker *NativeWorker) SendPageRPC(ctx context.Context, signer *Signer, rpc RPCRequest) (*RPCResponse, error) {
-	state, err := worker.BrowserStorageState(ctx)
+	runtime := worker.pageForRPC(ctx)
+	state, err := browserStorageState(ctx, runtime)
 	if err != nil {
 		return nil, fmt.Errorf("读取浏览器 Cookie: %w", err)
 	}
@@ -642,11 +658,6 @@ func (worker *NativeWorker) SendPageRPC(ctx context.Context, signer *Signer, rpc
 	if err != nil {
 		return nil, err
 	}
-	tab, err := worker.usePage(ctx)
-	if err != nil {
-		return nil, err
-	}
-	runtime := worker.tabPage(tab)
 	headers, err := runtime.ProtocolHeaders(ctx)
 	if err != nil {
 		return nil, err
@@ -658,7 +669,7 @@ func (worker *NativeWorker) SendPageRPC(ctx context.Context, signer *Signer, rpc
 		}
 	}
 	headers.Set("Authorization", authorization)
-	return worker.SendProtected(ctx, ProtectedRequest{URL: rpc.URL, Headers: headers, Body: rpc.Body})
+	return worker.sendOnPage(ctx, runtime, ProtectedRequest{URL: rpc.URL, Headers: headers, Body: rpc.Body})
 }
 
 // MergeSetCookieHeaders 把账户在页面之外取得的响应 Cookie 写入当前页面
@@ -804,13 +815,13 @@ func (worker *NativeWorker) Close() (err error) {
 	pageWorkers.CompareAndDelete(worker.accountID, worker)
 	worker.setPhase(WorkerClosing)
 	worker.tabsMu.Lock()
+	worker.readyPages.Store(-1)
+	worker.onPage = nil
 	if worker.openingCancel != nil {
 		worker.openingCancel()
 	}
 	worker.notifyTabs()
-	worker.tabsMu.Unlock()
-	worker.openingMu.Lock()
-	worker.tabsMu.Lock()
+	worker.waitOpeningLocked()
 	runtimes := make(map[workerRuntime]bool, len(worker.tabs)+1)
 	for _, tab := range worker.tabs {
 		if tab.holder != nil {
@@ -822,7 +833,6 @@ func (worker *NativeWorker) Close() (err error) {
 	}
 	worker.tabs = nil
 	worker.tabsMu.Unlock()
-	worker.openingMu.Unlock()
 	for lease := range leases {
 		worker.closeHolds = append(worker.closeHolds, lease.Retain())
 	}

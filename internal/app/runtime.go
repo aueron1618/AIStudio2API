@@ -170,6 +170,7 @@ type requestSwitchBudget struct {
 
 // trackedService 跟踪生成请求及其唯一账户租约
 type trackedService struct {
+	// buildNativeNonstream 表示非流式请求优先使用 Build 原生单次调用，保存设置后立即替换
 	buildNativeNonstream     atomic.Bool
 	autoContinuationDisabled atomic.Bool
 	pooled                   *aistudio.PooledService
@@ -185,8 +186,6 @@ type trackedService struct {
 	pool                     *aistudio.AccountPool
 	requests                 *requestRegistry
 	workers                  *accountWorkerManager
-	timeout                  time.Duration
-	hotTimeout               atomic.Pointer[time.Duration]
 	state                    atomic.Int32
 	lifecycleMu              sync.Mutex
 	transitionDone           chan struct{}
@@ -225,8 +224,11 @@ type trackedService struct {
 	// modelMapping 是 MODEL_MAPPING 解析出的模型别名，保存设置后立即替换
 	modelMapping atomic.Pointer[[]config.ModelAlias]
 	// disconnects 记录各模型与通道最近的请求终态，判断成片断连
-	disconnects       disconnectTracker
+	disconnects disconnectTracker
+	// A nil discovery setting allows startup to purge cached hidden models on the first disable.
 	hotDiscoverHidden atomic.Pointer[bool]
+	// visibility 是 BUILD_CHAT_MODELS 与 HIDE_MODELS 决定的公开模型范围，保存设置后立即替换
+	visibility atomic.Pointer[modelVisibility]
 	// camoufoxWait 在 Camoufox 后端的启动开始等待 Camoufox 下载时关闭，SpiderMonkey 后端为 nil
 	camoufoxWait chan struct{}
 	// step 是生成服务正在进行的启动或停止步骤，没有时为 nil，取值见 api.AdminStatus.Transition
@@ -234,6 +236,9 @@ type trackedService struct {
 	step atomic.Pointer[serviceStep]
 	// publishStatus 向管理页推送生成服务状态快照
 	publishStatus func()
+	// timeout 是上游连续没有数据时结束请求的时长，保存设置后立即替换
+	// 单位：纳秒
+	timeout atomic.Int64
 }
 
 // serviceStep 是生成服务的一个启动或停止步骤与进入该步骤的时刻
@@ -261,10 +266,10 @@ func newTrackedService(
 	catalog := service.(modelCatalogService)
 	tracked := &trackedService{
 		lifecycle: lifecycle, service: service, catalog: catalog, pool: pool, requests: requests, workers: workers,
-		timeout:      timeout,
 		modelRetries: make(map[string]struct{}), catalogRoundWake: make(chan struct{}, 1),
 		publishStatus: func() {},
 	}
+	tracked.timeout.Store(int64(timeout))
 	tracked.SetRequestPolicy(nil, config.DefaultMaxAccountSwitches)
 	return tracked
 }
@@ -355,9 +360,10 @@ func (service *trackedService) ApplyHotConfig(cfg config.Config) {
 	}
 	service.buildNativeNonstream.Store(cfg.BuildNativeNonstream)
 	if cfg.RequestTimeout > 0 {
-		timeout := cfg.RequestTimeout
-		service.hotTimeout.Store(&timeout)
+		service.timeout.Store(int64(cfg.RequestTimeout))
 	}
+	service.visibility.Store(modelVisibilityOf(cfg))
+	service.pool.SetGenerateContentAccounts(config.AccountList(cfg.GenerateContentAccounts))
 	if cfg.InitTimeout > 0 {
 		if service.workers != nil {
 			service.workers.SetInitTimeout(cfg.InitTimeout)
@@ -381,7 +387,7 @@ func (service *trackedService) ApplyHotConfig(cfg config.Config) {
 	service.SetSwitchPolicy(switchInterval, quotaLimit, quotaLimited)
 }
 
-// currentFirstEventPolicy 返回当前生效的首字超时与备用请求策略快照
+// currentFirstEventPolicy 返回当前生效的首字超时与备用请求策略快照，未设置时为零值
 func (service *trackedService) currentFirstEventPolicy() firstEventPolicy {
 	if policy := service.firstEventPolicy.Load(); policy != nil {
 		return *policy
@@ -391,10 +397,7 @@ func (service *trackedService) currentFirstEventPolicy() firstEventPolicy {
 
 // requestTimeout 返回后续请求使用的无数据超时时长
 func (service *trackedService) requestTimeout() time.Duration {
-	if timeout := service.hotTimeout.Load(); timeout != nil {
-		return *timeout
-	}
-	return service.timeout
+	return time.Duration(service.timeout.Load())
 }
 
 func (service *trackedService) switchBudget(ctx context.Context) *requestSwitchBudget {
@@ -1021,17 +1024,18 @@ func (service *trackedService) Models(ctx context.Context) ([]aistudio.Model, er
 	} else {
 		models = service.pool.PublicModels(models)
 	}
-	return service.withAliases(models), nil
+	return service.withAliases(models, service.currentVisibility()), nil
 }
 
 // withAliases 把 MODEL_MAPPING 中目标在目录内的别名加入公开目录，字段取自目标模型，与目录 ID 同名的别名替换该条目，同名别名以先写的为准
-func (service *trackedService) withAliases(models []aistudio.Model) []aistudio.Model {
+func (service *trackedService) withAliases(models []aistudio.Model, visibility modelVisibility) []aistudio.Model {
 	index := make(map[string]int, len(models))
 	for i, model := range models {
 		index[model.ID] = i
 	}
 	targets := slices.Clone(models)
 	done := make(map[string]bool)
+	blockedAliases := make(map[string]bool)
 	for _, alias := range service.aliases() {
 		if done[alias.Alias] {
 			continue
@@ -1039,6 +1043,16 @@ func (service *trackedService) withAliases(models []aistudio.Model) []aistudio.M
 		done[alias.Alias] = true
 		target, _, _ := aistudio.ApplyModelSuffix(alias.Model, aistudio.GenerationConfig{})
 		model, ok := api.LookupPublicModel(targets, target)
+		if visibility.restricted() {
+			canonical := model.ID
+			if !ok {
+				canonical = service.pool.CanonicalModelID(target)
+			}
+			if visibility.unavailable(target) != nil || visibility.unavailable(canonical) != nil {
+				blockedAliases[alias.Alias] = true
+				continue
+			}
+		}
 		if !ok {
 			continue
 		}
@@ -1050,7 +1064,7 @@ func (service *trackedService) withAliases(models []aistudio.Model) []aistudio.M
 		index[alias.Alias] = len(models)
 		models = append(models, model)
 	}
-	return models
+	return visibility.visibleModels(models, blockedAliases)
 }
 
 // oneMillionContextSuffix 是 Claude Code 1M 上下文模式加在模型名末尾的标记，按去掉它的模型处理
@@ -1731,7 +1745,11 @@ func (service *trackedService) CountTokens(ctx context.Context, request aistudio
 	if err != nil {
 		return aistudio.TokenCount{}, err
 	}
-	request.Model = service.catalogModelID(ctx, model)
+	request.Model, err = service.publicModelID(ctx, request.Model, model)
+	if err != nil {
+		api.SetAccessLogError(ctx, err)
+		return aistudio.TokenCount{}, err
+	}
 	requestCtx, cancel, err := service.observedDataRequestContext(ctx, request.Model)
 	if err != nil {
 		return aistudio.TokenCount{}, err
@@ -1757,7 +1775,12 @@ func (service *trackedService) GenerateTitle(ctx context.Context, request aistud
 
 // GenerateImage 生成 Imagen 图片并登记请求目标与账户
 func (service *trackedService) GenerateImage(ctx context.Context, request aistudio.ImageRequest) ([]aistudio.GeneratedImage, error) {
-	request.Model = service.catalogModelID(ctx, service.mappedModel(request.Model))
+	model, err := service.publicModelID(ctx, request.Model, service.mappedModel(request.Model))
+	if err != nil {
+		api.SetAccessLogError(ctx, err)
+		return nil, err
+	}
+	request.Model = model
 	requestCtx, cancel, err := service.observedDataRequestContext(ctx, request.Model)
 	if err != nil {
 		return nil, err
@@ -1771,7 +1794,12 @@ func (service *trackedService) GenerateImage(ctx context.Context, request aistud
 
 // CreateDecision 回答决策问题并登记请求目标与账户，每次请求在运行日志中提醒该模型在 AI Studio 官网中隐藏
 func (service *trackedService) CreateDecision(ctx context.Context, request aistudio.DecisionRequest) (aistudio.DecisionResult, error) {
-	request.Model = service.catalogModelID(ctx, service.mappedModel(request.Model))
+	model, err := service.publicModelID(ctx, request.Model, service.mappedModel(request.Model))
+	if err != nil {
+		api.SetAccessLogError(ctx, err)
+		return aistudio.DecisionResult{}, err
+	}
+	request.Model = model
 	requestCtx, cancel, err := service.observedDataRequestContext(ctx, request.Model)
 	if err != nil {
 		return aistudio.DecisionResult{}, err
@@ -1786,9 +1814,14 @@ func (service *trackedService) CreateDecision(ctx context.Context, request aistu
 
 // GenerateVideo 创建一个视频长任务
 func (service *trackedService) GenerateVideo(ctx context.Context, request aistudio.VideoRequest) (aistudio.VideoOperation, error) {
-	request.Model = service.mappedModel(request.Model)
-	api.SetAccessLogTarget(ctx, request.Model, "")
-	request.Model = service.catalogModelID(ctx, request.Model)
+	mapped := service.mappedModel(request.Model)
+	api.SetAccessLogTarget(ctx, mapped, "")
+	model, err := service.publicModelID(ctx, request.Model, mapped)
+	if err != nil {
+		api.SetAccessLogError(ctx, err)
+		return aistudio.VideoOperation{}, err
+	}
+	request.Model = model
 	requestCtx, cancel, err := service.dataRequestContext(ctx)
 	if err != nil {
 		api.SetAccessLogError(ctx, err)
@@ -2011,8 +2044,13 @@ func (service *trackedService) acquireWarmLease(ctx context.Context, selection a
 			// 会话粘性没有指定账户时先选没有请求在等待或生成 proof 的账户，同账户的 proof 不排队
 			var lease *aistudio.AccountLease
 			var acquireErr error
-			if idle := service.pool.WithoutPendingProofs(warmAvailable); len(idle) > 0 && len(idle) < len(warmAvailable) &&
-				!slices.Contains(warmAvailable, selection.PreferredAccountID) {
+			hasPreferred := false
+			if selection.PreferIdlePage {
+				hasPreferred = service.pool.HasPreferredIdlePage(selection, warmAvailable)
+			} else if selection.PreferredAccountID != "" {
+				hasPreferred = slices.Contains(warmAvailable, selection.PreferredAccountID)
+			}
+			if idle := service.pool.WithoutPendingProofs(warmAvailable); len(idle) > 0 && len(idle) < len(warmAvailable) && !hasPreferred {
 				candidate.AllowedAccountIDs = idle
 				lease, _, acquireErr = service.pool.TryAcquireFor(ctx, candidate)
 				candidate.AllowedAccountIDs = warmAvailable
@@ -2348,17 +2386,21 @@ func requestInputBytes(request aistudio.GenerateRequest) int64 {
 // Generate 获取唯一账户并转发规范事件流
 func (service *trackedService) Generate(ctx context.Context, request aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
 	generationStartedAt := time.Now()
-	model, config, suffixErr := aistudio.ApplyModelSuffix(service.mappedModel(request.Model), request.Config)
+	requestedModel := request.Model
+	model, config, suffixErr := aistudio.ApplyModelSuffix(service.mappedModel(requestedModel), request.Config)
 	request.Model, request.Config = model, config
 	api.SetAccessLogTarget(ctx, request.Model, "")
 	api.SetAccessLogGenerationConfig(ctx, request.Config)
 	api.SetAccessLogGenerationInput(ctx, request)
 	api.StartAccessLog(ctx)
-	request.Model = service.catalogModelID(ctx, request.Model)
+	request.Contents = aistudio.DropUnsupportedAssistantMedia(request.Contents)
+	model, visibilityErr := service.publicModelID(ctx, requestedModel, request.Model)
+	request.Model = model
 	requestCtx, cancel, err := service.dataRequestContext(ctx)
-	if err == nil && suffixErr != nil {
-		err = suffixErr
-		cancel()
+	if err == nil {
+		if err = cmp.Or(suffixErr, visibilityErr); err != nil {
+			cancel()
+		}
 	}
 	if err == nil && aistudio.RequestBuildOnly(request) && !service.pool.BuildEnabled() {
 		err = fmt.Errorf("%w: File Search 只能经 Build 通道发送，UPSTREAM_CHANNELS 没有启用 build", aistudio.ErrInvalidArgument)
@@ -2492,8 +2534,6 @@ func (service *trackedService) generateWithRetry(
 	preferredAccountID := ""
 	if assistant {
 		preferredAccountID = service.service.(aistudio.AssistantService).AssistantAccount(requestCtx, request)
-	} else {
-		preferredAccountID = service.pool.InlineMediaAccount(request.Contents)
 	}
 	fePolicy := service.currentFirstEventPolicy()
 	buildNativeNonstream := service.buildNativeNonstream.Load()
@@ -2568,6 +2608,10 @@ func (service *trackedService) generateWithRetry(
 		if quotaAccount != "" {
 			selection.AllowedAccountIDs = []string{quotaAccount}
 		}
+		if !assistant {
+			selection.PreferredAccountIDs = service.pool.InlineMediaAccounts(request.Contents, selection.AllowedAccountIDs)
+			selection.PreferIdlePage = len(selection.PreferredAccountIDs) > 0
+		}
 		if len(retry.attempted) > 0 {
 			service.requests.markQueued(request.ID, request.AccountID)
 		}
@@ -2620,7 +2664,7 @@ func (service *trackedService) generateWithRetry(
 			}
 			var cooling *aistudio.AllCoolingError
 			switch {
-			case err != nil && errors.Is(acquireErr, aistudio.ErrNoEligibleAccount):
+			case err != nil && aistudio.NoMoreEligibleAccounts(acquireErr):
 			case retry.attemptFailure != nil && errors.As(acquireErr, &cooling):
 				err = retry.attemptFailure
 			case retry.quotaReason != "" && errors.As(acquireErr, &cooling):
@@ -2653,7 +2697,7 @@ func (service *trackedService) generateWithRetry(
 		service.requests.logRequestProgress(request.ID, accountLabel, "INFO", "等待上游响应")
 		primary := service.startAttempt(requestCtx, request, resourceID, modelID, fallbackReason, lease, selection, false, retry.failures, fePolicy.firstEventTimeout)
 		var plan *hedgePlan
-		if hedgeable && !primary.interaction.IsAgent() && !primary.interaction.IsTask() && !hedged {
+		if hedgeable && canRaceInteraction(primary.interaction) && !hedged {
 			if delay, ok := service.hedgeDelay(fePolicy, modelID, string(lease.Channel())); ok {
 				fixed := resourceID != "" || requestedAccountID != ""
 				plan = &hedgePlan{delay: delay, selections: service.hedgeSelections(selection, lease.Account().ID, fixed, retry.attempted)}
@@ -2828,7 +2872,7 @@ func (service *trackedService) startAttempt(
 	attempt.serving.Store(lease)
 	attemptCtx, cancel := context.WithCancelCause(requestCtx)
 	attempt.cancel = func() { cancel(context.Canceled) }
-	if firstEventTimeout > 0 && !request.Background && !attempt.interaction.IsAgent() && !attempt.interaction.IsTask() {
+	if firstEventTimeout > 0 && !request.Background && canRaceInteraction(attempt.interaction) {
 		timeout := firstEventTimeout
 		var mu sync.Mutex
 		stopped := false
@@ -2872,6 +2916,7 @@ func (service *trackedService) runAttempt(
 	}
 	originalContents := request.Contents
 	ctx = aistudio.ContextWithAccountLease(ctx, lease)
+	ctx = aistudio.ContextWithPageModel(ctx, modelID)
 	ctx = aistudio.ContextWithUpstreamModeObserver(ctx, service.upstreamModeObserver(request.ID, lease, fallbackReason))
 	var err error
 	copiedFileCount := 0
@@ -2892,12 +2937,24 @@ func (service *trackedService) runAttempt(
 	}
 	if err == nil && mediaCount > 0 {
 		uploadStartedAt := time.Now()
+		var mediaTiming aistudio.InlineMediaTiming
+		uploadCtx := aistudio.ContextWithInlineMediaTiming(ctx, &mediaTiming)
 		request.Contents, attempt.copies, err = service.service.(interface {
 			UploadInlineMediaToLease(context.Context, *aistudio.AccountLease, []aistudio.Content, *aistudio.TemporaryFileCopies, bool) ([]aistudio.Content, *aistudio.TemporaryFileCopies, error)
-		}).UploadInlineMediaToLease(ctx, lease, request.Contents, attempt.copies, attempt.interaction.IsModel())
+		}).UploadInlineMediaToLease(uploadCtx, lease, request.Contents, attempt.copies, attempt.interaction.IsModel())
+		mediaFields := []any{
+			"attachments", mediaCount,
+			"bytes", fmt.Sprintf("%d B", mediaBytes),
+			"duration", time.Since(uploadStartedAt),
+			"token_folder", mediaTiming.TokenFolder,
+			"media_upload", mediaTiming.Upload,
+			"reused", mediaTiming.Reused,
+			"uploaded", mediaTiming.Uploaded,
+		}
 		if err == nil {
-			service.requests.logRequestProgress(request.ID, accountLabel, "INFO", "内联附件处理完成",
-				"attachments", mediaCount, "bytes", fmt.Sprintf("%d B", mediaBytes), "duration", time.Since(uploadStartedAt))
+			service.requests.logRequestProgress(request.ID, accountLabel, "INFO", "内联附件处理完成", mediaFields...)
+		} else {
+			service.requests.logRequestProgress(request.ID, accountLabel, "WARN", "内联附件处理失败", append(mediaFields, "error", err)...)
 		}
 	}
 	prepareStartedAt := time.Now()
@@ -3018,6 +3075,9 @@ func (service *trackedService) continuationAccount(ctx context.Context, requestI
 	}
 	lease, acquireErr := service.acquireWarmLease(ctx, selection, false, &attempt.failures, new(time.Duration))
 	if acquireErr != nil {
+		if aistudio.NoMoreEligibleAccounts(acquireErr) {
+			return nil, aistudio.ErrNoEligibleAccount
+		}
 		return nil, acquireErr
 	}
 	attempt.serving.Store(lease)

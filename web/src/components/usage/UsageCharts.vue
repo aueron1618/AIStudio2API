@@ -20,9 +20,14 @@ import UiSelect from '../UiSelect.vue'
 import ChartLegend from './ChartLegend.vue'
 import { useUsageFormat } from './format'
 import { readPreference, writePreference } from '@/preference'
-import { assignColors, dimensions, otherColor, successRate } from './model'
+import { assignColors, otherColor, successRate } from './model'
 
-const props = defineProps<{ report: UsageReport; stack: UsageDimension }>()
+const props = defineProps<{
+  report: UsageReport
+  stack: UsageDimension
+  // dimensions 是可选的堆叠维度
+  dimensions: UsageDimension[]
+}>()
 const emit = defineEmits<{ 'update:stack': [value: UsageDimension] }>()
 
 // chartModule 是随用量图表一同开始载入的 ECharts 块，载入与求值在之后的任务中完成
@@ -420,10 +425,11 @@ const tokensOption = computed(() => {
     areaStyle: { opacity: 0.35 },
     data,
   })
+  const options = base(compact)
   return withLegend('tokens', {
-    ...base(compact),
+    ...options,
     tooltip: {
-      ...base(compact).tooltip,
+      ...options.tooltip,
       formatter: (items: TooltipItem[]) => tooltipRows(items, compact, { total: true }),
     },
     series: [
@@ -445,6 +451,7 @@ const tokensOption = computed(() => {
     ],
   })
 })
+
 // shown 是各图表已交给 ECharts 的配置，进入视口或配置变化后每帧绘制之后只更新一张图，重绘不与页面更新及其布局挤在同一个长任务里
 const shown = shallowReactive<Partial<Record<ChartKey, EChartsCoreOption>>>({})
 const options: Record<ChartKey, Readonly<{ value: EChartsCoreOption }>> = {

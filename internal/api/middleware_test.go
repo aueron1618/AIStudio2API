@@ -16,7 +16,7 @@ import (
 
 func TestAuthMiddlewarePriorityAndMatching(t *testing.T) {
 	requiredKey := "secret-123"
-	handler := authMiddleware(requiredKey, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := apiKeyMiddleware(Config{APIKey: requiredKey}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -74,26 +74,38 @@ func TestAuthMiddlewarePriorityAndMatching(t *testing.T) {
 }
 
 func TestDynamicAPIKeysPreserveAdmittedScope(t *testing.T) {
-	keys := "old-key"
+	const primary, other = "primary-key-abcd", "competing-key-wxyz"
+	keys := primary + ", " + other
 	scope := []string{"a"}
-	bindings := map[string][]string{keys: scope}
+	bindings := map[string][]string{primary: scope, other: {"b"}}
 	reads := 0
 	var admitted context.Context
-	handler := apiKeyMiddleware(Config{APIKeys: func() (string, map[string][]string) {
+	admin := &modelLogAdmin{}
+	handler := requestLoggingMiddleware(admin, apiKeyMiddleware(Config{APIKeys: func() (string, map[string][]string) {
 		reads++
 		return keys, bindings
 	}}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		admitted = r.Context()
+		StartAccessLog(admitted)
 		w.WriteHeader(http.StatusNoContent)
-	}))
-	request := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-	request.Header.Set("Authorization", "Bearer old-key")
+	})))
+	request := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens?key="+other, nil)
+	request.Header.Set("X-Goog-API-Key", primary)
+	request.Header.Set("Authorization", "Bearer "+other)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusNoContent || reads != 1 || admitted == nil {
 		t.Fatal("request did not use one authentication snapshot")
 	}
+	const wantLabel = "\u2022\u2022\u2022\u2022abcd"
+	if !admin.entry.Authorized || admin.entry.APIKey != wantLabel || admin.started.APIKey != wantLabel || admin.entry.Path != "/v1/messages/count_tokens" {
+		t.Fatalf("access logs did not use the admitted masked key: start=%+v finish=%+v", admin.started, admin.entry)
+	}
+	sealed := anthropicSearchCipher(keys).Seal(nil, nil, []byte("search history"), nil)
 	keys, bindings = "new-key", map[string][]string{"new-key": {"b"}}
+	if plain, err := anthropicRequestCipher(admitted).Open(nil, nil, sealed, nil); err != nil || string(plain) != "search history" {
+		t.Fatalf("admitted request did not retain its Anthropic cipher: %q, %v", plain, err)
+	}
 	scope[0] = "b"
 	pool := aistudio.NewAccountPool([]*aistudio.Account{
 		{ID: "a", Config: aistudio.AccountConfig{Enabled: true}, State: aistudio.AccountReady},
@@ -106,7 +118,7 @@ func TestDynamicAPIKeysPreserveAdmittedScope(t *testing.T) {
 	}
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusUnauthorized {
+	if response.Code != http.StatusUnauthorized || admin.entry.Authorized || admin.entry.APIKey != "" {
 		t.Fatal("removed key authenticated another request")
 	}
 	request.Header.Set("Authorization", "Bearer new-key")
@@ -114,6 +126,9 @@ func TestDynamicAPIKeysPreserveAdmittedScope(t *testing.T) {
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusNoContent {
 		t.Fatal("new key required recreating the handler")
+	}
+	if _, err := anthropicRequestCipher(admitted).Open(nil, nil, sealed, nil); err == nil {
+		t.Fatal("new admissions still use the old Anthropic cipher")
 	}
 }
 
@@ -221,7 +236,7 @@ func TestAuthenticationBeforeBodyCaptureAndDecoding(t *testing.T) {
 			request.Header.Set("Content-Encoding", "gzip")
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, request)
-			if response.Code != route.status || body.reads != 0 || keyReads != 1 || admin.entry.Authorized || ledger.body.ID != "" {
+			if response.Code != route.status || body.reads != 0 || keyReads != 1 || admin.entry.Authorized || admin.entry.APIKey != "" || ledger.body.ID != "" {
 				t.Fatalf("authentication read or captured an unadmitted body: status=%d reads=%d keys=%d entry=%+v body=%+v", response.Code, body.reads, keyReads, admin.entry, ledger.body)
 			}
 		})
@@ -230,10 +245,11 @@ func TestAuthenticationBeforeBodyCaptureAndDecoding(t *testing.T) {
 
 type modelLogAdmin struct {
 	AdminService
-	entry AccessLog
+	entry   AccessLog
+	started AccessLog
 }
 
-func (admin *modelLogAdmin) RecordAccessStart(AccessLog) {}
+func (admin *modelLogAdmin) RecordAccessStart(entry AccessLog) { admin.started = entry }
 
 func (admin *modelLogAdmin) RecordAccessLog(entry AccessLog) {
 	admin.entry = entry

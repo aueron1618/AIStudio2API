@@ -16,6 +16,7 @@ import { api, ApiError } from '@/api'
 import { useConsole } from '@/console'
 import { keepPage } from '@/desktop'
 import { useI18n } from '@/i18n'
+import { truncateCodePoints } from '@/text'
 import type { Model, PromptInput, SavedPrompt, SystemInstructionPreset } from '@/types'
 import {
   copyAttachmentBlob,
@@ -487,7 +488,7 @@ function createSession(temporary = false, links: SessionLinks = {}, initial?: Pa
         .find((part) => part.text)
         ?.text?.trim()
         .split('\n')[0] ?? ''
-    return text.length > 60 ? `${text.slice(0, 60)}…` : text
+    return truncateCodePoints(text, 60, '…')
   }
 
   // clearSave 取消尚未到时的合并保存

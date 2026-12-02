@@ -1,6 +1,7 @@
 package camoufoxnative
 
 import (
+	"crypto/rand"
 	"errors"
 	"io"
 	"io/fs"
@@ -16,7 +17,12 @@ var startupCacheEntries = []string{"compatibility.ini", "startupCache"}
 
 // restoreStartupCache 把账户缓存目录中保存的启动缓存复制到新建的 profile，复制失败时 Firefox 重新生成
 func restoreStartupCache(cacheDirectory, profile string) {
-	_ = copyStartupCache(filepath.Join(cacheDirectory, profileStartupDirectoryName), profile)
+	target, err := os.OpenRoot(profile)
+	if err != nil {
+		return
+	}
+	defer target.Close()
+	_ = copyStartupCache(filepath.Join(cacheDirectory, profileStartupDirectoryName), target)
 }
 
 // saveStartupCache 用浏览器退出后 profile 中的启动缓存替换账户缓存目录中保存的副本
@@ -24,19 +30,30 @@ func saveStartupCache(profile, cacheDirectory string) {
 	if _, err := os.Stat(filepath.Join(profile, "startupCache")); err != nil {
 		return
 	}
-	target := filepath.Join(cacheDirectory, profileStartupDirectoryName)
-	staging := target + ".new"
-	_ = os.RemoveAll(staging)
-	if err := copyStartupCache(profile, staging); err != nil {
-		_ = os.RemoveAll(staging)
+	// Keep writes relative to the existing account cache so cleanup cannot recreate it.
+	cache, err := os.OpenRoot(cacheDirectory)
+	if err != nil {
 		return
 	}
-	_ = os.RemoveAll(target)
-	_ = os.Rename(staging, target)
+	defer cache.Close()
+	staging := ".profile-startup-" + rand.Text()
+	if err := cache.Mkdir(staging, 0o700); err != nil {
+		return
+	}
+	defer cache.RemoveAll(staging)
+	target, err := cache.OpenRoot(staging)
+	if err != nil {
+		return
+	}
+	if err := errors.Join(copyStartupCache(profile, target), target.Close()); err != nil {
+		return
+	}
+	_ = cache.RemoveAll(profileStartupDirectoryName)
+	_ = cache.Rename(staging, profileStartupDirectoryName)
 }
 
 // copyStartupCache 把 source 中存在的启动缓存条目复制到 target
-func copyStartupCache(source, target string) error {
+func copyStartupCache(source string, target *os.Root) error {
 	for _, name := range startupCacheEntries {
 		if _, err := os.Stat(filepath.Join(source, name)); errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -45,7 +62,7 @@ func copyStartupCache(source, target string) error {
 			if err != nil || entry.IsDir() {
 				return err
 			}
-			return copyStartupFile(filepath.Join(source, path), filepath.Join(target, path))
+			return copyStartupFile(filepath.Join(source, path), target, filepath.FromSlash(path))
 		})
 		if err != nil {
 			return err
@@ -55,16 +72,16 @@ func copyStartupCache(source, target string) error {
 }
 
 // copyStartupFile 以流式读写复制单个启动缓存文件并创建目标目录
-func copyStartupFile(from, to string) error {
+func copyStartupFile(from string, directory *os.Root, to string) error {
 	source, err := os.Open(from)
 	if err != nil {
 		return err
 	}
 	defer source.Close()
-	if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
+	if err := directory.MkdirAll(filepath.Dir(to), 0o700); err != nil {
 		return err
 	}
-	target, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	target, err := directory.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}

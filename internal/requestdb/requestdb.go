@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,11 +42,14 @@ const hourMS = int64(time.Hour / time.Millisecond)
 // rollupColumns 是小时与本地日汇总表的列，start 是分段起点
 const rollupColumns = `
  start INTEGER NOT NULL, model TEXT NOT NULL, account TEXT NOT NULL, channel TEXT NOT NULL, protocol TEXT NOT NULL,
- state TEXT NOT NULL, status INTEGER NOT NULL, requests INTEGER NOT NULL,
- input_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, reply_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL,
- duration_ms INTEGER NOT NULL, first_event_ms INTEGER NOT NULL, first_events INTEGER NOT NULL, queue_ms INTEGER NOT NULL,
- duration_hist BLOB NOT NULL, first_event_hist BLOB NOT NULL, last_time INTEGER NOT NULL, cached_tokens INTEGER NOT NULL DEFAULT 0,
- PRIMARY KEY (start, model, account, channel, protocol, state, status)`
+ api_key TEXT NOT NULL, state TEXT NOT NULL, status INTEGER NOT NULL, requests INTEGER NOT NULL,
+ input_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, reply_tokens INTEGER NOT NULL,
+ total_tokens INTEGER NOT NULL, duration_ms INTEGER NOT NULL, first_event_ms INTEGER NOT NULL, first_events INTEGER NOT NULL,
+ queue_ms INTEGER NOT NULL, duration_hist BLOB NOT NULL, first_event_hist BLOB NOT NULL, last_time INTEGER NOT NULL,
+ PRIMARY KEY (start, model, account, channel, protocol, api_key, state, status)`
+
+// rollupTables 是可由 requests 重建的汇总表
+var rollupTables = []string{"hours", "days"}
 
 const schema = `
 CREATE TABLE IF NOT EXISTS requests (
@@ -58,9 +62,10 @@ CREATE TABLE IF NOT EXISTS requests (
  requested_model TEXT NOT NULL DEFAULT '', response_model TEXT NOT NULL DEFAULT '',
  average_tokens_per_second REAL NOT NULL DEFAULT 0,
  proof_ms INTEGER NOT NULL DEFAULT 0, proof_lock_ms INTEGER NOT NULL DEFAULT 0,
- proof_interaction_ms INTEGER NOT NULL DEFAULT 0, proof_refresh_ms INTEGER NOT NULL DEFAULT 0, proof_compute_ms INTEGER NOT NULL DEFAULT 0);
+ proof_interaction_ms INTEGER NOT NULL DEFAULT 0, proof_refresh_ms INTEGER NOT NULL DEFAULT 0, proof_compute_ms INTEGER NOT NULL DEFAULT 0,
+ api_key TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
-CREATE INDEX IF NOT EXISTS requests_cost ON requests(time, model, input_tokens, cached_tokens, reasoning_tokens, reply_tokens);
+CREATE INDEX IF NOT EXISTS requests_cost ON requests(time, model, input_tokens, cached_tokens, reasoning_tokens, reply_tokens, api_key);
 CREATE INDEX IF NOT EXISTS requests_model_time ON requests(model, time);
 CREATE INDEX IF NOT EXISTS requests_account_time ON requests(account, time);
 CREATE INDEX IF NOT EXISTS requests_state_time ON requests(state, time);
@@ -81,6 +86,7 @@ type Row struct {
 	ResponseModel          string
 	Account                string
 	Channel                string
+	APIKey                 string
 	Status                 int
 	State                  string
 	Duration               time.Duration
@@ -124,15 +130,22 @@ func Open(path string, log Logger) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	db, err := sqlitedb.Open(path, schema, statementCache)
+	var rebuilt []string
+	var days int
+	began := time.Now()
+	db, err := sqlitedb.OpenWithMigration(path, schema, statementCache, func(tx *sql.Tx) error {
+		var err error
+		rebuilt, days, err = rebuildRollups(tx)
+		return err
+	}, rollupTables...)
 	if err != nil {
 		return nil, fmt.Errorf("初始化请求账本: %w", err)
 	}
+	if len(rebuilt) != 0 && log != nil {
+		log("INFO", "请求账本已从请求记录重建汇总", "tables", rebuilt, "days", days, "elapsed", time.Since(began).Round(time.Millisecond))
+	}
 	db.SetMaxOpenConns(4)
 	store := &Store{db: db, writes: make(chan write, queueLimit), done: make(chan struct{}), log: log}
-	if err := store.alignDays(); err != nil {
-		return nil, errors.Join(fmt.Errorf("重建本地日汇总: %w", err), db.Close())
-	}
 	go store.run()
 	return store, nil
 }
@@ -242,6 +255,7 @@ type rollupKey struct {
 	account  string
 	channel  string
 	protocol string
+	apiKey   string
 	state    string
 	status   int
 }
@@ -250,7 +264,7 @@ type rollupKey struct {
 func keyOf(start int64, value *entry) rollupKey {
 	return rollupKey{
 		start: start, model: value.model, account: value.account, channel: value.channel,
-		protocol: value.protocol, state: value.state, status: value.status,
+		protocol: value.protocol, apiKey: value.apiKey, state: value.state, status: value.status,
 	}
 }
 
@@ -292,13 +306,14 @@ func (store *Store) write(batch []write) (err error) {
  id, time, protocol, path, model, account, channel, status, state,
  duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, tool_calls, error, attempts,
  cached_tokens, requested_model, response_model, average_tokens_per_second,
- proof_ms, proof_lock_ms, proof_interaction_ms, proof_refresh_ms, proof_compute_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+ proof_ms, proof_lock_ms, proof_interaction_ms, proof_refresh_ms, proof_compute_ms, api_key)
+ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 				row.ID, row.Time.UnixMilli(), row.Protocol, row.Path, row.Model, row.Account, row.Channel, row.Status, row.State,
 				row.Duration.Milliseconds(), row.FirstEvent.Milliseconds(), row.Queue.Milliseconds(),
 				row.InputTokens, row.ReasoningTokens, row.ReplyTokens, row.TotalTokens, row.ToolCalls, row.Error, string(encoded),
 				row.CachedTokens, row.RequestedModel, row.ResponseModel, row.AverageTokensPerSecond,
 				row.Proof.Total.Milliseconds(), row.Proof.Lock.Milliseconds(), row.Proof.Interaction.Milliseconds(),
-				row.Proof.Refresh.Milliseconds(), row.Proof.Compute.Milliseconds())
+				row.Proof.Refresh.Milliseconds(), row.Proof.Compute.Milliseconds(), row.APIKey)
 			if err != nil {
 				return err
 			}
@@ -349,13 +364,13 @@ func (store *Store) write(batch []write) (err error) {
 func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 	existing := &entry{}
 	var durations, firstEvents []byte
-	err := tx.QueryRow(`SELECT requests, input_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms, first_event_ms,
- first_events, queue_ms, duration_hist, first_event_hist, last_time, cached_tokens FROM `+table+`
- WHERE start=? AND model=? AND account=? AND channel=? AND protocol=? AND state=? AND status=?`,
-		key.start, key.model, key.account, key.channel, key.protocol, key.state, key.status).Scan(
-		&existing.requests, &existing.inputTokens, &existing.reasoningTokens, &existing.replyTokens, &existing.totalTokens,
-		&existing.durationMS, &existing.firstEventMS, &existing.firstEvents, &existing.queueMS, &durations, &firstEvents, &existing.lastTime,
-		&existing.cachedTokens)
+	err := tx.QueryRow(`SELECT requests, input_tokens, cached_tokens, reasoning_tokens, reply_tokens, total_tokens, duration_ms,
+ first_event_ms, first_events, queue_ms, duration_hist, first_event_hist, last_time FROM `+table+`
+ WHERE start=? AND model=? AND account=? AND channel=? AND protocol=? AND api_key=? AND state=? AND status=?`,
+		key.start, key.model, key.account, key.channel, key.protocol, key.apiKey, key.state, key.status).Scan(
+		&existing.requests, &existing.inputTokens, &existing.cachedTokens, &existing.reasoningTokens, &existing.replyTokens,
+		&existing.totalTokens, &existing.durationMS, &existing.firstEventMS, &existing.firstEvents, &existing.queueMS, &durations,
+		&firstEvents, &existing.lastTime)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 	case err != nil:
@@ -369,11 +384,11 @@ func mergeRollup(tx *sql.Tx, table string, key rollupKey, value *entry) error {
 		}
 		value.combine(existing)
 	}
-	_, err = tx.Exec(`INSERT OR REPLACE INTO `+table+` VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		key.start, key.model, key.account, key.channel, key.protocol, key.state, key.status, value.requests,
-		value.inputTokens, value.reasoningTokens, value.replyTokens, value.totalTokens,
+	_, err = tx.Exec(`INSERT OR REPLACE INTO `+table+` VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		key.start, key.model, key.account, key.channel, key.protocol, key.apiKey, key.state, key.status, value.requests,
+		value.inputTokens, value.cachedTokens, value.reasoningTokens, value.replyTokens, value.totalTokens,
 		value.durationMS, value.firstEventMS, value.firstEvents, value.queueMS,
-		value.duration.encode(), value.firstEvent.encode(), value.lastTime, value.cachedTokens)
+		value.duration.encode(), value.firstEvent.encode(), value.lastTime)
 	return err
 }
 
@@ -390,61 +405,78 @@ func (store *Store) prune() {
 	}
 }
 
-// alignDays 在本地日汇总的起点与当前服务器时区不一致时，从小时汇总与原始记录重建全部本地日汇总
-func (store *Store) alignDays() (err error) {
-	rows, err := store.db.Query(`SELECT start FROM days GROUP BY start`)
+// daysMisaligned 判断本地日汇总中有起点不是当前服务器时区零点的分段
+func daysMisaligned(tx *sql.Tx) (misaligned bool, err error) {
+	rows, err := tx.Query(`SELECT start FROM days GROUP BY start`)
 	if err != nil {
-		return err
+		return false, err
 	}
-	aligned := true
 	for rows.Next() {
 		var start int64
 		if err := rows.Scan(&start); err != nil {
-			return errors.Join(err, rows.Close())
+			return false, errors.Join(err, rows.Close())
 		}
 		if day, _ := localDay(start); day != start {
-			aligned = false
+			misaligned = true
 		}
 	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil || aligned {
-		return err
+	return misaligned, errors.Join(rows.Err(), rows.Close())
+}
+
+// rebuildRollups repopulates recreated or empty rollups and realigns days when the time zone changes.
+func rebuildRollups(tx *sql.Tx) ([]string, int, error) {
+	var hasRequests, hasHours, hasDays bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM requests), EXISTS(SELECT 1 FROM hours), EXISTS(SELECT 1 FROM days)`).
+		Scan(&hasRequests, &hasHours, &hasDays); err != nil || !hasRequests {
+		return nil, 0, err
 	}
-	var earliest sql.NullInt64
-	if err := store.db.QueryRow(`SELECT MIN(start) FROM hours`).Scan(&earliest); err != nil {
-		return err
-	}
-	tx, err := store.db.Begin()
+	misaligned, err := daysMisaligned(tx)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, tx.Rollback())
+	var tables []string
+	if !hasHours {
+		tables = append(tables, "hours")
+	}
+	if !hasDays || misaligned {
+		tables = append(tables, "days")
+	}
+	if len(tables) == 0 {
+		return nil, 0, nil
+	}
+	var earliest, latest sql.NullInt64
+	if err := tx.QueryRow(`SELECT MIN(time), MAX(time) FROM requests`).Scan(&earliest, &latest); err != nil {
+		return nil, 0, err
+	}
+	for _, table := range tables {
+		if _, err := tx.Exec(`DELETE FROM ` + table); err != nil {
+			return nil, 0, err
 		}
-	}()
-	if _, err := tx.Exec(`DELETE FROM days`); err != nil {
-		return err
 	}
-	rebuilt, now := 0, time.Now().UnixMilli()
-	for start, end := localDay(earliest.Int64); earliest.Valid && start <= now; start, end = localDay(end) {
-		days := map[rollupKey]*entry{}
-		for _, part := range planHours(start, end, nil) {
-			if err := store.scan(context.Background(), part, nil, func(value *entry) { collect(days, keyOf(start, value), value) }); err != nil {
-				return err
+	hours, days := slices.Contains(tables, "hours"), slices.Contains(tables, "days")
+	rebuilt := 0
+	for start, end := localDay(earliest.Int64); earliest.Valid && start <= latest.Int64; start, end = localDay(end) {
+		rollups := map[string]map[rollupKey]*entry{"hours": {}, "days": {}}
+		if err := scan(context.Background(), tx, segment{from: start, to: end}, nil, func(value *entry) {
+			if hours {
+				collect(rollups["hours"], keyOf(floorDiv(value.time, hourMS)*hourMS, value), value)
 			}
+			if days {
+				collect(rollups["days"], keyOf(start, value), value)
+			}
+		}); err != nil {
+			return nil, 0, err
 		}
-		for key, value := range days {
-			if err := mergeRollup(tx, "days", key, value); err != nil {
-				return err
+		for table, values := range rollups {
+			for key, value := range values {
+				if err := mergeRollup(tx, table, key, value); err != nil {
+					return nil, 0, err
+				}
 			}
 		}
 		rebuilt++
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	store.log("INFO", "请求账本已按服务器时区重建本地日汇总", "days", rebuilt)
-	return nil
+	return tables, rebuilt, nil
 }
 
 // RequestBody 返回请求保存的截断正文

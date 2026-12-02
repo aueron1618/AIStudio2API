@@ -886,6 +886,7 @@ func (worker *Worker) openChat() {
 		worker.chatOpening = false
 		if err == nil && !closed && !stale {
 			worker.chats = append(worker.chats, tab)
+			worker.syncReadyPages()
 		} else if err == nil && worker.selected == tab.contextID {
 			worker.selected = ""
 		}
@@ -949,6 +950,7 @@ func (worker *Worker) releaseChat(tab *chatTab, completed bool) {
 		tab.busy = false
 		worker.notifyChats()
 	}
+	worker.syncReadyPages()
 	worker.mu.Unlock()
 	if !reset {
 		worker.finishRequest(tab.contextID)
@@ -974,6 +976,7 @@ func (worker *Worker) resetChat(tab *chatTab) {
 	}
 	close(tab.resetting)
 	tab.resetting = nil
+	worker.syncReadyPages()
 	worker.notifyChats()
 	worker.mu.Unlock()
 	if err != nil && !closed {

@@ -398,7 +398,10 @@ func (s *server) compactionSummary(ctx context.Context, request responsesRequest
 	if err != nil {
 		return "", nil, err
 	}
-	generate = s.prepareSearch(generate)
+	generate, err = s.prepareSearch(generate)
+	if err != nil {
+		return "", nil, err
+	}
 	if err := inlineRemoteMedia(ctx, generate.Contents); err != nil {
 		return "", nil, err
 	}
@@ -419,9 +422,7 @@ func (s *server) handleResponsesCompact(w http.ResponseWriter, r *http.Request) 
 	id := newID("resp")
 	prepared, err := s.prepareResponses(r.Context(), &request, id, false)
 	if err != nil {
-		if shouldWriteRequestError(r, err) {
-			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
-		}
+		writeResponsesPreparationError(w, r, err)
 		return
 	}
 	item, retained, _, usage, err := s.compactResponses(r.Context(), request, prepared.previous, id)

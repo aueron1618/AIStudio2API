@@ -368,7 +368,7 @@ WARN  account@example.com  账号切换 model=gemini-3.7-flash status=403 code=7
 
 记录：
 
-- `/v1` 与 `/v1beta` 通过 API key 校验的每个 POST 请求完成后写入一行：请求 ID、完成时间、协议、路径、模型、账户、通道、HTTP 状态、`request.state`、耗时、首个上游事件、排队时间、token 用量（含缓存命中数）、工具调用数、错误摘要，以及最终结果之前未成功的上游尝试
+- `/v1` 与 `/v1beta` 通过 API key 校验的每个 POST 请求完成后写入一行：请求 ID、完成时间、协议、路径、模型、账户、通道、所用 API key 的脱敏标识（`••••` 加 key 的末 4 个字符，不足 8 个字符的 key 只显示后一半；末几位相同的 key 记为同一个标识）、HTTP 状态、`request.state`、耗时、首个上游事件、排队时间、token 用量（含缓存命中数）、工具调用数、错误摘要，以及最终结果之前未成功的上游尝试
 - 写入由后台协程批量提交，响应照常返回；等待写入的记录超过 4096 条时丢弃新记录，写入恢复后输出丢弃数
 - 记录与汇总按服务器本地日整日保留 90 天
 
@@ -376,7 +376,7 @@ WARN  account@example.com  账号切换 model=gemini-3.7-flash status=403 code=7
 
 - 同一事务按 UTC 小时与服务器本地日累加汇总与耗时分布
 - 查询时完整落在范围与单个分桶内的本地日读取日汇总，其余整小时读取小时汇总，范围边缘与跨分桶的部分读取原始记录
-- 服务器时区变化后，下次启动时从小时汇总与原始记录重建本地日汇总
+- 小时与日汇总可由原始记录重建：启动时汇总表的定义与当前版本不同，或服务器时区变化使本地日汇总的起点不再是零点，就清空对应的汇总表并从原始记录重新累加
 
 查询与费用：
 
@@ -384,13 +384,13 @@ WARN  account@example.com  账号切换 model=gemini-3.7-flash status=403 code=7
 - 看板的估算费用按 Gemini API 与 Vertex AI 公布的当前文本单价从原始记录逐条计算，缓存命中的输入按缓存单价计算
 
 ```text
-INFO  service  请求账本已按服务器时区重建本地日汇总 days=<COUNT>
+INFO  service  请求账本已从请求记录重建汇总 tables=<TABLES> days=<COUNT> elapsed=<DURATION>
 WARN  service  请求账本写入队列已满 dropped=<COUNT>
 ERROR service  请求账本写入失败 records=<COUNT> error=<ERROR>
 ERROR service  请求账本清理失败 error=<ERROR>
 ```
 
-固定 Build 入口 `/build/v1` 使用同一账本。`requested_model` 保留客户端请求名，`response_model` 记录实际响应名；旧 `model` 字段与已有数据库仍可读取。用量表、详情和 CSV 保留这两种模型，便于追踪别名/映射。鉴权失败可计为失败请求，但不从未校验的请求体、查询串或 URL 提取模型/账户/正文，路径只保留脱敏路由模板。
+固定 Build 入口 `/build/v1` 使用同一账本。`requested_model` 保留客户端请求名，`response_model` 记录实际响应名；旧 `model` 字段与已有数据库仍可读取。用量表、详情和 CSV 保留这两种模型，便于追踪别名/映射。鉴权失败只记录脱敏访问日志，不写入用量账本，也不从未校验的请求体、查询串或 URL 提取模型、账户或正文。
 
 请求记录的 `average_tokens_per_second` 沿用日志的端到端口径，即思考与回复 token 总数除以总耗时。新记录直接保存日志已计算的值，不因账本耗时的毫秒截断而重算；旧记录使用同一计算入口从已有 token 与耗时指标补齐。界面只格式化该结果，不另外扣除首字等待时间。
 

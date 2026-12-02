@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +22,7 @@ import (
 type managedService interface {
 	aistudio.Service
 	State() string
+	modelUnavailable(string) error
 	ApplyCapacity(warmTarget int, maxActive int, startupConcurrency int, perAccountConcurrency int)
 	SetAPIKeyAccounts(map[string][]string)
 	ApplyHotConfig(config.Config)
@@ -444,6 +446,8 @@ type requestSettings struct {
 	userMessageRewrite string
 	thinkingGuard      bool
 	antiTruncation     bool
+	// sillyTavernKeys 是 For SillyTavern 各项生效的 API key，为空时对全部请求生效
+	sillyTavernKeys []string
 }
 
 // requestSettingsOf 返回 cfg 中只决定新请求行为的设置
@@ -457,7 +461,13 @@ func requestSettingsOf(cfg config.Config) *requestSettings {
 		userMessageRewrite: cfg.UserMessageRewrite,
 		thinkingGuard:      cfg.ThinkingGuard,
 		antiTruncation:     cfg.AntiTruncation,
+		sillyTavernKeys:    config.ScopedAPIKeys(cfg.SillyTavernAPIKeys, cfg.ProxyAPIKey),
 	}
+}
+
+// sillyTavern 判断请求所用的 API key 是否在 For SillyTavern 各项的生效范围内
+func (settings *requestSettings) sillyTavern(ctx context.Context) bool {
+	return len(settings.sillyTavernKeys) == 0 || slices.Contains(settings.sillyTavernKeys, aistudio.APIKeyFromContext(ctx))
 }
 
 // responseModes 返回已保存的非流式保活与假流式设置
@@ -516,7 +526,7 @@ func (manager *runtimeManager) CountTokens(ctx context.Context, request aistudio
 
 // Generate 由当前生成服务生成事件流
 func (manager *runtimeManager) Generate(ctx context.Context, request aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
-	if settings := manager.settings.Load(); settings != nil {
+	if settings := manager.settings.Load(); settings != nil && settings.sillyTavern(ctx) {
 		if request.UserMessageRewrite == "" {
 			request.UserMessageRewrite = settings.userMessageRewrite
 		}

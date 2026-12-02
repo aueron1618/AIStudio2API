@@ -271,7 +271,8 @@ func runServer(ctx context.Context, cfg config.Config, manager *runtimeManager, 
 		MediaDir:         filepath.Join("runtime", "media"), MediaLimit: mediaLimit, MediaLinks: manager.mediaLinks,
 		ResponseModes: manager.responseModes, WaitLaunch: manager.WaitLaunch,
 		SearchSettings: manager.searchSettings, EgressProxy: manager.egressProxy, States: manager.states,
-		AntiTruncation: manager.antiTruncationEnabled, PickPath: manager.pickPath,
+		AntiTruncation: manager.antiTruncationEnabled, PickPath: manager.pickPath, VoicesDir: filepath.Join("runtime", "voices"),
+		ModelUnavailable: manager.modelUnavailable,
 	})
 	server := &http.Server{
 		Handler:           rootHandler(apiHandler),

@@ -5,11 +5,61 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestAssistantMediaFilterRestoresTokenCountPositions(t *testing.T) {
+	unsupported := &Blob{MIME: "image/gif", Data: []byte{1}}
+	supported := &Blob{MIME: "audio/L16; rate=16000", Data: []byte{2}}
+	contents := []Content{
+		{Role: RoleUser, Parts: []Part{{InlineData: unsupported}}},
+		{Role: RoleAssistant, Parts: []Part{{InlineData: unsupported}}},
+		{Role: RoleAssistant, Parts: []Part{
+			{InlineData: unsupported}, {Text: "fixture"}, {InlineData: unsupported, ThoughtSignature: "signed"}, {InlineData: supported},
+		}},
+	}
+	filtered, mapping := dropUnsupportedAssistantMedia(contents, true)
+	if len(filtered) != 2 || len(filtered[1].Parts) != 3 || filtered[0].Parts[0].InlineData != unsupported ||
+		!filtered[1].Parts[1].SignatureOnly() || filtered[1].Parts[1].ThoughtSignature != "signed" ||
+		filtered[1].Parts[2].InlineData != supported || len(contents[2].Parts) != 4 {
+		t.Fatalf("unexpected filtered contents: %+v", filtered)
+	}
+	counts := []ContentTokens{{RoleTokens: 2, PartTokens: []int64{4}}, {RoleTokens: 3, PartTokens: []int64{5, 0, 9}}}
+	want := []ContentTokens{counts[0], {PartTokens: []int64{0}}, {RoleTokens: 3, PartTokens: []int64{0, 5, 0, 9}}}
+	if got := mapping.restore(counts, false); !reflect.DeepEqual(got, want) {
+		t.Fatalf("restored counts=%+v, want %+v", got, want)
+	}
+}
+
+func TestPageDriveDenialIsKnownOnlyWhenConfirmed(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ready bool
+		token string
+		deny  bool
+		known bool
+	}{
+		{name: "still loading"},
+		{name: "startup request failed", ready: true},
+		{name: "authorized", ready: true, token: "fixture", known: true},
+		{name: "grant denied", ready: true, deny: true, known: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ready := make(chan struct{})
+			runtime := &goWAARuntime{tokenReady: ready, accessToken: tc.token, driveAccessDenied: tc.deny}
+			if tc.ready {
+				close(ready)
+			}
+			if denied, known := runtime.driveDeniedFast(); denied != tc.deny || known != tc.known {
+				t.Fatalf("denied=%v known=%v, want %v %v", denied, known, tc.deny, tc.known)
+			}
+		})
+	}
+}
 
 func TestQuotaCooldownForError(t *testing.T) {
 	now := time.Date(2026, 10, 19, 18, 17, 20, 0, time.UTC)

@@ -17,6 +17,8 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 )
 
+const maskedFixtureKey = "\u2022\u2022\u2022\u2022test"
+
 // TestLedgerUsageAndBodies 验证关闭前排队的记录落盘、当前与上一周期分开汇总、正文只保留最近条数
 func TestLedgerUsageAndBodies(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "requests.db")
@@ -138,18 +140,29 @@ func TestAccountUsageSeedFromReopenedLedger(t *testing.T) {
 }
 
 func TestLedgerModelFieldsMigration(t *testing.T) {
+	local := time.Local
+	time.Local = time.UTC
+	t.Cleanup(func() { time.Local = local })
+	const model = "gemini-2.5-flash"
 	const legacySchema = `CREATE TABLE requests (
  id TEXT PRIMARY KEY, time INTEGER NOT NULL, protocol TEXT NOT NULL, path TEXT NOT NULL,
  model TEXT NOT NULL, account TEXT NOT NULL, channel TEXT NOT NULL, status INTEGER NOT NULL, state TEXT NOT NULL,
  duration_ms INTEGER NOT NULL, first_event_ms INTEGER NOT NULL, queue_ms INTEGER NOT NULL,
  input_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, reply_tokens INTEGER NOT NULL,
  total_tokens INTEGER NOT NULL, tool_calls INTEGER NOT NULL, error TEXT NOT NULL, attempts TEXT NOT NULL)`
+	const legacyRollupColumns = `
+ start INTEGER NOT NULL, model TEXT NOT NULL, account TEXT NOT NULL, channel TEXT NOT NULL, protocol TEXT NOT NULL,
+ state TEXT NOT NULL, status INTEGER NOT NULL, requests INTEGER NOT NULL,
+ input_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, reply_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL,
+ duration_ms INTEGER NOT NULL, first_event_ms INTEGER NOT NULL, first_events INTEGER NOT NULL, queue_ms INTEGER NOT NULL,
+ duration_hist BLOB NOT NULL, first_event_hist BLOB NOT NULL, last_time INTEGER NOT NULL, cached_tokens INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY (start, model, account, channel, protocol, state, status)`
 	for _, tc := range []struct {
 		name, columns string
 		cached        bool
 	}{
 		{"legacy", "", false}, {"requested_only", "requested_model", false}, {"response_only", "response_model", false},
-		{"fork", "requested_model,response_model", false}, {"upstream", "", true},
+		{"fork", "requested_model,response_model", true}, {"base", "", true}, {"upstream", "api_key", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "requests.db")
@@ -171,23 +184,55 @@ func TestLedgerModelFieldsMigration(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for _, table := range []string{"hours", "days"} {
-				oldColumns := strings.Replace(rollupColumns, ", cached_tokens INTEGER NOT NULL DEFAULT 0", "", 1)
+			now := time.Now().UTC().Truncate(time.Hour).Add(-30 * time.Minute)
+			for _, table := range rollupTables {
+				oldColumns := legacyRollupColumns
+				if tc.name == "upstream" {
+					oldColumns = rollupColumns
+				}
 				if _, err := db.Exec(`CREATE TABLE ` + table + ` (` + oldColumns + `) WITHOUT ROWID`); err != nil {
 					t.Fatal(err)
 				}
+				if tc.name == "upstream" {
+					continue
+				}
+				start := now.Truncate(time.Hour)
+				if table == "days" {
+					start = now.Truncate(24 * time.Hour)
+				}
+				if _, err := db.Exec(`INSERT INTO `+table+` VALUES (?,?, 'account','build','openai-chat','completed',200,
+ 1,10,10,30,40,100,20,1,0,X'',X'',?,0)`, start.UnixMilli(), model, now.UnixMilli()); err != nil {
+					t.Fatal(err)
+				}
 			}
-			now := time.Now().UTC().Truncate(time.Millisecond)
 			if _, err := db.Exec(`INSERT INTO requests (
  id, time, protocol, path, model, account, channel, status, state,
  duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, tool_calls, error, attempts)
- VALUES ('old',?,'openai-chat','/v1/chat/completions','legacy-model','account','build',200,'completed',100,20,0,0,10,30,40,0,'','[]')`, now.UnixMilli()); err != nil {
+ VALUES ('old',?,'openai-chat','/v1/chat/completions',?,'account','build',200,'completed',100,20,0,10,10,30,40,0,'','[]')`, now.UnixMilli(), model); err != nil {
 				t.Fatal(err)
+			}
+			var oldKey, oldRequested, oldResponse string
+			switch tc.name {
+			case "upstream":
+				oldKey = "\u2022\u2022\u2022\u2022prev"
+				if _, err := db.Exec(`ALTER TABLE requests ADD COLUMN reply_tool INTEGER NOT NULL DEFAULT 0;
+ UPDATE requests SET api_key = ?, reply_tool = 1`, oldKey); err != nil {
+					t.Fatal(err)
+				}
+			case "fork":
+				oldRequested, oldResponse = "old-alias", "old-response"
+				if _, err := db.Exec(`UPDATE requests SET requested_model = ?, response_model = ?`, oldRequested, oldResponse); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			logs := func(level, message string, attrs ...any) { t.Errorf("%s %s %v", level, message, attrs) }
+			logs := func(level, message string, attrs ...any) {
+				if level != "INFO" {
+					t.Errorf("%s %s %v", level, message, attrs)
+				}
+			}
 			store, err := Open(path, logs)
 			if err != nil {
 				t.Fatal(err)
@@ -195,8 +240,9 @@ func TestLedgerModelFieldsMigration(t *testing.T) {
 			defer store.Close()
 			latency := time.Second + 500*time.Microsecond
 			average := api.AverageTokensPerSecond(20, latency)
-			store.Record(Row{ID: "new", Time: now.Add(time.Millisecond), Model: "resolved-model",
-				RequestedModel: "requested-alias", ResponseModel: "response-json-model", CachedTokens: 3, State: "completed",
+			store.Record(Row{ID: "new", Time: now.Add(time.Millisecond), Model: model, Account: "account", Channel: "build",
+				Protocol: "openai-chat", APIKey: maskedFixtureKey, Status: 200, State: "completed",
+				RequestedModel: "requested-alias", ResponseModel: "response-json-model", InputTokens: 5, CachedTokens: 3,
 				Proof: api.ProofTiming{Total: 15 * time.Millisecond, Lock: time.Millisecond, Interaction: 2 * time.Millisecond,
 					Refresh: 4 * time.Millisecond, Compute: 8 * time.Millisecond},
 				Duration: latency, ReplyTokens: 15, ReasoningTokens: 5, TotalTokens: 20, AverageTokensPerSecond: average})
@@ -212,7 +258,7 @@ func TestLedgerModelFieldsMigration(t *testing.T) {
 			if err != nil || len(page.Items) != 2 {
 				t.Fatalf("page=%+v err=%v", page, err)
 			}
-			if record := page.Items[0]; record.ID != "new" || record.Model != "resolved-model" || record.RequestedModel != "requested-alias" || record.ResponseModel != "response-json-model" || record.CachedTokens != 3 {
+			if record := page.Items[0]; record.ID != "new" || record.Model != model || record.RequestedModel != "requested-alias" || record.ResponseModel != "response-json-model" || record.APIKey != maskedFixtureKey || record.CachedTokens != 3 {
 				t.Fatalf("new record=%+v", record)
 			}
 			if record := page.Items[0]; record.AverageTokensPerSecond != average || record.DurationMS != 1000 {
@@ -221,7 +267,7 @@ func TestLedgerModelFieldsMigration(t *testing.T) {
 			if record := page.Items[0]; record.ProofMS != 15 || record.ProofPhases.LockMS != 1 || record.ProofPhases.InteractionMS != 2 || record.ProofPhases.RefreshMS != 4 || record.ProofPhases.ComputeMS != 8 {
 				t.Fatalf("proof timing lost during combined schema migration: %+v", record)
 			}
-			if record := page.Items[1]; record.ID != "old" || record.Model != "legacy-model" || record.RequestedModel != "" || record.ResponseModel != "" || record.CachedTokens != 0 {
+			if record := page.Items[1]; record.ID != "old" || record.Model != model || record.RequestedModel != oldRequested || record.ResponseModel != oldResponse || record.APIKey != oldKey || record.CachedTokens != 0 {
 				t.Fatalf("old record=%+v", record)
 			}
 			if record := page.Items[1]; record.AverageTokensPerSecond != 400 {
@@ -229,6 +275,23 @@ func TestLedgerModelFieldsMigration(t *testing.T) {
 			}
 			if record := page.Items[1]; record.ProofMS != 0 || record.ProofPhases != (api.ProofPhasesMS{}) {
 				t.Fatalf("legacy record gained invented proof timing: %+v", record)
+			}
+			for _, bucket := range []time.Duration{time.Minute, time.Hour, 24 * time.Hour} {
+				from := now.Truncate(bucket)
+				query := api.UsageQuery{From: from, To: from.Add(bucket), Bucket: bucket, Location: time.UTC, Stack: "api_key"}
+				report, err := store.Usage(t.Context(), query)
+				if err != nil || report.Totals.Requests != 2 || report.Totals.TotalTokens != 60 || len(report.Groups["api_key"]) != 2 || len(report.Series) != 2 {
+					t.Fatalf("%s aggregate lost or duplicated a request: %+v, %v", bucket, report, err)
+				}
+				if before, after := report.APIKeyCost[oldKey], report.APIKeyCost[maskedFixtureKey]; before <= 0 || after <= 0 || math.Abs(before+after-report.Cost) > 1e-12 {
+					t.Fatalf("%s key costs=%v want sum %v", bucket, report.APIKeyCost, report.Cost)
+				}
+				query.Filters = api.UsageFilters{"api_key": {oldKey}}
+				filtered, err := store.Usage(t.Context(), query)
+				if err != nil || filtered.Totals.Requests != 1 || filtered.Totals.TotalTokens != 40 || filtered.Cost != report.APIKeyCost[oldKey] ||
+					len(filtered.APIKeyCost) != 1 || !slices.Contains(filtered.Options["api_key"], maskedFixtureKey) {
+					t.Fatalf("%s API key filter misstated legacy usage: %+v, %v", bucket, filtered, err)
+				}
 			}
 		})
 	}
@@ -299,7 +362,7 @@ func TestExportRecordsModelColumns(t *testing.T) {
 	defer store.Close()
 	now := time.Now().UTC()
 	if err := store.write([]write{
-		{row: &Row{ID: "new", Time: now.Add(time.Millisecond), Model: "resolved-model", RequestedModel: "=requested", ResponseModel: "+response"}},
+		{row: &Row{ID: "new", Time: now.Add(time.Millisecond), Model: "resolved-model", RequestedModel: "=requested", ResponseModel: "+response", APIKey: maskedFixtureKey}},
 		{row: &Row{ID: "old", Time: now, Model: "legacy-model"}},
 	}); err != nil {
 		t.Fatal(err)
@@ -313,7 +376,7 @@ func TestExportRecordsModelColumns(t *testing.T) {
 		t.Fatalf("records=%v err=%v", records, err)
 	}
 	wantHeader := []string{
-		"time", "id", "protocol", "path", "model", "account", "channel", "status", "state", "duration_ms", "first_event_ms",
+		"time", "id", "protocol", "path", "model", "account", "channel", "api_key", "status", "state", "duration_ms", "first_event_ms",
 		"queue_ms", "input_tokens", "cached_tokens", "reasoning_tokens", "reply_tokens", "total_tokens", "tool_calls", "error", "attempts",
 		"requested_model", "response_model",
 		"proof_ms", "proof_lock_ms", "proof_interaction_ms", "proof_refresh_ms", "proof_compute_ms",
@@ -321,10 +384,10 @@ func TestExportRecordsModelColumns(t *testing.T) {
 	if !slices.Equal(records[0], wantHeader) {
 		t.Fatalf("header=%v want=%v", records[0], wantHeader)
 	}
-	if record := records[1]; record[1] != "new" || record[4] != "resolved-model" || record[13] != "0" || record[19] != "[]" || record[20] != "'=requested" || record[21] != "'+response" {
+	if record := records[1]; record[1] != "new" || record[4] != "resolved-model" || record[7] != maskedFixtureKey || record[14] != "0" || record[20] != "[]" || record[21] != "'=requested" || record[22] != "'+response" {
 		t.Fatalf("new record=%v", record)
 	}
-	if record := records[2]; record[1] != "old" || record[4] != "legacy-model" || record[13] != "0" || record[19] != "[]" || record[20] != "" || record[21] != "" {
+	if record := records[2]; record[1] != "old" || record[4] != "legacy-model" || record[7] != "" || record[14] != "0" || record[20] != "[]" || record[21] != "" || record[22] != "" {
 		t.Fatalf("old record=%v", record)
 	}
 }

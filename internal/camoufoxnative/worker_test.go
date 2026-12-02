@@ -19,6 +19,10 @@ func TestReloadFailureReleasesPageSetupAndClosesInvalidRuntime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, peer, commands := newBiDiTestClient(t)
 		worker := &Worker{client: client, connection: client.connection, contextID: "old", page: "old-page", tabs: map[string]*tabUse{"old": {}}, chats: []*chatTab{{contextID: "old", page: "old-page"}}}
+		worker.syncReadyPages()
+		if worker.ReadyPages() != 1 {
+			t.Fatal("initial page was not reported ready")
+		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		done := make(chan error, 1)
@@ -53,6 +57,9 @@ func TestReloadFailureReleasesPageSetupAndClosesInvalidRuntime(t *testing.T) {
 		navigate := requireBiDiTestCommand(t, commands)
 		if navigate.Method != "browsingContext.navigate" || navigate.Params["url"] != aiStudioOrigin+"/prompts/new_chat?model=&temporary=true" {
 			t.Fatalf("new cold-start navigation = %+v", navigate)
+		}
+		if worker.ReadyPages() != 0 {
+			t.Fatal("in-place reload advertised the resetting tab")
 		}
 		cancel()
 		removed := map[string]bool{}
@@ -89,6 +96,9 @@ func TestReloadFailureReleasesPageSetupAndClosesInvalidRuntime(t *testing.T) {
 		}
 		if !worker.closed || !worker.released || worker.page != "" || len(client.channels) != 0 || len(client.loads) != 0 {
 			t.Fatal("failed reload retained page handles or load resources")
+		}
+		if worker.ReadyPages() != 0 {
+			t.Fatal("closed worker advertised a ready tab")
 		}
 	})
 }

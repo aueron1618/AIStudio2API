@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -210,20 +211,25 @@ func TestRootChannelRoutes(t *testing.T) {
 
 func TestAssistantModelAliasesUseBuildRoutes(t *testing.T) {
 	models := []aistudio.Model{
-		{ID: "shared", Methods: []string{"generateContent"}, Channels: []string{"playground"}, Capabilities: map[string]bool{"chat_model": true}},
+		{ID: "shared", Methods: []string{"generateContent"}, Channels: []string{"playground", "build"},
+			Capabilities: map[string]bool{"chat_model": true}, CapabilityOptions: map[string][]string{"aliases": {"shared-alt"}}},
 		{ID: "shared-build", Methods: []string{"generateContent"}, Channels: []string{"assistant"},
 			Capabilities: map[string]bool{"assistant_route": true, "chat_model": true}, CapabilityOptions: map[string][]string{"aliases": {"assistant-alt"}}},
 	}
 	account := &aistudio.Account{ID: "assistant@example.test", Config: accountTestConfig("assistant@example.test"), State: aistudio.AccountReady}
 	pool := aistudio.NewAccountPool([]*aistudio.Account{account}, 1)
-	pool.SetUpstreamChannels([]aistudio.Channel{aistudio.ChannelPlayground})
+	pool.SetUpstreamChannels([]aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild})
 	if err := pool.SetCatalog(account.ID, aistudio.BenefitTierFree, models); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.SetBuildCatalog(account.ID, models[:1]); err != nil {
 		t.Fatal(err)
 	}
 	service := &trackedService{pool: pool, models: models}
 	service.SetRequestPolicy([]config.ModelAlias{{Alias: "friendly", Model: "shared-build(high)"}}, config.DefaultMaxAccountSwitches)
 	const antiPrefix = "\u6297\u622a\u65ad-"
-	handler := api.NewHandler(service, api.Config{AntiTruncation: func() bool { return true }})
+	manager := &runtimeManager{current: &runtimeGeneration{service: service}}
+	handler := api.NewHandler(service, api.Config{AntiTruncation: func() bool { return true }, ModelUnavailable: manager.modelUnavailable})
 	for _, prefix := range []string{"/v1", "/build/v1"} {
 		for _, name := range []string{"shared-build", "assistant-alt", "friendly", antiPrefix + "shared-build", antiPrefix + "assistant-alt", antiPrefix + "friendly"} {
 			response := httptest.NewRecorder()
@@ -245,5 +251,54 @@ func TestAssistantModelAliasesUseBuildRoutes(t *testing.T) {
 	}
 	if got := service.mappedModel("friendly(low)"); got != "shared-build(low)" {
 		t.Fatalf("model mapping lost assistant selection or reasoning override: %q", got)
+	}
+
+	cfg := config.Default()
+	cfg.BuildChatModels = false
+	cfg.HideModels = "models/shared-alt, models/private, " + antiPrefix + "shared"
+	cfg.ModelMapping = "friendly:assistant-alt(high), private:shared, visible:shared"
+	service.ApplyHotConfig(cfg)
+	for _, name := range []string{"shared-build", "assistant-alt", "friendly", antiPrefix + "friendly", "shared-alt", "private", antiPrefix + "shared"} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/build/v1/models/"+url.PathEscape(name), nil))
+		if response.Code != http.StatusNotFound {
+			t.Errorf("hidden model %s is still exposed on /build/v1: %d %s", name, response.Code, response.Body)
+		}
+	}
+	for _, name := range []string{"shared", "visible", antiPrefix + "visible"} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/build/v1/models/"+url.PathEscape(name), nil))
+		if response.Code != http.StatusOK {
+			t.Errorf("ordinary Build model %s lost when assistant models were disabled: %d %s", name, response.Code, response.Body)
+		}
+	}
+	for _, name := range []string{"models/private(high)[1m]", "models/friendly(low)", "shared-alt"} {
+		if _, err := service.CountTokens(t.Context(), aistudio.TokenCountRequest{Model: name}); !errors.Is(err, aistudio.ErrModelNotFound) {
+			t.Errorf("countTokens accepted hidden alias %q: %v", name, err)
+		}
+	}
+	if model, ok := api.LookupPublicModel(service.catalogModels(), "assistant-alt"); !ok || model.ID != "shared-build" {
+		t.Fatalf("public visibility removed model from the admin catalog: %+v", model)
+	}
+	if model, ok := api.LookupPublicModel(service.catalogModels(), "shared-alt"); !ok || model.ID != "shared" {
+		t.Fatalf("public projection mutated managed catalog aliases: %+v", model)
+	}
+
+	cfg.BuildChatModels = true
+	cfg.HideModels = "models/shared"
+	cfg.ModelMapping = "friendly:shared-alt(high),shared-build:shared"
+	service.ApplyHotConfig(cfg)
+	ctx := aistudio.ContextWithChannel(t.Context(), aistudio.ChannelBuild)
+	public, err := service.Models(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"shared", "shared-alt", "friendly", "shared-build"} {
+		if _, ok := api.LookupPublicModel(public, name); ok {
+			t.Errorf("catalog lists %q despite its hidden target", name)
+		}
+		if _, err := service.CountTokens(ctx, aistudio.TokenCountRequest{Model: name}); !errors.Is(err, aistudio.ErrModelNotFound) {
+			t.Errorf("countTokens accepted %q despite its hidden target: %v", name, err)
+		}
 	}
 }

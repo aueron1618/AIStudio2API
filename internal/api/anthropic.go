@@ -144,7 +144,11 @@ func (s *server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	declaredSearch := generateRequest.Tools.GoogleSearch != nil || slices.Contains(generateRequest.Tools.Google, "google_search")
-	generateRequest = s.prepareSearch(generateRequest)
+	generateRequest, err = s.prepareSearch(generateRequest)
+	if err != nil {
+		writeAnthropicRequestError(w, err)
+		return
+	}
 	generateRequest.Unary = !request.Stream || s.responseModes().FakeStream
 	media := s.mediaOutputFor(r)
 	if !request.Stream {
@@ -247,7 +251,7 @@ func (s *server) writeAnthropicPrefill(w http.ResponseWriter, r *http.Request, r
 	one := int64(1)
 	generateRequest.Config.MaxOutputTokens = &one
 	generateRequest.Unary = true
-	events, err := s.service.Generate(r.Context(), generateRequest)
+	events, err := s.generate(r.Context(), generateRequest)
 	var generated generationResult
 	if err == nil {
 		generated, err = consumeEvents(r.Context(), events)
@@ -331,7 +335,11 @@ func (s *server) countAnthropicTokens(w http.ResponseWriter, r *http.Request, re
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return 0, err
 	}
-	generateRequest = s.prepareSearch(generateRequest)
+	generateRequest, err = s.prepareSearch(generateRequest)
+	if err != nil {
+		writeAnthropicRequestError(w, err)
+		return 0, err
+	}
 	count, err := s.countTokens(r.Context(), aistudio.TokenCountRequest{
 		Model: generateRequest.Model, System: generateRequest.System, Contents: generateRequest.Contents,
 		Tools: generateRequest.Tools,

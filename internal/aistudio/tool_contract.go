@@ -202,6 +202,65 @@ func validationSchema(value any) any {
 	return schema
 }
 
+// toolContractState 保存单个生成流的工具约束校验状态
+type toolContractState struct {
+	contract       *toolContract
+	calls          int
+	serverSideUsed bool
+	failed         bool
+}
+
+func (contract *toolContract) newState() *toolContractState {
+	if contract == nil {
+		return nil
+	}
+	return &toolContractState{contract: contract}
+}
+
+// push 校验并转发单个事件，下游停止接收时返回 false
+func (state *toolContractState) push(event Event, send func(Event) bool) bool {
+	if state == nil {
+		return send(event)
+	}
+	if state.failed {
+		return true
+	}
+	var err error
+	if event.Kind == EventGrounding || event.Kind == EventExecutableCode || event.Kind == EventCodeExecutionResult || event.Kind == EventServerToolCall {
+		state.serverSideUsed = true
+	}
+	if event.Kind == EventToolCall && event.FunctionCall != nil {
+		state.calls++
+		call := event.FunctionCall
+		switch {
+		case !state.contract.names[call.Name]:
+			err = fmt.Errorf("上游返回了未选择的函数 %q", call.Name)
+		case state.contract.parallel != nil && !*state.contract.parallel && state.calls > 1:
+			err = fmt.Errorf("上游违反单次工具调用约束")
+		default:
+			if schema := state.contract.schemas[call.Name]; schema != nil {
+				value, decodeErr := jsonschema.UnmarshalJSON(bytes.NewReader(call.Arguments))
+				if decodeErr != nil {
+					err = decodeErr
+				} else {
+					err = schema.Validate(value)
+				}
+				if err != nil {
+					err = fmt.Errorf("上游 function %q 参数违反 strict Schema: %w", call.Name, err)
+				}
+			}
+		}
+	}
+	if event.Kind == EventFinish && state.contract.required && state.calls == 0 && !(state.contract.serverSide && state.serverSideUsed) {
+		err = fmt.Errorf("上游未返回 required tool call")
+	}
+	if err != nil {
+		event = Event{Kind: EventError, Err: err, AntiTruncationToolCalls: event.AntiTruncationToolCalls}
+		state.failed = true
+	}
+	return send(event)
+}
+
 // forward 在完整工具事件发送给客户端前核对显式约束
 func (contract *toolContract) forward(ctx context.Context, source <-chan Event) <-chan Event {
 	if contract == nil {
@@ -210,49 +269,17 @@ func (contract *toolContract) forward(ctx context.Context, source <-chan Event) 
 	destination := make(chan Event, 8)
 	go func() {
 		defer close(destination)
-		calls := 0
-		serverSideUsed := false
-		failed := false
-		for event := range source {
-			if failed {
-				continue
-			}
-			var err error
-			if event.Kind == EventGrounding || event.Kind == EventExecutableCode || event.Kind == EventCodeExecutionResult || event.Kind == EventServerToolCall {
-				serverSideUsed = true
-			}
-			if event.Kind == EventToolCall && event.FunctionCall != nil {
-				calls++
-				call := event.FunctionCall
-				switch {
-				case !contract.names[call.Name]:
-					err = fmt.Errorf("上游返回了未选择的函数 %q", call.Name)
-				case contract.parallel != nil && !*contract.parallel && calls > 1:
-					err = fmt.Errorf("上游违反单次工具调用约束")
-				default:
-					if schema := contract.schemas[call.Name]; schema != nil {
-						value, decodeErr := jsonschema.UnmarshalJSON(bytes.NewReader(call.Arguments))
-						if decodeErr != nil {
-							err = decodeErr
-						} else {
-							err = schema.Validate(value)
-						}
-						if err != nil {
-							err = fmt.Errorf("上游 function %q 参数违反 strict Schema: %w", call.Name, err)
-						}
-					}
-				}
-			}
-			if event.Kind == EventFinish && contract.required && calls == 0 && !(contract.serverSide && serverSideUsed) {
-				err = fmt.Errorf("上游未返回 required tool call")
-			}
-			if err != nil {
-				event = Event{Kind: EventError, Err: err, AntiTruncationToolCalls: event.AntiTruncationToolCalls}
-				failed = true
-			}
+		state := contract.newState()
+		send := func(event Event) bool {
 			select {
 			case destination <- event:
+				return true
 			case <-ctx.Done():
+				return false
+			}
+		}
+		for event := range source {
+			if !state.push(event, send) {
 				return
 			}
 		}

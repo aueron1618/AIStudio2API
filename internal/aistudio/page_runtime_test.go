@@ -474,6 +474,39 @@ func TestGoPageCloseCancelsUnreadBodyAndScheduledRequests(t *testing.T) {
 	}
 }
 
+func TestGoPageStartupTokenDistinguishesDriveDenialFromFailure(t *testing.T) {
+	for _, test := range []struct {
+		name, body string
+		status     int
+		denied     bool
+		token      string
+	}{
+		{name: "granted", status: http.StatusOK, body: `["fixture-token"]`, token: "fixture-token"},
+		{name: "missing Drive grant", status: http.StatusUnauthorized, body: `[16,"unauthorized_client"]`, denied: true},
+		{name: "expired login", status: http.StatusUnauthorized, body: `[16,"invalid session"]`},
+		{name: "server unavailable", status: http.StatusServiceUnavailable},
+		{name: "canceled request"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runtime, _ := newTestGoPageRuntime(t, &pageTestTransport{roundTrip: func(request *http.Request) (*http.Response, error) {
+				if test.status == 0 {
+					return nil, context.Canceled
+				}
+				response := pageTestResponse(request, test.body)
+				response.StatusCode = test.status
+				return response, nil
+			}})
+			runtime.tokenReady = make(chan struct{})
+			runtime.loadPageToken(t.Context(), "fixture-key", "fixture-visit", pageStartupRPCs[1][0])
+			token, at := runtime.pageTokenEntry()
+			denied, known := runtime.driveDeniedFast()
+			if denied != test.denied || known != (test.denied || test.token != "") || token != test.token || at.IsZero() != (token == "") {
+				t.Fatalf("Drive token present = %t, timestamp present = %t, denied = %t, known = %t", token != "", !at.IsZero(), denied, known)
+			}
+		})
+	}
+}
+
 func TestGoPageCompanionKeepsLeaseAndAdmissionUntilJoined(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		account := &Account{ID: "fixture", Config: AccountConfig{Enabled: true}, State: AccountReady}
@@ -492,7 +525,7 @@ func TestGoPageCompanionKeepsLeaseAndAdmissionUntilJoined(t *testing.T) {
 		caller, cancel := context.WithCancel(source)
 		defer cancel()
 		started, completed := make(chan struct{}), make(chan struct{})
-		runtime.scheduleContext(caller, 0, func(ctx context.Context) {
+		if !runtime.startBackground(caller, func(ctx context.Context) {
 			if got, ok := AccountLeaseFromContext(ctx); !ok || got != lease || ChannelFromContext(ctx) != ChannelBuild || contextAccount(ctx) != account.ID {
 				t.Error("companion lost its leased account or fixed channel")
 			}
@@ -505,7 +538,9 @@ func TestGoPageCompanionKeepsLeaseAndAdmissionUntilJoined(t *testing.T) {
 			close(started)
 			<-ctx.Done()
 			close(completed)
-		})
+		}) {
+			t.Fatal("open page rejected a companion")
+		}
 		<-started
 		cancel()
 		if err := lease.Release(); err != nil {
@@ -522,6 +557,9 @@ func TestGoPageCompanionKeepsLeaseAndAdmissionUntilJoined(t *testing.T) {
 		}
 		if err := runtime.Close(); err != nil {
 			t.Fatal(err)
+		}
+		if runtime.startBackground(caller, func(context.Context) {}) {
+			t.Fatal("closed page accepted a companion")
 		}
 		select {
 		case <-completed:

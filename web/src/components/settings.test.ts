@@ -135,6 +135,10 @@ const config: ServiceConfig = {
   strip_thought_signatures: false,
   media_output: 'inline',
   media_base_url: '',
+  build_chat_models: true,
+  hide_models: '',
+  generate_content_accounts: '',
+  sillytavern_api_keys: '',
   environment: [],
   invalid: [],
 }
@@ -146,7 +150,7 @@ async function render(component: Component, props: Record<string, unknown>): Pro
 }
 
 describe('merged settings controls', () => {
-  it('includes only the two disabled-by-default roleplay settings in their own section', async () => {
+  it('scopes only the two disabled-by-default roleplay settings to selected keys', async () => {
     route.section = 'sillytavern'
     const instance = mountSetup<{
       form: ServiceConfig
@@ -155,7 +159,7 @@ describe('merged settings controls', () => {
     }>(SettingsPanel, { config, accounts: [], models: [], loading: false, error: '' })
     cleanups.push(instance.unmount)
     expect(instance.state.sections.find((section) => section.id === 'sillytavern')!.fields).toEqual(
-      ['thinking_guard', 'user_message_rewrite'],
+      ['sillytavern_api_keys', 'thinking_guard', 'user_message_rewrite'],
     )
     expect(instance.state.form.thinking_guard).toBe(false)
     expect(instance.state.form.user_message_rewrite).toBe('off')
@@ -167,6 +171,8 @@ describe('merged settings controls', () => {
       loading: false,
       error: '',
     })
+    expect(html).toContain('aria-labelledby="setting-sillytavern-keys-label"')
+    expect(html).not.toContain('setting-reply-tool')
     expect(html).toContain('id="setting-thinking-guard"')
     expect(html).toContain('aria-checked="false"')
     expect(html).toContain('aria-labelledby="setting-user-message-rewrite-label"')
@@ -288,9 +294,10 @@ describe('merged settings controls', () => {
       expect(locked[0]).toMatch(
         new RegExp(`id="setting-build-native"[^>]*aria-checked="${enabled}"`),
       )
-      expect(html).toContain(messages['settings.buildNativeHelp'])
-      expect(html).toContain(messages['settings.fixedChannelHelp'])
-      expect(html).not.toContain(messages['settings.upstreamChannelsHelp'])
+      const text = html.replace(/<[^>]+>/g, '')
+      expect(text).toContain(messages['settings.buildNativeHelp'])
+      expect(text).toContain(messages['settings.fixedChannelHelp'])
+      expect(text).not.toContain(messages['settings.upstreamChannelsHelp'])
     },
   )
 
@@ -527,7 +534,8 @@ describe('merged configuration editors', () => {
     const bindings = 'first-key:account-a,next-key:account-b'
     const { state } = editor({
       api_key_accounts: bindings,
-      environment: ['API_KEY_ACCOUNTS', 'PROXY_API_KEY'],
+      sillytavern_api_keys: 'first-key',
+      environment: ['API_KEY_ACCOUNTS', 'PROXY_API_KEY', 'SILLYTAVERN_API_KEYS'],
     })
     vi.mocked(api.saveConfig).mockImplementation(async (value) => value)
     state.setKeys('next-key')
@@ -535,13 +543,22 @@ describe('merged configuration editors', () => {
     expect([...state.changedFields]).toEqual(['proxy_api_key'])
     await state.saveConfig()
     expect(api.saveConfig).toHaveBeenCalledWith(
-      expect.objectContaining({ proxy_api_key: 'next-key', api_key_accounts: bindings }),
+      expect.objectContaining({
+        proxy_api_key: 'next-key',
+        api_key_accounts: bindings,
+        sillytavern_api_keys: 'first-key',
+      }),
     )
   })
 
   it('does not rewrite dormant bindings or prompt for an existing restart on an unrelated hot save', async () => {
     const bindings = 'dormant-key:account-b,first-key:account-a'
-    const { state } = editor({ api_key_accounts: bindings, service_restart_required: true })
+    const scope = 'dormant-key,first-key,second-key'
+    const { state } = editor({
+      api_key_accounts: bindings,
+      sillytavern_api_keys: scope,
+      service_restart_required: true,
+    })
     vi.mocked(api.saveConfig).mockImplementation(async (value) => value)
     await nextTick()
     expect(state.changedFields.size).toBe(0)
@@ -551,6 +568,7 @@ describe('merged configuration editors', () => {
     expect(api.saveConfig).toHaveBeenCalledWith(
       expect.objectContaining({
         api_key_accounts: bindings,
+        sillytavern_api_keys: scope,
         proxy_api_key: config.proxy_api_key,
         max_quota_switches: '0',
         account_switch_interval: '5',
@@ -559,6 +577,8 @@ describe('merged configuration editors', () => {
     expect(state.restartDialog).toBe(false)
     expect(state.restartPending).toBe(true)
     expect(window.dispatchEvent).not.toHaveBeenCalled()
+    state.setKeys('second-key,replacement-key')
+    expect(state.form.sillytavern_api_keys).toBe('second-key')
   })
 
   it('shows restart impact for a saved service change and restarts only on confirmation', async () => {
@@ -731,6 +751,35 @@ describe('merged configuration editors', () => {
     await nextTick()
     await instance.state.setModelAccounts(model, [])
     await instance.state.setModelChannel(model, 'build')
+    expect(api.saveConfig).not.toHaveBeenCalled()
+  })
+
+  it('saves visibility for individual models unless the hide list or Build switch locks it', async () => {
+    vi.mocked(api.saveConfig).mockImplementation(async (value) => value)
+    const model: Model = { id: 'model-a', name: 'Fixture', methods: ['generateContent'] }
+    const build = { ...model, id: 'model-a-build' }
+    const props = reactive({
+      config: { ...config, build_chat_models: false, hide_models: 'models/model-b' },
+      accounts,
+      models: [model, build],
+      loading: false,
+      error: '',
+    })
+    const instance = mountSetup<{ setShown: (model: Model, shown: boolean) => Promise<void> }>(
+      ModelsTable,
+      props,
+    )
+    cleanups.push(instance.unmount)
+    await instance.state.setShown(model, false)
+    expect(api.saveConfig).toHaveBeenCalledExactlyOnceWith({
+      ...props.config,
+      hide_models: 'model-b,model-a',
+    })
+    vi.mocked(api.saveConfig).mockClear()
+    await instance.state.setShown(build, true)
+    props.config.environment = ['HIDE_MODELS']
+    await nextTick()
+    await instance.state.setShown(model, false)
     expect(api.saveConfig).not.toHaveBeenCalled()
   })
 

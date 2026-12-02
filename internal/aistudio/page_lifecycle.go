@@ -36,23 +36,31 @@ func (runtime *goWAARuntime) schedule(delay time.Duration, task func(context.Con
 }
 
 // Companion work keeps its admission snapshot and lease but outlives caller cancellation.
+func (runtime *goWAARuntime) startBackground(source context.Context, task func(context.Context)) bool {
+	runtime.lifecycleMu.Lock()
+	if runtime.closed {
+		runtime.lifecycleMu.Unlock()
+		return false
+	}
+	if source == nil {
+		source = runtime.ctx
+	}
+	finish := runtime.holdBackgroundLocked(source)
+	runtime.lifecycleMu.Unlock()
+	go func() {
+		defer finish()
+		runtime.runBackground(source, task)
+	}()
+	return true
+}
+
 func (runtime *goWAARuntime) scheduleContext(source context.Context, delay time.Duration, task func(context.Context)) *time.Timer {
 	runtime.lifecycleMu.Lock()
 	defer runtime.lifecycleMu.Unlock()
 	if runtime.closed {
 		return nil
 	}
-	release := func() error { return nil }
-	if lease, ok := AccountLeaseFromContext(source); ok {
-		release = lease.Retain()
-	}
-	runtime.pending.Add(1)
-	finish := sync.OnceFunc(func() {
-		runtime.pending.Done()
-		if err := release(); err != nil {
-			slog.Warn("账户租约释放失败", "error", err)
-		}
-	})
+	finish := runtime.holdBackgroundLocked(source)
 	var timer *time.Timer
 	timer = time.AfterFunc(delay, func() {
 		defer finish()
@@ -63,14 +71,34 @@ func (runtime *goWAARuntime) scheduleContext(source context.Context, delay time.
 			return
 		}
 		runtime.lifecycleMu.Unlock()
-		ctx, stop := runtime.operationContext(context.WithoutCancel(source))
-		defer stop()
-		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		defer cancel()
-		task(ctx)
+		runtime.runBackground(source, task)
 	})
 	runtime.timers[timer] = finish
 	return timer
+}
+
+func (runtime *goWAARuntime) holdBackgroundLocked(source context.Context) func() {
+	var release func() error
+	if lease, ok := AccountLeaseFromContext(source); ok {
+		release = lease.Retain()
+	}
+	runtime.pending.Add(1)
+	return func() {
+		defer runtime.pending.Done()
+		if release != nil {
+			if err := release(); err != nil {
+				slog.Warn("账户租约释放失败", "error", err)
+			}
+		}
+	}
+}
+
+func (runtime *goWAARuntime) runBackground(source context.Context, task func(context.Context)) {
+	ctx, stop := runtime.operationContext(context.WithoutCancel(source))
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	task(ctx)
 }
 
 func (runtime *goWAARuntime) stopTimer(timer *time.Timer) {

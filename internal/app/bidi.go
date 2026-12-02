@@ -12,9 +12,14 @@ import (
 
 // OpenBidi 将实时会话绑定到当前生成服务生命周期
 func (service *trackedService) OpenBidi(ctx context.Context, request aistudio.BidiRequest) (*aistudio.BidiSession, error) {
-	request.Model = service.mappedModel(request.Model)
-	api.SetAccessLogTarget(ctx, request.Model, "")
-	request.Model = service.catalogModelID(ctx, request.Model)
+	mapped := service.mappedModel(request.Model)
+	api.SetAccessLogTarget(ctx, mapped, "")
+	model, err := service.publicModelID(ctx, request.Model, mapped)
+	if err != nil {
+		api.SetAccessLogError(ctx, err)
+		return nil, err
+	}
+	request.Model = model
 	requestCtx, cancel, err := service.bidiRequestContext(ctx)
 	if err != nil {
 		api.SetAccessLogError(ctx, err)

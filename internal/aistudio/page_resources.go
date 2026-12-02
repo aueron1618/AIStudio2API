@@ -263,7 +263,7 @@ func (runtime *goWAARuntime) loadDocumentResources(ctx context.Context, document
 }
 
 // loadPageIcons 像 Firefox 在文档 head 解析完成后一样先后请求富图标与标签页图标，失败不影响页面
-func (runtime *goWAARuntime) loadPageIcons(ctx context.Context, document pageDocument) {
+func (runtime *goWAARuntime) loadPageIcons(document pageDocument) {
 	ratio, ok := numberValue(runtime.profile.Window["devicePixelRatio"])
 	if !ok {
 		ratio = 1
@@ -281,6 +281,9 @@ func (runtime *goWAARuntime) loadPageIcons(ctx context.Context, document pageDoc
 
 // fetchCached 按账户页面缓存发出子资源请求：新鲜的缓存不发请求，过期且有校验值时发条件请求，读完响应后更新缓存；需要从正文读出内容的资源（前端主程序、入门卡片模块、Google Fonts 样式表、Cookie 提示条脚本与文案、api.js、googleapis.proxy.js、GTM 容器脚本与 gtag 脚本）缓存条目没有记下内容时重新完整下载
 func (runtime *goWAARuntime) fetchCached(ctx context.Context, target string, headers http.Header) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	requested := time.Now()
 	address, err := url.Parse(target)
 	if err != nil {
@@ -304,8 +307,13 @@ func (runtime *goWAARuntime) fetchCached(ctx context.Context, target string, hea
 	if err != nil {
 		return err
 	}
-	body, err := io.ReadAll(response.Body)
-	_ = response.Body.Close()
+	defer response.Body.Close()
+	var body []byte
+	if read != nil && response.StatusCode == http.StatusOK {
+		body, err = io.ReadAll(response.Body)
+	} else {
+		_, err = io.Copy(io.Discard, response.Body)
+	}
 	if err != nil {
 		return err
 	}
@@ -317,6 +325,9 @@ func (runtime *goWAARuntime) fetchCached(ctx context.Context, target string, hea
 		if notes, err = read(body); err != nil {
 			return err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return runtime.pageCache.store(target, response, time.Now(), notes)
 }
@@ -563,7 +574,7 @@ func (cache *pageCache) store(target string, response *http.Response, received t
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(cache.path, data, 0o600)
+	return atomicWriteExistingDirFile(cache.path, data, 0o600)
 }
 
 // cacheMaxAge 返回 Cache-Control 的 max-age，no-cache、no-store 或没有 max-age 时不可直接使用缓存

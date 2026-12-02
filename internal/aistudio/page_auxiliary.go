@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -202,10 +203,10 @@ func (runtime *goWAARuntime) loadPageScripts(ctx context.Context) {
 	})
 	configStarted = true
 	group.Go(func() {
-		defer close(ready)
 		target := cookieBarConfigURL(runtime.cookieBarLanguage)
 		err := runtime.fetchCached(ctx, target, corsHeaders(target))
-		if err == nil {
+		close(ready)
+		if err == nil && ctx.Err() == nil {
 			runtime.schedule(0, runtime.analytics.load)
 		}
 	})
@@ -357,6 +358,7 @@ func (runtime *goWAARuntime) fontURL(document pageDocument, family string) strin
 
 // pageStorage 是 SpiderMonkey 页面写入、随账户保存的 localStorage 项
 type pageStorage struct {
+	mu    sync.Mutex
 	path  string
 	items map[string]string
 }
@@ -377,14 +379,26 @@ func loadPageStorage(storageStatePath string) (*pageStorage, error) {
 	return storage, nil
 }
 
-// set 写入一项并保存到账户目录
+// snapshot 返回当前 localStorage 项的浅拷贝
+func (storage *pageStorage) snapshot() map[string]string {
+	storage.mu.Lock()
+	defer storage.mu.Unlock()
+	return maps.Clone(storage.items)
+}
+
+// set 写入一项并保存到已有账户目录，目录已删除时不重建
 func (storage *pageStorage) set(name, value string) error {
+	storage.mu.Lock()
+	defer storage.mu.Unlock()
+	if storage.items == nil {
+		storage.items = make(map[string]string)
+	}
 	storage.items[name] = value
 	data, err := json.Marshal(storage.items)
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(storage.path, data, 0o600)
+	return atomicWriteExistingDirFile(storage.path, data, 0o600)
 }
 
 // cookieBarRecord 是 Cookie 提示条在 localStorage 中记录的一次选择
@@ -398,9 +412,7 @@ type cookieBarRecord struct {
 
 // dismissOverlays 在页面启动完成后与 Camoufox 后端一样关闭启动弹层：Google AI 方案账户尚未看过欢迎对话框时点击 Continue，等本次启动的 2a.json 结束后若需要显示 Cookie 提示条且尚未记录选择则点击 No thanks；失败不影响页面也不写入用户日志
 func (runtime *goWAARuntime) dismissOverlays(ctx context.Context) {
-	select {
-	case <-runtime.startupDone:
-	case <-ctx.Done():
+	if !closedBefore(ctx, runtime.startupDone) {
 		return
 	}
 	tier, _ := decodeBenefitTier(runtime.pageCatalog.Tier)
@@ -481,11 +493,8 @@ func (runtime *goWAARuntime) loadGDPCredits(ctx context.Context, apiKey string, 
 			runtime.sendPageRPCs(ctx, apiKey, visitID, extension, []pageRPC{gdpImpression("AccountSwitcherRedeemCreditsButton")})
 		})
 		group.Go(func() {
-			timer := time.NewTimer(gdpTourDelay)
-			defer timer.Stop()
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
+			pauseContext(ctx, gdpTourDelay)
+			if ctx.Err() != nil {
 				return
 			}
 			runtime.sendPageRPCs(ctx, apiKey, visitID, extension, []pageRPC{gdpImpression("RedeemCreditsTourActionButton")})
@@ -545,45 +554,70 @@ func pauseContext(ctx context.Context, duration time.Duration) {
 }
 
 // requestStartup 按 offsets 在 pageStarted 之后分组发出 pageStartupRPCs，同组请求同时发出；GetUserPreferences 返回后关闭 preferencesReady，第二个 GenerateAccessToken 返回后关闭 tokenReady，全部返回后关闭 startupDone
-func (runtime *goWAARuntime) requestStartup(ctx context.Context, apiKey string, visitID string, pageStarted time.Time, offsets [5]time.Duration) {
+func (runtime *goWAARuntime) requestStartup(apiKey string, visitID string, pageStarted time.Time, offsets [5]time.Duration) {
 	runtime.startupDone, runtime.preferencesReady, runtime.tokenReady = make(chan struct{}), make(chan struct{}), make(chan struct{})
-	runtime.schedule(0, func(ctx context.Context) {
-		defer close(runtime.startupDone)
+	started := runtime.startBackground(nil, func(ctx context.Context) {
 		var group sync.WaitGroup
 		for index, slot := range []int{0, 2, 3} {
 			for position := range pageStartupRPCs[index] {
 				group.Go(func() {
 					pauseContext(ctx, time.Until(pageStarted.Add(offsets[slot])))
+					if index == 1 {
+						runtime.loadPageToken(ctx, apiKey, visitID, pageStartupRPCs[index][position])
+						return
+					}
 					body := runtime.sendPageRPCs(ctx, apiKey, visitID, "", pageStartupRPCs[index][position:position+1])[0]
-					switch {
-					case index == 0 && position == 0:
+					if index == 0 && position == 0 {
 						runtime.preferences = body
 						close(runtime.preferencesReady)
-					case index == 1:
-						runtime.accessToken, _ = parseFirstString(bytes.NewReader(body), "GenerateAccessToken", "bearer token")
-						runtime.tokenAt = time.Now()
-						close(runtime.tokenReady)
 					}
 				})
 			}
 		}
 		group.Wait()
+		close(runtime.startupDone)
 	})
+	if !started {
+		close(runtime.preferencesReady)
+		close(runtime.tokenReady)
+		close(runtime.startupDone)
+	}
+}
+
+func (runtime *goWAARuntime) loadPageToken(ctx context.Context, apiKey, visitID string, rpc pageRPC) {
+	defer close(runtime.tokenReady)
+	response, err := runtime.doPageRPC(ctx, apiKey, visitID, "", rpc)
+	if err != nil {
+		return
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(response.Body, 64<<10))
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	switch response.StatusCode {
+	case http.StatusOK:
+		if token, err := parseFirstString(bytes.NewReader(body), rpc.method, "bearer token"); err == nil && token != "" {
+			runtime.accessToken, runtime.tokenAt = token, time.Now()
+		}
+	case http.StatusUnauthorized:
+		runtime.driveAccessDenied = driveAuthorizationMissing(DecodeRPCError(rpc.method, response.StatusCode, body))
+	}
 }
 
 // closedBefore 等待 ready 关闭，ctx 先结束时返回 false
-func closedBefore(ctx context.Context, ready chan struct{}) bool {
+func closedBefore(ctx context.Context, ready <-chan struct{}) bool {
 	select {
 	case <-ready:
-		return true
+		return ctx.Err() == nil
 	case <-ctx.Done():
 		return false
 	}
 }
 
-// driveDenied 判断页面载入时的 GenerateAccessToken 没有取得 Drive access token（账户未授权 Drive）
+// driveDenied 判断页面载入时的 GenerateAccessToken 是否明确拒绝了 Drive 授权
 func (runtime *goWAARuntime) driveDenied(ctx context.Context) bool {
-	return closedBefore(ctx, runtime.tokenReady) && runtime.accessToken == ""
+	return closedBefore(ctx, runtime.tokenReady) && runtime.driveAccessDenied
 }
 
 // acknowledgedMedia 判断 GetUserPreferences 响应中账户已确认首次上传素材提示（第 2 字段不为空）
@@ -609,26 +643,7 @@ func (runtime *goWAARuntime) beforeUpload(ctx context.Context, rerun bool) strin
 	if !closedBefore(ctx, runtime.preferencesReady) {
 		return ""
 	}
-	dialog := !runtime.mediaAcknowledged.Load() && !acknowledgedMedia(runtime.preferences)
-	menu, picker := insertPause(), insertPause()
-	var reading time.Duration
-	steps := 2
-	if dialog {
-		reading, steps = insertPause(), 3
-	}
-	finished := time.Now()
-	opened := finished.Add(-menu - picker - reading)
-	if opened.Before(runtime.elements.lastRecorded()) {
-		runtime.skippedInserts.Add(int64(steps))
-	} else {
-		runtime.elements.insertClicked(opened)
-		runtime.elements.insertClicked(opened.Add(menu))
-		if dialog {
-			runtime.mediaAcknowledged.Store(true)
-			runtime.elements.disclaimer(opened.Add(menu+picker), finished)
-			runtime.acknowledgeMedia(ctx, finished)
-		}
-	}
+	runtime.beforeUploadNonBlocking(ctx, rerun)
 	return runtime.pageToken()
 }
 
@@ -652,7 +667,7 @@ func (runtime *goWAARuntime) acknowledgeMedia(ctx context.Context, confirmed tim
 	}
 	headers.Set("Priority", "u=0")
 	body, _ := json.Marshal(disclaimerBody(mediaDisclaimer, confirmed))
-	runtime.scheduleContext(ctx, 0, func(ctx context.Context) {
+	runtime.startBackground(ctx, func(ctx context.Context) {
 		runtime.drain(runtime.do(ctx, http.MethodPost, makerSuiteRPCURL+"UpdateUserPreferences", body, headers))
 	})
 }
@@ -680,17 +695,22 @@ func (runtime *goWAARuntime) inlined(ctx context.Context, rerun bool, files []in
 	}
 }
 
-// countChip 在后台经 count 发出输入框中一个附件的 CountTokens，官网附件统计 token 期间 Run 照常可点，请求结束不取消它，统计出的 token 数计入带这个附件的回答结束
+// countChip 在后台经 count 发出输入框中一个附件的 CountTokens，官网附件统计 token 期间 Run 照常可点，请求结束不取消它，页面关闭时取消，统计出的 token 数计入带这个附件的回答结束
 func (runtime *goWAARuntime) countChip(ctx context.Context, body []byte, count func(context.Context, []byte) ([]byte, error)) {
 	counted := runtime.elements.chipCounting()
-	runtime.scheduleContext(ctx, 0, func(ctx context.Context) {
+	started := runtime.startBackground(ctx, func(ctx context.Context) {
 		tokens := 0
-		if response, err := count(ctx, body); err == nil {
-			usage, _ := ParseTokenCount(bytes.NewReader(response))
-			tokens = int(usage.InputTokens)
+		if ctx.Err() == nil {
+			if response, err := count(ctx, body); err == nil {
+				usage, _ := ParseTokenCount(bytes.NewReader(response))
+				tokens = int(usage.InputTokens)
+			}
 		}
 		counted(tokens)
 	})
+	if !started {
+		counted(0)
+	}
 }
 
 // readAttached 在页面发出 GenerateContent 后像对话中新一轮显示附件一样，0.7–0.9 秒后经上传时记下的 pageDrive 读取最后一个 user 轮次中输入框里的各附件
@@ -741,6 +761,9 @@ func (runtime *goWAARuntime) rejectCookieBar(ctx context.Context) error {
 	headers.Set("Content-Type", "application/json+protobuf")
 	headers.Set("X-User-Agent", "grpc-web-javascript/0.1")
 	runtime.drain(runtime.do(ctx, http.MethodPost, auditRecordURL, body, headers))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	encoded, err := json.Marshal([]cookieBarRecord{record})
 	if err != nil {
 		return err

@@ -115,6 +115,98 @@ func (runtime *nativeRuntimeFixture) Close() error {
 	return nil
 }
 
+type nativeTabFixture struct {
+	*nativeRuntimeFixture
+	open func(context.Context) (workerRuntime, error)
+}
+
+func (runtime *nativeTabFixture) openTab(ctx context.Context) (workerRuntime, error) {
+	return runtime.open(ctx)
+}
+
+func (*nativeTabFixture) StorageCookies(context.Context) ([]byte, error) {
+	return []byte(`[{"name":"SAPISID","value":"fixture","domain":".google.com","path":"/","expires":-1,"secure":true},{"name":"__Secure-1PAPISID","value":"fixture","domain":".google.com","path":"/","expires":-1,"secure":true},{"name":"__Secure-3PAPISID","value":"fixture","domain":".google.com","path":"/","expires":-1,"secure":true}]`), nil
+}
+
+func TestNativePageRPCDoesNotWaitForTabOpening(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		account := &Account{ID: "fixture", Config: AccountConfig{Enabled: true}, State: AccountReady}
+		pool := NewAccountPool([]*Account{account}, 2)
+		holder, err := pool.AcquireFor(t.Context(), AccountSelection{AccountID: account.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer holder.Release()
+		waiting, err := pool.AcquireFor(t.Context(), AccountSelection{AccountID: account.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer waiting.Release()
+		opening := make(chan struct{})
+		runtime := &nativeTabFixture{nativeRuntimeFixture: &nativeRuntimeFixture{name: "main"}, open: func(ctx context.Context) (workerRuntime, error) {
+			if model, _ := ctx.Value(pageModelKey{}).(string); model != "fixture" {
+				t.Errorf("opened tab lost the requested model: %q", model)
+			}
+			close(opening)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+		worker := &NativeWorker{runtime: runtime, state: WorkerState{Phase: WorkerReady}}
+		defer worker.Close()
+		if _, ok := worker.tryUsePage(ContextWithAccountLease(t.Context(), holder)); !ok || worker.HasIdlePage(1) {
+			t.Fatal("main page was not assigned to its lease")
+		}
+		ctx := ContextWithPageModel(ContextWithAccountLease(t.Context(), waiting), " models/fixture ")
+		if _, ok := worker.tryUsePage(ctx); ok {
+			t.Fatal("assigned the busy page to another lease")
+		}
+		<-opening
+		worker.deferOnPage(ctx, waiting, func(context.Context, workerRuntime) { t.Error("callback ran without a page") })
+		ctx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		response, err := worker.SendPageRPC(ctx, NewSigner(), RPCRequest{URL: makerSuiteRPCURL + "GetAppFolder", Body: []byte("[]")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(response.Body)
+		if err != nil || string(data) != "main" {
+			t.Fatalf("page RPC did not use the main page: %q, %v", data, err)
+		}
+		if err := worker.Close(); err != nil || worker.HasIdlePage(0) || len(worker.onPage) != 0 || worker.openingDone != nil {
+			t.Fatalf("close did not clear readiness, tab opening and deferred callbacks: %v", err)
+		}
+	})
+}
+
+func TestNativeDeferredPageCallbackUsesTheSamePageAsProof(t *testing.T) {
+	account := &Account{ID: "fixture", Config: AccountConfig{Enabled: true}, State: AccountReady}
+	pool := NewAccountPool([]*Account{account}, 1)
+	lease, err := pool.AcquireFor(t.Context(), AccountSelection{AccountID: account.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	next := &nativeRuntimeFixture{name: "new"}
+	previous := &nativeTabFixture{nativeRuntimeFixture: &nativeRuntimeFixture{name: "old", next: next}}
+	worker := &NativeWorker{runtime: previous, state: WorkerState{Phase: WorkerReady}}
+	defer worker.Close()
+	ctx := ContextWithAccountLease(t.Context(), lease)
+	called := false
+	worker.deferOnPage(ctx, lease, func(ctx context.Context, page workerRuntime) {
+		if called || page != previous || previous.run {
+			t.Error("deferred attachment callback did not run once before proof on the assigned page")
+		}
+		called = true
+		if err := worker.Reload(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	proof, _, _, err := worker.proofAndHeaders(ctx, "digest", "prompt", nil, true, "", false)
+	if err != nil || proof != "!fixture" || !called || !previous.run || next.run || previous.closes.Load() != 0 || worker.current() != next {
+		t.Fatalf("proof changed pages between the callback and a reload: proof = %q, error = %v", proof, err)
+	}
+}
+
 func TestNativeReloadKeepsOldResponseUntilClosed(t *testing.T) {
 	next := &nativeRuntimeFixture{name: "new"}
 	previous := &nativeRuntimeFixture{name: "old", next: next}

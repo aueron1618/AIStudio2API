@@ -61,6 +61,54 @@ func TestInteractionDispatchKeepsClientToolContract(t *testing.T) {
 	}
 }
 
+func TestGenerateContentOverrideOnlyChangesModelTasksForSelectedAccounts(t *testing.T) {
+	pool := NewAccountPool(nil, 1)
+	pool.SetGenerateContentAccounts([]string{"selected"})
+	selected := AccountLease{pool: pool, account: &Account{ID: "selected"}}
+	other := AccountLease{pool: pool, account: &Account{ID: "other"}}
+	task := ResolveInteractionRouting(2, true)
+	if got := selected.routeFor(task); got.Method != InteractionMethodGenerateContent || got.Target != InteractionTargetNone {
+		t.Fatalf("configured model task route = %+v", got)
+	}
+	if got := other.routeFor(task); got != task {
+		t.Fatalf("unconfigured model task route = %+v, want %+v", got, task)
+	}
+	for _, unchanged := range []InteractionRouting{ResolveInteractionRouting(1, true), ResolveInteractionRouting(2, false)} {
+		if got := selected.routeFor(unchanged); got != unchanged {
+			t.Fatalf("route = %+v, want %+v", got, unchanged)
+		}
+	}
+	pool.SetGenerateContentAccounts(nil)
+	if got := selected.routeFor(task); got != task {
+		t.Fatalf("route after clearing override = %+v, want %+v", got, task)
+	}
+}
+
+func TestInteractionOrphanToolResultAndContinuation(t *testing.T) {
+	result := FunctionResult{ID: "call_1", Name: "lookup", Content: json.RawMessage(`{"found":true}`)}
+	contents := []Content{{Role: RoleTool, Parts: []Part{{FunctionResult: &result}}}}
+	steps, binding, _, err := encodeInteractionSteps(contents, true, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(steps) != 1 || len(steps[0].([]any)) != 1 || len(binding) != 1 ||
+		len(binding[0].Parts) != 1 || !strings.Contains(binding[0].Parts[0].Text, "lookup") {
+		t.Fatalf("orphan result should become input text, steps=%v binding=%+v", steps, binding)
+	}
+	result.Name = ""
+	steps, binding, _, err = encodeInteractionSteps(contents, true, true, map[string]string{"call_1": "lookup"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := encodeInteractionFunctionResult(&result, "call_1", "lookup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(steps) != 1 || !reflect.DeepEqual(steps[0], want) || len(binding) != 0 {
+		t.Fatalf("continuation should reuse prior call name, steps=%v binding=%+v", steps, binding)
+	}
+}
+
 // listModelRowWithField79 构造带指定 field 79 的最小 ListModels 模型行用于核对官网路由换算
 func listModelRowWithField79(id string, field79 any, extraCaps ...int64) []any {
 	row := make([]any, 79)

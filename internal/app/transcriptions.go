@@ -15,12 +15,17 @@ func (service *trackedService) Transcribe(
 	ctx context.Context,
 	request aistudio.TranscriptionRequest,
 ) (aistudio.TranscriptionResult, error) {
-	request.Model = service.mappedModel(request.Model)
-	api.SetAccessLogTarget(ctx, request.Model, "")
+	mapped := service.mappedModel(request.Model)
+	api.SetAccessLogTarget(ctx, mapped, "")
 	api.SetAccessLogGenerationConfig(ctx, request.Config)
 	api.StartAccessLog(ctx)
-	request.Model = service.catalogModelID(ctx, request.Model)
+	model, visibilityErr := service.publicModelID(ctx, request.Model, mapped)
+	request.Model = model
 	requestCtx, cancel, err := service.dataRequestContext(ctx)
+	if err == nil && visibilityErr != nil {
+		err = visibilityErr
+		cancel()
+	}
 	if err != nil {
 		api.SetAccessLogError(ctx, err)
 		service.requests.start(aistudio.GenerateRequest{ID: request.ID, Model: request.Model}, func() {})

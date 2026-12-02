@@ -97,7 +97,12 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "model is required")
 		return
 	}
-	request.Model, _, err = s.resolveAntiTruncationModel(request.Model)
+	search, err := s.prepareSearch(aistudio.GenerateRequest{Model: request.Model})
+	if err != nil {
+		writeOpenAIRequestError(w, err)
+		return
+	}
+	search.Model, _, err = s.resolveAntiTruncationModel(search.Model)
 	if err != nil {
 		writeOpenAIRequestError(w, err)
 		return
@@ -107,7 +112,6 @@ func (s *server) writeOpenAIImages(w http.ResponseWriter, r *http.Request, reque
 		w, stopKeepalive = s.nonstreamKeepalive(w, r)
 		defer stopKeepalive()
 	}
-	search := s.prepareSearch(aistudio.GenerateRequest{Model: request.Model})
 	model, _ := LookupPublicModel(models, search.Model)
 	imageConfig, err := openAIImageConfig(request.Size, request.Quality, model.CapabilityOptions)
 	if err != nil {

@@ -64,7 +64,12 @@ func TestRemoveAccountCacheRetainsLockAndActiveContents(t *testing.T) {
 
 func TestCopyStartupFileStreamsAndTruncates(t *testing.T) {
 	root := t.TempDir()
-	from, to := filepath.Join(root, "source"), filepath.Join(root, "nested", "target")
+	from, to := filepath.Join(root, "source"), filepath.Join("nested", "target")
+	directory, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer directory.Close()
 	data := bytes.Repeat([]byte("startup-cache\x00"), 100000)
 	if err := os.WriteFile(from, data, 0o600); err != nil {
 		t.Fatal(err)
@@ -73,11 +78,39 @@ func TestCopyStartupFileStreamsAndTruncates(t *testing.T) {
 		if err := os.WriteFile(from, want, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := copyStartupFile(from, to); err != nil {
+		if err := copyStartupFile(from, directory, to); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := os.ReadFile(to); err != nil || !bytes.Equal(got, want) {
+		if got, err := directory.ReadFile(to); err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("copied cache differs: %v", err)
 		}
+	}
+}
+
+func TestStartupCacheDoesNotRecreateRemovedAccountCache(t *testing.T) {
+	profile := t.TempDir()
+	entry := filepath.Join("startupCache", "fixture.bin")
+	if err := os.Mkdir(filepath.Join(profile, filepath.Dir(entry)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profile, entry), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(t.TempDir(), "account")
+	if err := os.Mkdir(cache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	saveStartupCache(profile, cache)
+	next := t.TempDir()
+	restoreStartupCache(cache, next)
+	if data, err := os.ReadFile(filepath.Join(next, entry)); err != nil || string(data) != "fixture" {
+		t.Fatalf("restored startup cache = %q, %v", data, err)
+	}
+	if err := os.RemoveAll(cache); err != nil {
+		t.Fatal(err)
+	}
+	saveStartupCache(profile, cache)
+	if _, err := os.Stat(cache); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("removed account cache was recreated: %v", err)
 	}
 }

@@ -638,7 +638,7 @@ func applySpeechTranscript(contents []Content, model Model, config GenerationCon
 		return contents
 	}
 	if model.Capabilities["speech_metadata"] {
-		return splitSpeakerSegments(contents, config.SpeechConfig.Speakers)
+		return SplitSpeakerSegments(contents, config.SpeechConfig.Speakers)
 	}
 	result := foldSpeechMetadata(contents)
 	for contentIndex, content := range result {
@@ -682,8 +682,8 @@ func foldSpeechMetadata(contents []Content) []Content {
 	return result
 }
 
-// splitSpeakerSegments 把 "说话人: 台词" 文本按多说话人配置拆成带 SpeechMetadata 的分段
-func splitSpeakerSegments(contents []Content, speakers []SpeakerVoiceConfig) []Content {
+// SplitSpeakerSegments 把 "说话人: 台词" 文本按多说话人配置拆成带 SpeechMetadata 的分段
+func SplitSpeakerSegments(contents []Content, speakers []SpeakerVoiceConfig) []Content {
 	if len(speakers) == 0 {
 		return contents
 	}
@@ -799,6 +799,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		channel = ChannelBuild
 	}
 	route := interactionRouting(entry.model, entry.defaults, channel)
+	if leased {
+		route = lease.routeFor(route)
+		entry.defaults.InteractionStream, entry.defaults.InteractionTask = route.IsStream(), route.IsTask()
+		entry.defaults.InteractionAgent, entry.defaults.InteractionModel = route.IsAgent(), route.IsModel()
+	}
 	apiKey, _ := ctx.Value(apiKeyContextKey{}).(string)
 	assistant := entry.model.Capabilities["assistant_route"]
 	if chineseRewriteEligible(request, entry) {
@@ -929,19 +934,26 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		providerModel := entry.model.ID
 		// sentOutput 表示下游已收到本次生成的事件
 		sentOutput := false
+		contractState := contract.newState()
+		writeEvent := func(event Event) bool {
+			select {
+			case events <- event:
+				sentOutput = true
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
 		send := func(event Event) error {
 			providerModel = cmp.Or(event.ProviderModel, providerModel)
 			event.ProviderModel = providerModel
 			if antiTruncation != nil {
 				event.AntiTruncationToolCalls = antiTruncation.calls
 			}
-			select {
-			case events <- event:
-				sentOutput = true
-				return nil
-			case <-ctx.Done():
+			if !contractState.push(event, writeEvent) {
 				return ctx.Err()
 			}
+			return nil
 		}
 		var usage *Usage
 		var previousUsage *Usage
@@ -1094,6 +1106,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			} else {
 				usage, finish, held, turn, output = nil, nil, nil, modelTurn{}, Output{}
 				stripper = nil
+				contractState = contract.newState()
 			}
 			roundUsage = nil
 			if response, decodeStream, err = sendRequest(); err != nil {
@@ -1202,7 +1215,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			c.turns.store(apiKey, request.turnChain.tip, turn)
 		}
 	}()
-	return contract.forward(ctx, events), nil
+	return events, nil
 }
 
 // nonTextGeneration keeps text-only prompt controls separate from media routes.

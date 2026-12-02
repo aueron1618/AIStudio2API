@@ -99,10 +99,10 @@ func requestRow(entry api.AccessLog, finished time.Time) requestdb.Row {
 	data, _, _ := finishedRequestLog(entry)
 	row := requestdb.Row{
 		ID: entry.RequestID, Time: finished, Protocol: requestProtocol(entry.Path), Path: entry.Path,
-		Model: entry.Model, Account: entry.Account, Channel: entry.Channel, Status: entry.Status, State: data.State,
+		Model: entry.Model, Account: entry.Account, Channel: entry.Channel, APIKey: entry.APIKey, Status: entry.Status, State: data.State,
 		RequestedModel: entry.RequestedModel, ResponseModel: entry.ResponseModel,
-		Duration: entry.Latency, FirstEvent: entry.FirstEvent, Queue: entry.QueueWait, Proof: entry.Proof, ToolCalls: entry.ToolCalls, Error: cmp.Or(data.Error, entry.TrailingError),
-		Attempts: entry.Attempts,
+		Duration: entry.Latency, FirstEvent: entry.FirstEvent, Queue: entry.QueueWait, Proof: entry.Proof,
+		ToolCalls: entry.ToolCalls, Error: cmp.Or(data.Error, entry.TrailingError), Attempts: entry.Attempts,
 	}
 	if usage := data.Usage; usage != nil {
 		row.AverageTokensPerSecond = usage.AverageTokensPerSecond

@@ -434,6 +434,41 @@ func TestRuntimeHotChannelsAndRequestFlags(t *testing.T) {
 	}
 }
 
+func TestHedgeUsesGenerateContentAccountOverride(t *testing.T) {
+	service := retryTestRuntime(t, nil)
+	ids := service.pool.EnabledAccounts()
+	service.workers.accounts = make(map[string]*accountWorker, len(ids))
+	for _, id := range ids {
+		models := []aistudio.Model{{ID: "shared", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"interaction_model": true, "interaction_task": true}}}
+		if err := service.pool.SetCatalog(id, aistudio.BenefitTierFree, models); err != nil {
+			t.Fatal(err)
+		}
+		worker := &accountWorker{id: id, worker: &budgetWorker{probe: &workerBudgetProbe{}, id: id, phase: aistudio.WorkerReady}}
+		worker.warm.Store(true)
+		service.workers.accounts[id] = worker
+	}
+	selection := aistudio.AccountSelection{ModelID: "shared", Method: "generateContent", Channel: aistudio.ChannelPlayground, AllowedAccountIDs: ids}
+	if lease, _ := service.tryHedgeLease(t.Context(), []aistudio.AccountSelection{selection}, selection.ModelID); lease != nil {
+		_ = lease.Release()
+		t.Fatal("task-backed model should not spawn a hedge")
+	}
+	chosen := ids[len(ids)-1]
+	cfg := config.Default()
+	cfg.GenerateContentAccounts = chosen
+	service.ApplyHotConfig(cfg)
+	lease, _ := service.tryHedgeLease(t.Context(), []aistudio.AccountSelection{selection}, selection.ModelID)
+	if lease == nil {
+		t.Fatal("GenerateContent override should make its account eligible to hedge")
+	}
+	if lease.Account().ID != chosen || lease.InteractionRoute(selection.ModelID).IsTask() {
+		t.Errorf("selected %q with route %+v, want GenerateContent on %q", lease.Account().ID, lease.InteractionRoute(selection.ModelID), chosen)
+	}
+	if err := lease.Release(); err != nil {
+		t.Fatal(err)
+	}
+	assertRetryLeasesReleased(t, service)
+}
+
 func TestRuntimeSeedsAccountUsageWithoutWarming(t *testing.T) {
 	workers, probe := newWorkerBudgetTest(t, 0, 1, 1, 1)
 	workers.pool.SetRoutingStrategy("round-robin")
@@ -838,7 +873,7 @@ func TestVideoTaskPreservesRequestScope(t *testing.T) {
 			service := retryTestRuntime(t, nil)
 			video := &videoScopeTestService{}
 			service.service = video
-			service.timeout = 5 * time.Second
+			service.timeout.Store(int64(5 * time.Second))
 			dataCtx, stopData := context.WithCancel(t.Context())
 			defer stopData()
 			service.dataContext = dataCtx

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/json/jsontext"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -762,9 +763,7 @@ func (s *server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	responseID := newID("resp")
 	prepared, err := s.prepareResponses(r.Context(), &request, responseID, true)
 	if err != nil {
-		if shouldWriteRequestError(r, err) {
-			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
-		}
+		writeResponsesPreparationError(w, r, err)
 		return
 	}
 	if responsesCompactionTrigger(request.inputItems()) {
@@ -877,6 +876,17 @@ type responsesPreparation struct {
 	stream *streamLog
 }
 
+func writeResponsesPreparationError(w http.ResponseWriter, r *http.Request, err error) {
+	if !shouldWriteRequestError(r, err) {
+		return
+	}
+	if errors.Is(err, aistudio.ErrModelNotFound) {
+		writeOpenAIRequestError(w, err)
+		return
+	}
+	writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
+}
+
 // compactOverThreshold 在 context_management 的 compaction 阈值被超过时先压缩输入，返回生成前插入输出的 compaction 项
 func (s *server) compactOverThreshold(ctx context.Context, request *responsesRequest, prepared *responsesPreparation, id string) (map[string]any, error) {
 	threshold := request.compactThreshold()
@@ -907,6 +917,10 @@ func (s *server) compactOverThreshold(ctx context.Context, request *responsesReq
 
 // prepareResponses 展开 item_reference、转换请求、下载外部媒体并接上 previous_response_id 的上下文；execute 为真时执行输入中批准的 MCP 调用
 func (s *server) prepareResponses(ctx context.Context, request *responsesRequest, id string, execute bool) (responsesPreparation, error) {
+	searchAliases, _ := s.searchSettings()
+	if err := s.checkPublicModel(request.Model, searchAliases); err != nil {
+		return responsesPreparation{}, err
+	}
 	input, err := s.responseStates.ResolveItems(splitResponsesInput(request.Input))
 	if err != nil {
 		return responsesPreparation{}, err
@@ -962,7 +976,10 @@ func (s *server) prepareResponses(ctx context.Context, request *responsesRequest
 	if err != nil {
 		return responsesPreparation{}, err
 	}
-	generateRequest = s.prepareSearch(generateRequest)
+	generateRequest, err = s.prepareSearch(generateRequest)
+	if err != nil {
+		return responsesPreparation{}, err
+	}
 	if err := inlineRemoteMedia(ctx, generateRequest.Contents); err != nil {
 		return responsesPreparation{}, err
 	}

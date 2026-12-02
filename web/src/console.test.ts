@@ -249,6 +249,26 @@ describe('shared account task recovery', () => {
   })
 })
 
+describe('console model visibility', () => {
+  it('keeps hidden and Build models in the admin catalog after a live config change', async () => {
+    const catalog = ['model-a', 'model-b', 'model-a-build'].map((id) => ({
+      id,
+      name: id,
+      methods: ['generateContent'],
+    }))
+    vi.mocked(api.models).mockResolvedValue(catalog)
+    vi.mocked(api.config).mockResolvedValue({
+      build_chat_models: false,
+      hide_models: 'models/model-b',
+    } as Awaited<ReturnType<typeof api.config>>)
+    const state = await start()
+    expect(state.catalogModels.value).toEqual(catalog)
+    expect(state.models.value).toEqual([catalog[0]])
+    state.config.value = { ...state.config.value!, build_chat_models: true, hide_models: '' }
+    expect(state.models.value).toEqual(catalog)
+  })
+})
+
 describe('portal tab preferences', () => {
   const tabs = ['logs', 'accounts', 'usage', 'version', 'access'] as const
 

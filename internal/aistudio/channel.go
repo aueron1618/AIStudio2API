@@ -83,6 +83,12 @@ func ContextWithAPIKey(ctx context.Context, key string) context.Context {
 	return context.WithValue(ctx, apiKeyContextKey{}, key)
 }
 
+// APIKeyFromContext 返回请求上下文中所用的 API key，没有时为空
+func APIKeyFromContext(ctx context.Context) string {
+	key, _ := ctx.Value(apiKeyContextKey{}).(string)
+	return key
+}
+
 type accountScopeContextKey struct{}
 
 // ContextWithAccountScope retains the admitted request's maximum account scope across key rotation.
@@ -133,6 +139,31 @@ func (p *AccountPool) SetAPIKeyAccounts(accounts map[string][]string) {
 		p.apiKeyAccounts[key] = slices.Clone(ids)
 	}
 	p.notifyLocked()
+}
+
+// SetGenerateContentAccounts 设置被迁移到任务接口的模型改走 GenerateContent 的账户
+func (p *AccountPool) SetGenerateContentAccounts(accountIDs []string) {
+	accounts := make(map[string]bool, len(accountIDs))
+	for _, accountID := range accountIDs {
+		accounts[accountID] = true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.generateContentAccounts = accounts
+}
+
+// routeFor 返回模型选路 route 在租约账户上的实际选路：账户设为改走 GenerateContent 时，被迁移到任务接口的模型（后台任务的模型目标）改走 GenerateContent
+func (l *AccountLease) routeFor(route InteractionRouting) InteractionRouting {
+	if !route.IsModel() || !route.IsTask() {
+		return route
+	}
+	l.pool.mu.Lock()
+	generateContent := l.pool.generateContentAccounts[l.account.ID]
+	l.pool.mu.Unlock()
+	if generateContent {
+		return ResolveInteractionRouting(0, false)
+	}
+	return route
 }
 
 // ScopedSelection snapshots the effective scope for scheduler queue keys; acquisition still revalidates live bindings.

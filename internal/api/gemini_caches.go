@@ -307,6 +307,11 @@ func (s *server) handleGeminiCacheCreate(w http.ResponseWriter, r *http.Request)
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "cachedContent model is required")
 		return
 	}
+	searchAliases, _ := s.searchSettings()
+	if err := s.checkPublicModel(model, searchAliases); err != nil {
+		writeGeminiRequestError(w, err)
+		return
+	}
 	model, _, err := s.resolveAntiTruncationModel(model)
 	if err != nil {
 		writeGeminiRequestError(w, err)
@@ -340,7 +345,11 @@ func (s *server) handleGeminiCacheCreate(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
-	counted := s.prepareSearch(cached)
+	counted, err := s.prepareSearch(cached)
+	if err != nil {
+		writeGeminiRequestError(w, err)
+		return
+	}
 	count, err := s.countTokens(r.Context(), aistudio.TokenCountRequest{
 		Model: counted.Model, System: counted.System, Contents: counted.Contents, Tools: counted.Tools,
 	})

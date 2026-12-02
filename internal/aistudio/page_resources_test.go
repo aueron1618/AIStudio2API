@@ -1,7 +1,9 @@
 package aistudio
 
 import (
+	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -19,6 +21,54 @@ func TestPageDocumentResourcesAndIcons(t *testing.T) {
 	headers := subresourceHeaders("https://static.example.test/app.js", "*/*", "script", "u=1")
 	if headers.Get("Sec-Fetch-Site") != "cross-site" || headers.Get("Sec-Fetch-Storage-Access") != "none" || headers.Get("Sec-Fetch-Dest") != "script" || headers.Get("Priority") != "u=1" {
 		t.Fatalf("resource headers = %v", headers)
+	}
+}
+
+func TestPagePersistenceDoesNotRecreateRemovedAccount(t *testing.T) {
+	directory := filepath.Join(t.TempDir(), "account")
+	if err := os.Mkdir(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(directory, "storage-state.json")
+	cache, err := loadPageCache(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storage, err := loadPageStorage(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.set("key", "value"); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := storage.snapshot()
+	snapshot["key"] = "changed"
+	if storage.snapshot()["key"] != "value" {
+		t.Fatal("page localStorage snapshot shares mutable state")
+	}
+	if err := os.RemoveAll(directory); err != nil {
+		t.Fatal(err)
+	}
+	response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Cache-Control": {"max-age=60"}}}
+	if err := cache.store("https://fixture.test/app.js", response, time.Now(), pageCacheNotes{}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("persisting after removal = %v", err)
+	}
+	if err := storage.set("key", "updated"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("updating localStorage after removal = %v", err)
+	}
+	if _, err := os.Stat(directory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("removed account directory was recreated: %v", err)
+	}
+}
+
+func TestPageCacheStreamsUnparsedResourceBodies(t *testing.T) {
+	body := &imageProbeBody{remaining: 8 << 20}
+	runtime, _ := newTestGoPageRuntime(t, imageProbeTransport{body: body})
+	if err := runtime.fetchCached(t.Context(), "https://fixture.test/image.png", http.Header{}); err != nil {
+		t.Fatal(err)
+	}
+	if !body.closed || body.remaining != 0 || body.maxRead > 32<<10 {
+		t.Fatalf("unparsed resource was buffered or not drained: %+v", body)
 	}
 }
 

@@ -52,7 +52,11 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	generate = s.prepareSearch(generate)
+	generate, err = s.prepareSearch(generate)
+	if err != nil {
+		writeGeminiRequestError(w, err)
+		return
+	}
 	generate.Unary = !request.Stream || s.responseModes().FakeStream
 	generate.Background = request.Background
 	if !request.Stream && !request.Background {
