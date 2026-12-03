@@ -19,8 +19,8 @@ import { truncateCodePoints } from '@/text'
 import type { IconName } from '@/icons'
 import { formatLogNumber } from '@/logs'
 import { defaultChatModel } from '@/playground/catalog'
+import { useRunningClock } from '@/elapsed'
 import { errorMessage, publicAPIBase } from '@/playground/request'
-import { useRunningClock } from '@/playground/clock'
 import type { Model, ServiceConfig } from '@/types'
 import { useQueryParam } from '@/url'
 import AccessCode from './AccessCode.vue'
@@ -165,7 +165,7 @@ function runningText(item: TestResult): string {
   return formatLogNumber(seconds, locale.value, 0, 'second')
 }
 
-// probe 先放入一行进行中的请求，发送后原地换成结果，read 读取成功响应的说明；连接失败或返回错误时记录原因并返回 false
+// probe 先放入一行进行中的请求，发送后原地换成结果，read 读取成功响应的说明；连接失败、返回错误或保活的 200 响应带错误正文时记录原因并返回 false
 async function probe(
   request: string,
   init: RequestInit & { path: string },
@@ -187,7 +187,9 @@ async function probe(
   try {
     const response = await fetch(init.path, init)
     if (!response.ok) return finish(false, `${response.status} ${await errorMessage(response)}`)
-    return finish(true, read(await response.json()))
+    const body = (await response.json()) as { error?: { message?: string } }
+    if (body.error) return finish(false, body.error.message ?? '')
+    return finish(true, read(body))
   } catch (error) {
     return finish(false, error instanceof TypeError ? t('access.testUnreachable') : String(error))
   }

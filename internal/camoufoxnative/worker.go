@@ -65,6 +65,10 @@ type Worker struct {
 	cookieOrder map[cookieKey]int
 	// pageCatalog 是页面载入时目录 RPC 的响应正文
 	pageCatalog PageCatalog
+	// driveToken、driveTokenAt 与 driveDenied 是页面冷启动 GenerateAccessToken 观察到的 Drive 令牌与 401 状态
+	driveToken   string
+	driveTokenAt time.Time
+	driveDenied  bool
 	// options 是启动选项，重新载入页面时沿用
 	options Options
 	// tabs retains every live tab until its physical close succeeds.
@@ -340,7 +344,9 @@ func (worker *Worker) boostFrames(ctx context.Context) (func(), error) {
 			if _, err := worker.chromeEvaluate(restoreCtx, idleRenderingExpression); err != nil {
 				slog.Warn("恢复 Camoufox 刷新帧率失败", "error", err)
 			}
-			worker.idle.Reset(idleMinimizeDelay)
+			if worker.idle != nil {
+				worker.idle.Reset(idleMinimizeDelay)
+			}
 		})
 	}, nil
 }
@@ -486,6 +492,13 @@ func (worker *Worker) PageCatalog() PageCatalog {
 	return worker.pageCatalog
 }
 
+// DriveAccessToken 返回当前页面冷启动时观察到的 Drive access token、取得时刻与是否被 401 拒绝
+func (worker *Worker) DriveAccessToken() (string, time.Time, bool) {
+	worker.mu.Lock()
+	defer worker.mu.Unlock()
+	return worker.driveToken, worker.driveTokenAt, worker.driveDenied
+}
+
 // Reload 像官网用户一样在当前标签页中按官网冷启动重新载入页面，载入期间界面对话不取用该标签页；当前标签页有进行中的请求时改在新标签页中载入并切换过去，原标签页在其中的请求结束后关闭
 func (worker *Worker) Reload(ctx context.Context) (err error) {
 	ctx, cancel := worker.operationContext(ctx)
@@ -550,6 +563,11 @@ func (worker *Worker) Reload(ctx context.Context) (err error) {
 			err = errors.Join(err, worker.Close())
 		}
 	}()
+	unboost, err := worker.boostFrames(ctx)
+	if err != nil {
+		return err
+	}
+	defer unboost()
 	worker.mu.Lock()
 	if worker.closed {
 		worker.mu.Unlock()
@@ -598,9 +616,6 @@ func (worker *Worker) Reload(ctx context.Context) (err error) {
 			err = worker.selectTab(ctx, contextID)
 		}
 	}
-	if err == nil && options.Headless && !options.liveView {
-		err = worker.stopRendering(ctx)
-	}
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -614,17 +629,7 @@ func (worker *Worker) Reload(ctx context.Context) (err error) {
 			worker.selected = ""
 		}
 		worker.mu.Unlock()
-		closeErr := worker.closeTab(contextID)
-		if closeErr == nil && options.Headless && !options.liveView {
-			worker.frameMu.Lock()
-			if worker.frameBoosts == 0 {
-				stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = worker.stopRendering(stopCtx)
-				cancel()
-			}
-			worker.frameMu.Unlock()
-		}
-		return errors.Join(err, closeErr)
+		return errors.Join(err, worker.closeTab(contextID))
 	}
 	return worker.switchTab(contextID, loaded)
 }
@@ -643,6 +648,7 @@ func (worker *Worker) switchTab(contextID string, loaded loadedPage) error {
 	}
 	worker.reloads++
 	worker.contextID, worker.page, worker.state, worker.pageCatalog = contextID, loaded.page, loaded.state, loaded.catalog
+	worker.driveToken, worker.driveTokenAt, worker.driveDenied = loaded.driveToken, loaded.driveTokenAt, loaded.driveDenied
 	worker.chats = []*chatTab{{contextID: contextID, page: loaded.page}}
 	worker.syncReadyPages()
 	if previous != contextID || worker.selected == "" {
@@ -1023,6 +1029,7 @@ func (worker *Worker) bootstrap(ctx context.Context, options Options, storage st
 		return err
 	}
 	worker.page, worker.state, worker.pageCatalog = loaded.page, loaded.state, loaded.catalog
+	worker.driveToken, worker.driveTokenAt, worker.driveDenied = loaded.driveToken, loaded.driveTokenAt, loaded.driveDenied
 	worker.chats, worker.selected = []*chatTab{{contextID: contextID, page: loaded.page}}, contextID
 	worker.syncReadyPages()
 	return nil
@@ -1050,9 +1057,12 @@ func (worker *Worker) ReadyPages() int {
 
 // loadedPage 是一次官网页面载入取得的 WAA 页面对象、页面状态与目录 RPC 响应
 type loadedPage struct {
-	page    pageHandle
-	state   State
-	catalog PageCatalog
+	page         pageHandle
+	state        State
+	catalog      PageCatalog
+	driveToken   string
+	driveTokenAt time.Time
+	driveDenied  bool
 }
 
 // openPage 在 contextID 标签页中按官网冷启动载入新对话页：preload 在官网 WAA service 首次取请求头时交出该实例，页面载入期间记下目录 RPC 响应与第一个带 x-aistudio-visit-id 的 MakerSuite 请求的公共头，等官方 WAA 程序的图片请求结束或到达上限后返回页面对象
@@ -1219,6 +1229,9 @@ func (worker *Worker) openPage(ctx context.Context, options Options, contextID s
 	if err != nil {
 		return loadedPage{}, err
 	}
+	if tsdtv, evalErr := client.evaluateString(ctx, contextID, pageTSDtVExpression); evalErr == nil {
+		catalog.BuildAgency = BuildAgencyFromTSDtV(tsdtv)
+	}
 	options.reportStartup(StartupLocatingWAA)
 	serviceCtx, cancelService := context.WithTimeout(ctx, 30*time.Second)
 	service, err = services.next(serviceCtx)
@@ -1239,6 +1252,7 @@ func (worker *Worker) openPage(ctx context.Context, options Options, contextID s
 	client.mu.Lock()
 	observed := client.loads[contextID].headers
 	client.mu.Unlock()
+	driveToken, driveTokenAt, driveDenied := client.pageAccessToken(ctx, contextID, catalogCollector)
 	if err := release(); err != nil {
 		return loadedPage{}, err
 	}
@@ -1267,7 +1281,7 @@ func (worker *Worker) openPage(ctx context.Context, options Options, contextID s
 			return loadedPage{}, fmt.Errorf("官网 MakerSuite 请求缺少必要公共头 %s", name)
 		}
 	}
-	return loadedPage{page: page, catalog: catalog, state: State{
+	return loadedPage{page: page, catalog: catalog, driveToken: driveToken, driveTokenAt: driveTokenAt, driveDenied: driveDenied, state: State{
 		PID:         worker.process.command.Process.Pid,
 		PageURL:     pageURL,
 		UserAgent:   headers.Get("user-agent"),

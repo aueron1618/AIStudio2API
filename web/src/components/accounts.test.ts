@@ -187,6 +187,8 @@ beforeEach(() => {
   vi.stubGlobal('window', {
     location: new URL('https://console.example.test'),
     isSecureContext: true,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
     setTimeout,
     clearTimeout,
     setInterval,
@@ -602,6 +604,7 @@ describe('background Cookie account tasks', () => {
       locale: '',
       timezone: '',
       models: [],
+      callable_models: [],
       benefit_tier: 'Unknown',
       message: '',
       active_requests: 2,

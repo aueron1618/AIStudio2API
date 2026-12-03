@@ -55,7 +55,7 @@
 - **智能模型切换**: 从 AI Studio 实时发现模型并按 `model` 字段路由；开启 `DISCOVER_HIDDEN_MODELS` 后，AI Studio 官网尚未公开的模型在确认账户能用后也会加入模型列表；在“模型目录”中可逐个选择模型是否在 API 中显示
 - **Google 工具**: 支持 Search、Image Search、URL Context、Code Execution 和 Maps
 - **Files 与 Transcribe**: 支持文件上传、查询、内容读取、删除和音频转录
-- **Live 与 Robotics**: 通过 WebSocket 支持文本、音频、JPEG、媒体结束、工具调用、恢复和中断
+- **Live 与 Robotics**: 通过 WebSocket 支持文本、音频、JPEG、媒体结束、工具调用、恢复和中断；Google Gen AI SDK 的 Live 客户端可直接连接
 - **反指纹检测**: 为每个账户固定 Firefox 指纹与出口，官方 WAA 在 SpiderMonkey 的 Firefox 页面环境或 Camoufox 页面中运行
 - **图形界面启动器**: 通过网页管理账户、服务启停、实时日志、模型、请求、用量统计和配置；可按脱敏的 API key 标识查看用量，按模型或账户查看号池额度。界面提供深色与浅色两种配色，以及简体中文、繁體中文、English、日本語、한국어、Français 与 Deutsch 七种语言
 - **桌面版**: Windows、macOS 与 Linux 桌面应用在窗口中显示管理页面；有系统托盘时关闭窗口后继续运行，Linux 桌面环境没有托盘宿主时关闭窗口即退出
@@ -456,6 +456,7 @@ agy
 | 视频 | `POST /v1/videos`、`GET /v1/videos`、`GET`/`DELETE /v1/videos/{id}`、`GET /v1/videos/{id}/content` |
 | Gemini 视频 | `POST /v1beta/models/{model}:predictLongRunning`、`GET /v1beta/operations/{id}` |
 | Live（含实时翻译、实时转录与实时音乐）/ Robotics | `GET /v1/live`、`GET /v1/robotics/stream` |
+| Gemini Live（Google Gen AI SDK） | `GET /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`，`v1alpha` 与 `v1` 同样可用 |
 
 Gemini 的 `/v1beta` 路径在 `/v1` 下同样可用，Google Gen AI SDK 3.x 默认使用 `/v1`。`/v1/models` 与 `/v1/files` 的请求带 `x-goog-api-key` 请求头或 `key` 参数且不带 `Authorization` 时按 Gemini 格式返回，其余按 OpenAI 格式返回。
 
@@ -536,7 +537,7 @@ curl http://127.0.0.1:2048/v1beta/models/gemini-2.5-flash-preview-tts:generateCo
 - 可用语音由实时模型目录中的 `capability_options.voices` 返回
 - `gemini-3.8-flash-tts` 等带 `speech_metadata` 能力的模型同样接受上面的 `说话人: 台词` 写法，也可以为每个文本 part 设置 `speechMetadata.speaker` 与 `speechMetadata.style`，并用 `multiSpeakerVoiceConfig.mode` 选择 `VERBATIM` 或 `CONVERSATIONAL`
 - OpenAI `instructions` 在这些模型上作为语音风格
-- 自定义声音（Voice Design）：`POST /v1beta/voices` 以 `{"voice":{"type":"prompted","display_name":"Old Sailor","prompted":{"input":"<声音描述>"}}}` 创建，返回 `voice_...` ID 与试听音频，之后在任一协议的声音参数中填这个 ID；服务按描述挑选最接近的预置音色，生成时把描述作为风格提示。API 试用页的语音页「新建声音」提供同样的流程
+- 自定义声音（Voice Design）：`POST /v1beta/voices` 以 `{"voice":{"type":"prompted","display_name":"Old Sailor","prompted":{"input":"<声音描述>"}}}` 创建，返回 `voice_...` ID 与试听音频，之后在任一协议的声音参数中填这个 ID；服务按描述挑选最接近的预置音色，生成时把描述作为风格提示。API 试用页的语音页「新建声音」提供同样的流程，并提供改写描述、以已有声音为基础改编（Remix）与录音复刻（Voice Replication）
 
 ### 图片生成 (Nano Banana)
 
@@ -630,9 +631,9 @@ curl http://127.0.0.1:2048/v1beta/decisions \
 | `gemini-3.8-live` | Gemini 3.8 Live | 实时对话 | 131072 | 65536 |
 | `gemini-3.5-live-translate-preview` | Gemini 3.5 Live Translate Preview | 实时翻译 | 16384 | 32768 |
 
-目录中另有 `-latest` 别名、Robotics-ER、Gemini 3 系列与早期版本的图片、TTS、Live 模型，各文本与图片模型带 Google 搜索的 `-search` 变体，以及 Build 通道的 `-build` 模型。Genie 4（`genie-4`）只对开通计费的 API key 开放，列在目录中、不含 `channels`。
+目录中另有 `-latest` 别名、Robotics-ER、Gemini 3 系列与早期版本的图片、TTS、Live 模型，各文本与图片模型带 Google 搜索的 `-search` 变体，以及 Build 通道的 `-build` 模型。只对付费 API key 开放的模型（如 Genie 4，`genie-4`）本服务调用不了，管理端模型目录标注“仅限付费 API key”，公开目录不列出。
 
-公开端点实现标准 `generateContent`、`countTokens`、`embedContent`、`batchEmbedContents`、`predictLongRunning` 和 `createDecision`（`/v1beta/decisions`）；`bidiGenerateContent` 与 `bidiGenerateMusic` 模型经 `/v1/live` 调用。公开模型接口汇总各账户实时上游目录，按入口过滤通道，再投影本地映射、搜索与可选抗截断别名；管理目录保留真实上游模型。调度按目录明确提供的模型 ID、方法、能力字段和账户当前运行状态选择账户。
+公开端点实现标准 `generateContent`、`countTokens`、`embedContent`、`batchEmbedContents`、`predictLongRunning` 和 `createDecision`（`/v1beta/decisions`）；`bidiGenerateContent` 模型经 `/v1/live` 或标准 Live 端点调用，`bidiGenerateMusic` 模型经 `/v1/live` 调用。公开模型接口汇总各账户实时上游目录中本服务可承载调用的模型，按入口过滤通道，再投影本地映射、搜索与可选抗截断别名；管理目录保留真实上游模型，不能调用的模型标注 `unavailable`。调度按目录明确提供的模型 ID、方法、能力字段和账户当前运行状态选择账户。
 
 启用账户的订阅都不满足的模型（如只对 Google AI Ultra 开放的模型）同样列在目录中、不含 `channels`，调用时返回 403 并写明所需订阅。启用 `AUTO_CONTINUATION` 时，能力含 `output_continuation` 的模型（如 Gemini 4 Argon）与官网一样接受到 `input_token_limit` 的输出上限，未指定输出上限时取 `input_token_limit`，超过 32768 时分轮自动续写，各轮输出合并为一个响应；关闭时采用单轮上限，不再发起下一轮。模型名可以带思考后缀，例如 `gemini-4-argon(low)`：括号内为 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`extra_high`、`max`、`auto` 或思考预算 token 数，后缀优先于请求体中的思考参数。客户端写死的模型名可用 `MODEL_MAPPING` 映射到目录中的模型，例如 `MODEL_MAPPING=claude-haiku-5-5:gemini-3.8-flash`，别名以目标模型的字段列在模型目录中。
 
@@ -735,6 +736,7 @@ cp .env.example .env
 | `GENERATE_CONTENT_ACCOUNTS` | 空 | 被 Google 迁到任务接口的模型在这些账户上改用 `GenerateContent`，账户 ID 逗号分隔；请求方式与官网不同，可能触发 Google 风控；保存后立即生效 |
 | `BUILD_NATIVE_NONSTREAM` | `true` | 自动路由的非流式请求优先使用 Build 原生调用；URL 固定通道优先 |
 | `BUILD_CHAT_MODELS` | `true` | 提供 `-build` 对话模型；关闭后公开目录不列出、请求返回 404，不影响普通 Build 代理；保存后立即生效 |
+| `BUILD_CHAT_PROTOCOL` | `auto` | `-build` 对话模型使用的上游协议：`auto` 按账户页面启动数据标志 `45831005` 自适应选择，`agency` 固定走新版 `StreamRunAgentTask`，`legacy` 固定走旧版 `CodeAssistantOffline`；保存后下一次请求生效 |
 | `NONSTREAM_KEEPALIVE` | `true` | 非流式请求等待结果超过 10 秒时先返回 200，之后每 10 秒写出一个换行直到写出 JSON 正文，经 Cloudflare 等反向代理时连接不会因长时间无数据断开；此后才出现的错误以协议错误正文返回 |
 | `FAKE_STREAM` | `false` | 流式请求先按非流式取得完整结果再按流式格式输出，中途失败时换号重发，等待期间照常发送心跳 |
 | `YOUTUBE_LINKS` | `false` | 用户消息文本中的 YouTube 链接作为视频发送给模型，并从文本中移除 |

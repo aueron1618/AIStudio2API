@@ -225,6 +225,18 @@ const overviewOption = computed(() => {
   const options = base(compact)
   if (view.value === 'traffic') {
     const colors = assignColors(series.filter((item) => !item.other).map((item) => item.key))
+    const usedNames = new Set<string>()
+    const uniqueName = (item: (typeof series)[number]): string => {
+      const baseName = item.other ? t('usage.other') : dimensionLabel(stackBy, item.key)
+      let name = baseName
+      if (usedNames.has(name)) name = item.other ? `${baseName} (…)` : `${baseName} (${item.key})`
+      let suffix = 2
+      while (usedNames.has(name)) {
+        name = `${baseName} (${suffix++})`
+      }
+      usedNames.add(name)
+      return name
+    }
     return withLegend('overview', {
       ...options,
       tooltip: {
@@ -234,7 +246,7 @@ const overviewOption = computed(() => {
           tooltipRows(items, integer, { sort: true, total: true }),
       },
       series: series.map((item) => ({
-        name: item.other ? t('usage.other') : dimensionLabel(stackBy, item.key),
+        name: uniqueName(item),
         type: 'bar',
         stack: 'traffic',
         barMaxWidth: 22,

@@ -2,6 +2,7 @@ package aistudio
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,34 @@ import (
 
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
+
+func TestCatalogModelsWithoutMethodsRemainVisible(t *testing.T) {
+	models := []Model{
+		{ID: "chat", Methods: []string{"generateContent"}},
+		{ID: "no-methods"},
+		{ID: "paid-key", Methods: []string{"generateContent"}, AccessModes: []int64{1}},
+	}
+	account := &Account{ID: "fixture", Config: AccountConfig{Enabled: true}, State: AccountReady,
+		Models: models, modelAccessGeneration: 1}
+	pool := NewAccountPool([]*Account{account}, 1)
+	catalog := pool.CatalogModels(models)
+	if len(catalog) != 3 || catalog[1].Methods == nil || catalog[1].Unavailable != modelUnavailableNoMethods ||
+		catalog[2].Unavailable != modelUnavailablePaidKey {
+		t.Fatalf("incomplete admin catalog: %+v", catalog)
+	}
+	data, err := json.Marshal(catalog[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil || string(fields["methods"]) != "[]" {
+		t.Fatalf("empty methods must serialize as an array: %s, %v", data, err)
+	}
+	public := pool.PublicModels(models)
+	if len(public) != 1 || public[0].ID != "chat" {
+		t.Fatalf("unavailable models leaked into public catalog: %+v", public)
+	}
+}
 
 func TestAccountRuntimeUpdateWindow(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)

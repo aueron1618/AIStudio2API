@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -136,9 +138,11 @@ type goWAARuntime struct {
 	clientDetails string
 	// cookieBarLanguage 是 Cookie 提示条按文档 lang 选出的文案语言
 	cookieBarLanguage string
+	// pageLang 是页面文档 <html lang> 属性，用于 HaTS 问卷触发语言
+	pageLang string
 	// storage 是页面写入、随账户保存的 localStorage 项
 	storage *pageStorage
-	// startupDone 在页面启动请求全部返回后关闭；preferencesReady 在其中 GetUserPreferences 返回、preferences 记下响应正文后关闭；tokenReady 在第二个 GenerateAccessToken 返回、accessToken 记下 Drive access token 与取得时刻 tokenAt 后关闭；cookieBarDone 在本次启动的 2a.json 请求结束后关闭
+	// startupDone 在页面启动请求全部返回后关闭；preferencesReady 在其中 GetUserPreferences 返回、preferences 记下响应正文后关闭；tokenReady 在 GenerateAccessToken 返回、accessToken 记下 Drive access token 与取得时刻 tokenAt 后关闭；cookieBarDone 在本次启动的 2a.json 请求结束后关闭
 	startupDone       chan struct{}
 	preferencesReady  chan struct{}
 	tokenReady        chan struct{}
@@ -156,6 +160,44 @@ type goWAARuntime struct {
 	attachedFiles sync.Map
 	// surveys 是页面在回答结束后请求 HaTS 问卷的状态
 	surveys pageSurveys
+	// Unload sends have a bounded window independent of page cancellation.
+	telemetryGroup sync.WaitGroup
+	unloading      atomic.Bool
+}
+
+// afterBackground 在页面生命周期内延迟 delay 后执行后台任务，页面关闭时立即取消并不执行
+func (runtime *goWAARuntime) afterBackground(parent context.Context, delay time.Duration, run func(context.Context)) {
+	if parent == nil {
+		parent = runtime.ctx
+	}
+	runtime.scheduleContext(parent, delay, run)
+}
+
+type unloadTelemetryKey struct{}
+
+// startTelemetrySend joins normal sends to the page and gives unload sends five seconds to finish.
+func (runtime *goWAARuntime) startTelemetrySend(unloading bool, run func(context.Context)) bool {
+	if !unloading {
+		return runtime.startBackground(nil, func(ctx context.Context) {
+			ctx, cancel := context.WithTimeout(ctx, time.Minute)
+			defer cancel()
+			run(ctx)
+		})
+	}
+	runtime.lifecycleMu.Lock()
+	if runtime.closed {
+		runtime.lifecycleMu.Unlock()
+		return false
+	}
+	runtime.telemetryGroup.Add(1)
+	runtime.lifecycleMu.Unlock()
+	go func() {
+		defer runtime.telemetryGroup.Done()
+		ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), unloadTelemetryKey{}, true), 5*time.Second)
+		defer cancel()
+		run(ctx)
+	}()
+	return true
 }
 
 // vmRefreshTimeout 是后台重建 VM 的期限
@@ -180,16 +222,16 @@ var pageCatalogStartupRPCs = []pageRPC{
 	{"ListModels", "[]"},
 }
 
-// pageStartupRPCs 是官网页面启动时与 GetLoggingContext、Waa/Create、权益和模型目录请求先后发出的其余请求，按发出先后分为三组：GetUserPreferences 与第一个 GenerateAccessToken、第二个 GenerateAccessToken、ListIncidentsHistory 与 ListPromos
+// pageStartupRPCs 是官网页面启动时与 GetLoggingContext、Waa/Create、权益和模型目录请求先后发出的其余请求，按发出先后分为三组：GetUserPreferences、GenerateAccessToken（每页 1 次）、ListIncidentsHistory 与 ListPromos
 var pageStartupRPCs = [][]pageRPC{
-	{{"GetUserPreferences", "[]"}, {"GenerateAccessToken", `["users/me"]`}},
+	{{"GetUserPreferences", "[]"}},
 	{{"GenerateAccessToken", `["users/me"]`}},
 	{incidentsRPC, {"ListPromos", "[]"}},
 }
 
 // pageStartupTimes 是官网页面载入中各组启动请求在 GetLoggingContext 之后的发出时刻
 // 单位为毫秒；每行是一次预检已缓存的官网载入，共四次
-// 各列依次为 GetUserPreferences 与第一个 GenerateAccessToken、Waa/Create、第二个 GenerateAccessToken、
+// 各列依次为 GetUserPreferences、Waa/Create、GenerateAccessToken、
 // ListIncidentsHistory 与 ListPromos、GetAiStudioBenefitTier 与 ListModels
 var pageStartupTimes = [][5]int{{49, 119, 124, 125, 150}, {25, 36, 40, 61, 85}, {40, 53, 71, 95, 120}, {26, 38, 53, 74, 95}}
 
@@ -231,12 +273,20 @@ type pageFlags struct {
 	billingTargeting bool
 	// loggingContextMaxAge 为页面数据 NHyHAe：localStorage 中上一次 GetLoggingContext 结果的有效毫秒数，0 时不使用
 	loggingContextMaxAge int64
+	// buildAgency 为 TSDtV 中标志 45831005 的取值（nil 表示缺失或非布尔），按官方结构解析
+	buildAgency *bool
 }
 
 // parsePageFlags 读取官网页面内联数据中的构建开关
 func parsePageFlags(body []byte) pageFlags {
 	enabled := func(id string) bool { return bytes.Contains(body, []byte("["+id+",null,true,")) }
-	flags := pageFlags{gdpProfile: enabled("45806340"), plusBenefit: enabled("45777963"), gdpClaim: enabled("45854328"), billingTargeting: enabled("45822819")}
+	flags := pageFlags{
+		gdpProfile:       enabled("45806340"),
+		plusBenefit:      enabled("45777963"),
+		gdpClaim:         enabled("45854328"),
+		billingTargeting: enabled("45822819"),
+		buildAgency:      camoufoxnative.BuildAgencyFromHTML(body),
+	}
 	if match := loggingContextMaxAgePattern.FindSubmatch(body); match != nil {
 		flags.loggingContextMaxAge, _ = strconv.ParseInt(string(match[1]), 10, 64)
 	}
@@ -328,42 +378,51 @@ func newGoWAAHTTPClient(proxyURL string) (*http.Client, error) {
 }
 
 // NewSpiderMonkeyWorker 启动单个账户的 SpiderMonkey WAA runtime
+// 进入 StartupBootstrappingWAA 阶段时页面已载入完成而 WAA 尚未就绪，此时 Worker 登记到页面注册表并调用 options.PageReady，页面 RPC 与 Drive 上传可用，取 proof 要等 WAA 就绪
 func NewSpiderMonkeyWorker(ctx context.Context, accountID string, options camoufoxnative.Options) (*NativeWorker, error) {
 	if accountID == "" {
 		return nil, fmt.Errorf("缺少账户 ID")
 	}
-	runtime, err := newGoWAARuntime(ctx, options)
-	if err != nil {
-		return nil, err
-	}
-	worker := &NativeWorker{
-		accountID: accountID,
-		runtime:   runtime,
-		state: WorkerState{
-			AccountID: accountID,
-			Phase:     WorkerReady,
-			PID:       os.Getpid(),
-			RuntimeID: "spidermonkey-waa",
-			PageURL:   runtime.pageURL,
-		},
-	}
-	pageWorkers.Store(accountID, worker)
-	return worker, nil
-}
-
-func newGoWAARuntime(ctx context.Context, options camoufoxnative.Options) (*goWAARuntime, error) {
 	if options.Model == "" {
 		return nil, errors.New("WAA bootstrap 缺少实时目录聊天模型")
+	}
+	var worker *NativeWorker
+	progress := options.StartupProgress
+	options.StartupProgress = func(stage camoufoxnative.StartupStage) {
+		if stage == camoufoxnative.StartupBootstrappingWAA {
+			pageWorkers.Store(accountID, worker)
+			if options.PageReady != nil {
+				options.PageReady()
+			}
+		}
+		if progress != nil {
+			progress(stage)
+		}
 	}
 	reportGoStartup(options, camoufoxnative.StartupPreparingBrowser)
 	runtime, fingerprint, err := newGoPageRuntime(options)
 	if err != nil {
 		return nil, err
 	}
+	worker = &NativeWorker{
+		accountID: accountID,
+		runtime:   runtime,
+		state: WorkerState{
+			AccountID: accountID,
+			Phase:     WorkerBusy,
+			PID:       os.Getpid(),
+			RuntimeID: "spidermonkey-waa",
+		},
+	}
 	if err := runtime.open(ctx, fingerprint); err != nil {
+		pageWorkers.CompareAndDelete(accountID, worker)
 		return nil, err
 	}
-	return runtime, nil
+	worker.stateMu.Lock()
+	worker.state.PageURL = runtime.pageURL
+	worker.stateMu.Unlock()
+	worker.setPhase(WorkerReady)
+	return worker, nil
 }
 
 // Reload 以同一 HTTP 客户端与账户 Cookie 按官网冷启动重新载入页面，返回新页面的 runtime
@@ -380,8 +439,8 @@ func (runtime *goWAARuntime) Reload(ctx context.Context) (workerRuntime, error) 
 		return nil, err
 	}
 	next.windowID = runtime.windowID
-	next.previous = runtime
 	next.storage = runtime.storage
+	next.previous = runtime
 	if err := next.open(ctx, fingerprint); err != nil {
 		return nil, err
 	}
@@ -437,17 +496,26 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 	}
 	runtime.uiLocale = uiLocale(document.frontendBundle())
 	runtime.cookieBarLanguage = cookieBarLanguage(document.lang)
+	runtime.pageLang = strings.TrimSpace(document.lang)
 	runtime.serviceStreamz = runtime.newStreamz(nil)
 	page, err := url.Parse(runtime.pageURL)
 	if err != nil {
 		return err
 	}
+	_, warmCache := runtime.pageCache.lookup(document.frontendBundle(), time.Now())
 	if err := runtime.loadDocumentResources(ctx, document); err != nil {
 		return err
 	}
 	documentTiming(runtime.profile.Navigation, time.Since(runtime.profile.NavigationStart))
-	runtime.schedule(0, runtime.loadPageScripts)
-	runtime.vitals = newPageVitals(runtime.sendClearcut, runtime.after, runtime.stopTimer, runtime.telemetry, runtime.uiLocale, runtime.location(), runtime.profile.NavigationStart, runtime.profile.Navigation, page.Path)
+	_, cookieDecided := runtime.profile.LocalStorage[cookieBarStorageKey]
+	consentOptional := runtime.pageCache.notes(cookieBarConfigURL(runtime.cookieBarLanguage)).ConsentOptional
+	if runtime.telemetry.label != "" {
+		runtime.vitals = newPageVitalsState(runtime.sendClearcut, runtime.after, runtime.stopTimer, runtime.telemetry, runtime.uiLocale, runtime.location(), runtime.profile.NavigationStart, runtime.profile.Navigation, page.Path, pageVitalsState{
+			cookieBar: !cookieDecided && !consentOptional,
+			warmCache: warmCache,
+		})
+	}
+	runtime.startBackground(ctx, runtime.loadPageScripts)
 	if runtime.windowID == "" {
 		runtime.windowID = pageWindowID()
 	}
@@ -460,14 +528,17 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 		})
 	}
 	runtime.elements.load(runtime.profile.NavigationStart.Add(time.Duration(navigationInt(runtime.profile.Navigation, "domInteractive")) * time.Millisecond))
-	dependency, module, err := starterModuleURLs(document)
-	if err != nil {
-		return err
+	if dependency, module, err := starterModuleURLs(document); err != nil {
+		slog.Warn("AI Studio 页面缺少入门卡片模块，跳过预载", "error", err)
+	} else {
+		runtime.startBackground(ctx, func(bg context.Context) {
+			runtime.loadStarters(bg, dependency, module)
+		})
 	}
-	runtime.schedule(0, func(ctx context.Context) { runtime.loadStarters(ctx, dependency, module) })
 	if runtime.scriptReport.policy != "" {
 		if runtime.scriptReport.loader, err = runtime.pageCache.loader(runtime.scriptReport.bundle); err != nil {
-			return err
+			slog.Warn("AI Studio 前端主程序缺少脚本加载调用位置，跳过 CSP 报告", "error", err)
+			runtime.scriptReport.policy = ""
 		}
 	}
 	runtime.loadPageIcons(document)
@@ -518,7 +589,13 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 		catalogAt = time.Now()
 		catalogDone <- bodies
 	}()
-	runtime.requestStartup(apiKey, visitID, pageStarted, offsets)
+	runtime.requestStartup(ctx, apiKey, visitID, pageStarted, offsets)
+	runtime.startBackground(ctx, func(bg context.Context) {
+		if !closedBefore(bg, runtime.tokenReady) {
+			return
+		}
+		runtime.sendFollowupRPCs(bg, apiKey, visitID, loggedExtension())
+	})
 	type startedVM struct {
 		vm  *waa.Runtime
 		err error
@@ -545,10 +622,11 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 	}
 	extension := logging.extension
 	runtime.pageCatalog = camoufoxnative.PageCatalog{
-		Logging: logging.body,
-		Tier:    catalog[0],
-		Models:  catalog[1],
-		Bundle:  document.frontendBundle(),
+		Logging:     logging.body,
+		Tier:        catalog[0],
+		Models:      catalog[1],
+		Bundle:      document.frontendBundle(),
+		BuildAgency: runtime.pageFlags.buildAgency,
 	}
 	tier, _ := decodeBenefitTier(catalog[0])
 	runtime.elements.catalog(catalogAt, tier.HeaderValue(), parseCatalogModels(catalog[1]))
@@ -562,11 +640,6 @@ func (runtime *goWAARuntime) open(ctx context.Context, fingerprint map[string]an
 		runtime.headers.Set("x-goog-ext-519733851-bin", extension)
 	}
 	reportGoStartup(options, camoufoxnative.StartupBootstrappingWAA)
-	runtime.schedule(0, func(ctx context.Context) {
-		if closedBefore(ctx, runtime.startupDone) {
-			runtime.sendFollowupRPCs(ctx, apiKey, visitID, extension)
-		}
-	})
 	started := <-vmDone
 	if started.err != nil {
 		return started.err
@@ -663,7 +736,7 @@ func profileFromFingerprint(config map[string]any) (waa.Profile, string, string)
 	}
 	acceptLanguage, _ := config["headers.Accept-Language"].(string)
 	if acceptLanguage == "" {
-		acceptLanguage = "en-US,en;q=0.5"
+		acceptLanguage = "en-US,en;q=0.9"
 	}
 	return profile, userAgent, acceptLanguage
 }
@@ -681,10 +754,51 @@ func numberValue(value any) (float64, bool) {
 	return 0, false
 }
 
-// sessionCookies 是 SpiderMonkey runtime 的账户 Cookie 状态
+// gaSessionState 是已授予分析同意（gcs=G111）时单个 GA4 目标在同账户多标签页与重载间复用的会话状态
+type gaSessionState struct {
+	sid  int64
+	sct  int
+	last time.Time
+}
+
+// sessionCookies 是 SpiderMonkey runtime 的账户 Cookie 与跨页 GA4 会话状态
 type sessionCookies struct {
-	mu    sync.Mutex
-	state StorageState
+	mu         sync.Mutex
+	state      StorageState
+	gaCID      string
+	gaSessions map[string]gaSessionState
+}
+
+// analyticsIdentity 返回账户在分析存储已授权（gcs=G111）时某个 GA4 目标的 cid、是否首次访问、sid、sct 与是否新会话
+func (session *sessionCookies) analyticsIdentity(tagID string, now time.Time) (string, bool, int64, int, bool) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	firstVisit := session.gaCID == ""
+	if firstVisit {
+		session.gaCID = strconv.FormatUint(uint64(rand.Uint32()>>1), 10) + "." + strconv.FormatInt(now.Unix(), 10)
+	}
+	if session.gaSessions == nil {
+		session.gaSessions = map[string]gaSessionState{}
+	}
+	current, ok := session.gaSessions[tagID]
+	if ok && now.Sub(current.last) < analyticsSessionTimeout {
+		current.last = now
+		session.gaSessions[tagID] = current
+		return session.gaCID, firstVisit, current.sid, current.sct, false
+	}
+	next := gaSessionState{sid: now.Unix(), sct: current.sct + 1, last: now}
+	session.gaSessions[tagID] = next
+	return session.gaCID, firstVisit, next.sid, next.sct, true
+}
+
+// touchAnalyticsSession 刷新该 GA4 目标的最近活跃时刻
+func (session *sessionCookies) touchAnalyticsSession(tagID string, now time.Time) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if current, ok := session.gaSessions[tagID]; ok {
+		current.last = now
+		session.gaSessions[tagID] = current
+	}
 }
 
 // cookies 返回当前账户 Cookie 状态副本
@@ -719,9 +833,14 @@ func (runtime *goWAARuntime) do(ctx context.Context, method string, target strin
 
 // send 与 do 相同，正文为 body，为 nil 时不带正文；写入 proof 的正文分段读出，不复制
 func (runtime *goWAARuntime) send(ctx context.Context, method string, target string, body *protectedBody, headers http.Header) (*http.Response, error) {
-	ctx, cancel, finish, err := runtime.beginHTTP(ctx)
-	if err != nil {
-		return nil, err
+	unloading, _ := ctx.Value(unloadTelemetryKey{}).(bool)
+	cancel, finish := func() {}, func() {}
+	if !unloading {
+		var err error
+		ctx, cancel, finish, err = runtime.beginHTTP(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var reader io.Reader
 	if body != nil {
@@ -759,6 +878,9 @@ func (runtime *goWAARuntime) send(ctx context.Context, method string, target str
 	}
 	if !anonymous {
 		runtime.mergeResponseCookies(response, target)
+	}
+	if unloading {
+		return response, nil
 	}
 	tracked := &pageResponseBody{ReadCloser: response.Body, runtime: runtime, cancel: cancel, finish: finish}
 	runtime.lifecycleMu.Lock()
@@ -886,13 +1008,17 @@ func (runtime *goWAARuntime) loadPage(ctx context.Context) (string, pageDocument
 		})
 		runtime.profile.TrustedTypes = requiresTrustedScripts(response.Header.Values("Content-Security-Policy"))
 		document := parsePageDocument(body, target)
-		if runtime.telemetry, err = parsePageTelemetry(body, document.frontendBundle()); err != nil {
-			return "", pageDocument{}, err
+		if telemetry, err := parsePageTelemetry(body, document.frontendBundle()); err != nil {
+			slog.Warn("AI Studio 页面遥测数据解析失败，降级继续启动", "error", err)
+			runtime.telemetry = pageTelemetry{}
+		} else {
+			runtime.telemetry = telemetry
 		}
 		runtime.scriptReport = cspReport{policy: response.Header.Get("Content-Security-Policy-Report-Only"), document: target, bundle: document.frontendBundle()}
 		if runtime.scriptReport.policy != "" {
 			if _, _, err := runtime.scriptReport.body(""); err != nil {
-				return "", pageDocument{}, fmt.Errorf("AI Studio 页面 report-only CSP: %w", err)
+				slog.Warn("AI Studio 页面 report-only CSP 解析失败，跳过 CSP 报告", "error", err)
+				runtime.scriptReport.policy = ""
 			}
 		}
 		return string(match[1]), document, nil
@@ -1053,11 +1179,7 @@ func encodeJSPBFields(raw []byte) ([]byte, error) {
 }
 
 func appendVarint(output []byte, value uint64) []byte {
-	for value >= 0x80 {
-		output = append(output, byte(value)|0x80)
-		value >>= 7
-	}
-	return append(output, byte(value))
+	return binary.AppendUvarint(output, value)
 }
 
 // createChallenge 按官网请求体调用 Waa/Create，刷新时携带已加载解释器 hash 与上一 VM 的 snapshot
@@ -1148,7 +1270,7 @@ func (runtime *goWAARuntime) loadInterpreter(ctx context.Context, challenge waa.
 	headers.Set("Referer", aiStudioOrigin+"/")
 	headers.Set("Sec-Fetch-Dest", "script")
 	headers.Set("Sec-Fetch-Mode", "no-cors")
-	headers.Set("Sec-Fetch-Site", "same-site")
+	headers.Set("Sec-Fetch-Site", fetchSite(challenge.InterpreterURL))
 	if cached != "" && entry.LastModified != "" {
 		headers.Set("If-Modified-Since", entry.LastModified)
 	}
@@ -1197,8 +1319,12 @@ func (runtime *goWAARuntime) startVM(ctx context.Context, challenge waa.Challeng
 		slog.Warn("WAA 解释器版本变化", "previous", runtime.interpreterHash, "current", challenge.InterpreterHash)
 	}
 	runtime.interpreterHash, runtime.interpreter = challenge.InterpreterHash, interpreter
-	cookie, _ := documentCookie(runtime.cookies())
+	cookie, _ := documentCookieAt(runtime.cookies(), runtime.pageURL, time.Now())
 	profile := runtime.profile
+	profile.LocalStorage = maps.Clone(runtime.profile.LocalStorage)
+	if runtime.storage != nil {
+		maps.Copy(profile.LocalStorage, runtime.storage.snapshot())
+	}
 	profile.Document = map[string]any{"cookie": cookie, "lastModified": runtime.pageLoaded.In(runtime.location()).Format("01/02/2006 15:04:05")}
 	var loaded time.Time
 	if loadEnd, ok := profile.Navigation["loadEventEnd"].(int); ok {
@@ -1257,6 +1383,8 @@ func (runtime *goWAARuntime) closeVM(vm *waa.Runtime) {
 
 // closeTelemetry 像官网页面卸载一样发出尚未发出的界面元素事件、2584 计数与 GA4 事件，停止页面全部 1828 定时上报与尚未发出的 1957 上报
 func (runtime *goWAARuntime) closeTelemetry() {
+	runtime.unloading.Store(true)
+	defer runtime.unloading.Store(false)
 	if runtime.vitals != nil {
 		runtime.vitals.close()
 	}
@@ -1275,14 +1403,44 @@ func (runtime *goWAARuntime) closeTelemetry() {
 	}
 }
 
-// documentCookie 返回页面脚本可见的非 HttpOnly Cookie 串
+// documentCookie 返回页面脚本在默认路径下可见的非 HttpOnly、未过期、非分区的 Cookie 串
 func documentCookie(state StorageState) (string, error) {
-	parts := make([]string, 0, len(state.Cookies))
-	for _, cookie := range state.Cookies {
-		if cookie.HTTPOnly || !cookieDomainMatches(cookie.Domain, "aistudio.google.com") {
+	return documentCookieAt(state, aiStudioOrigin+"/prompts/new_chat", time.Now())
+}
+
+// documentCookieAt 返回 pageURL 页面脚本在 now 时刻可见的非 HttpOnly Cookie 串：过滤已过期、路径不匹配与第三方分区 Cookie，按路径长度降序排列，空值 Cookie 输出为 name=
+func documentCookieAt(state StorageState, pageURL string, now time.Time) (string, error) {
+	target, err := url.Parse(pageURL)
+	if err != nil {
+		return "", err
+	}
+	nowSeconds := float64(now.UnixNano()) / 1e9
+	type candidate struct {
+		cookie StateCookie
+		index  int
+	}
+	candidates := make([]candidate, 0, len(state.Cookies))
+	for index, cookie := range state.Cookies {
+		if cookie.HTTPOnly || cookie.PartitionKey != "" {
 			continue
 		}
-		parts = append(parts, cookie.Name+"="+cookie.Value)
+		if cookie.Expires >= 0 && cookie.Expires <= nowSeconds {
+			continue
+		}
+		if !cookieDomainMatches(cookie.Domain, target.Hostname()) || !cookiePathMatches(cookie.Path, target.EscapedPath()) {
+			continue
+		}
+		candidates = append(candidates, candidate{cookie: cookie, index: index})
+	}
+	sort.SliceStable(candidates, func(left, right int) bool {
+		if len(candidates[left].cookie.Path) == len(candidates[right].cookie.Path) {
+			return candidates[left].index < candidates[right].index
+		}
+		return len(candidates[left].cookie.Path) > len(candidates[right].cookie.Path)
+	})
+	parts := make([]string, 0, len(candidates))
+	for _, item := range candidates {
+		parts = append(parts, item.cookie.Name+"="+item.cookie.Value)
 	}
 	return strings.Join(parts, "; "), nil
 }
@@ -1296,7 +1454,7 @@ func (runtime *goWAARuntime) loadImage(address string) bool {
 	headers.Set("Referer", aiStudioOrigin+"/")
 	headers.Set("Sec-Fetch-Dest", "image")
 	headers.Set("Sec-Fetch-Mode", "no-cors")
-	headers.Set("Sec-Fetch-Site", "same-origin")
+	headers.Set("Sec-Fetch-Site", fetchSite(address))
 	headers.Set("Priority", "u=5, i")
 	response, err := runtime.do(ctx, http.MethodGet, address, nil, headers)
 	if err != nil {
@@ -1542,7 +1700,7 @@ func (runtime *goWAARuntime) proof(ctx context.Context, digest string, prompt st
 	switch {
 	case run:
 		var newChat func(at time.Time)
-		if startsNewChat(runtime.chat, contents) {
+		if len(contents) > 0 && startsNewChat(runtime.chat, contents) {
 			newChat = runtime.newChat
 		}
 		proof, err = vm.RunProofAfter(ctx, digest, prompt, newChat, settings, pickedPause)
@@ -1563,10 +1721,12 @@ func (runtime *goWAARuntime) proof(ctx context.Context, digest string, prompt st
 	}
 	switch {
 	case run || rerun:
-		runtime.running = vm
-		runtime.elements.press(runtime.pointer.Clicked(), rerun)
-		if run {
-			runtime.analytics.clicked(runtime.pointer.Clicked())
+		if len(contents) > 0 || rerun {
+			runtime.running = vm
+			runtime.elements.press(runtime.pointer.Clicked(), rerun)
+			if run {
+				runtime.analytics.clicked(runtime.pointer.Clicked())
+			}
 		}
 	case input == proofSubmit:
 		runtime.running = vm
@@ -1891,6 +2051,7 @@ func (runtime *goWAARuntime) Close() error {
 		runtime.running = nil
 		runtime.vmMu.Unlock()
 		runtime.pending.Wait()
+		runtime.telemetryGroup.Wait()
 		runtime.attachedFiles.Clear()
 		runtime.vmMu.Lock()
 		runtime.interpreter = ""

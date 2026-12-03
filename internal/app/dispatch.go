@@ -150,12 +150,43 @@ func (queue *dispatchQueue) wakeHeadsLocked() {
 		return
 	}
 	scope := queue.selectionSnapshot()
+	// Accumulate earlier claims in one pass using the same live scope snapshot.
+	type claim struct {
+		anyAccount bool
+		reserved   map[string]struct{}
+	}
+	claims := make(map[string]*claim)
 	for _, waiter := range queue.waiters {
 		if waiter.starting || waiter.ctx.Err() != nil {
 			continue
 		}
-		if _, ok := queue.turnLocked(waiter, scope); ok {
+		selection := scope(waiter)
+		key, accounts := dispatchKey(selection), dispatchAccounts(selection)
+		ahead := claims[key]
+		if ahead == nil {
+			ahead = &claim{}
+			claims[key] = ahead
+		}
+		switch {
+		case accounts != nil && len(accounts) == 0:
 			waiter.signal()
+		case ahead.anyAccount:
+		case accounts == nil:
+			waiter.signal()
+			ahead.anyAccount = true
+		default:
+			if slices.ContainsFunc(accounts, func(accountID string) bool {
+				_, taken := ahead.reserved[accountID]
+				return !taken
+			}) {
+				waiter.signal()
+			}
+			if ahead.reserved == nil {
+				ahead.reserved = make(map[string]struct{}, len(accounts))
+			}
+			for _, accountID := range accounts {
+				ahead.reserved[accountID] = struct{}{}
+			}
 		}
 	}
 }

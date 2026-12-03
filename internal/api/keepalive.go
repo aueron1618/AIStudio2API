@@ -32,7 +32,9 @@ func (s *server) nonstreamKeepalive(w http.ResponseWriter, r *http.Request) (htt
 		return w, func() {}
 	}
 	writer := &keepaliveWriter{ResponseWriter: w, ctx: r.Context()}
+	writer.mu.Lock()
 	writer.timer = time.AfterFunc(streamHeartbeatInterval, writer.beat)
+	writer.mu.Unlock()
 	return writer, writer.stop
 }
 
@@ -188,15 +190,21 @@ func (writer *streamKeepalive) Write(data []byte) (int, error) {
 	return writer.ResponseWriter.Write(data)
 }
 
-// writeFrame serializes frame construction and writing with heartbeats. The
-// callback uses the underlying writer so it does not acquire this lock again.
-func (writer *streamKeepalive) writeFrame(write func(http.ResponseWriter) error) error {
+// writeFrame 与心跳互斥地调用 build 并写出它返回的帧，把下一次心跳推迟到心跳间隔之后
+func (writer *streamKeepalive) writeFrame(build func() ([]byte, error)) error {
 	writer.mu.Lock()
 	defer writer.mu.Unlock()
+	frame, err := build()
+	if err != nil {
+		return err
+	}
 	if !writer.stopped {
 		writer.timer.Reset(streamHeartbeatInterval)
 	}
-	return write(writer.ResponseWriter)
+	if _, err := writer.ResponseWriter.Write(frame); err != nil {
+		return err
+	}
+	return http.NewResponseController(writer.ResponseWriter).Flush()
 }
 
 // FlushError 与心跳互斥地刷新底层 ResponseWriter

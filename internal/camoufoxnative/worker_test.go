@@ -252,6 +252,9 @@ func (fixture *workerPageFixture) reply(t *testing.T, command bidiTestCommand) {
 		if command.Params["expression"] == "location.href" {
 			value = map[string]any{"type": "string", "value": aiStudioOrigin + "/prompts/new_chat"}
 		}
+		if command.Params["expression"] == dismissOverlaysExpression {
+			value = map[string]any{"type": "string", "value": "[]"}
+		}
 		switch command.Params["functionDeclaration"] {
 		case pointerTargetFunction:
 			value = map[string]any{"type": "string", "value": `{"x":1,"y":1}`}

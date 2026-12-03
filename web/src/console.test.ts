@@ -250,6 +250,27 @@ describe('shared account task recovery', () => {
 })
 
 describe('console model visibility', () => {
+  it('keeps unavailable models in the admin catalog on initial and live snapshots', async () => {
+    const chat = { id: 'chat', name: 'Chat', methods: ['generateContent'] }
+    const agent = { id: 'agent', name: 'Agent', methods: [], unavailable: 'no_methods' as const }
+    vi.mocked(api.models).mockResolvedValue([chat, agent])
+    vi.mocked(api.config).mockResolvedValue({
+      hide_models: '',
+    } as Awaited<ReturnType<typeof api.config>>)
+
+    const state = await start()
+    expect(state.catalogModels.value).toEqual([chat, agent])
+    expect(state.models.value).toEqual([chat])
+
+    const paid = { ...chat, id: 'paid', unavailable: 'paid_api_key' as const }
+    vi.mocked(openAdminEvents).mock.calls[0]![0]({
+      type: 'models',
+      data: { models: [chat, agent, paid] },
+    })
+    expect(state.catalogModels.value).toEqual([chat, agent, paid])
+    expect(state.callableCatalog.value).toEqual([chat])
+  })
+
   it('keeps hidden and Build models in the admin catalog after a live config change', async () => {
     const catalog = ['model-a', 'model-b', 'model-a-build'].map((id) => ({
       id,

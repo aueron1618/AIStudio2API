@@ -83,7 +83,7 @@ jobs:
           target: linux-amd64-gnu
       - name: Run Unit Tests
         if: matrix.check == 'test'
-        run: go test -mod=readonly -trimpath -vet=off ./cmd/... ./internal/...
+        run: go test -v -mod=readonly -trimpath -vet=off ./cmd/... ./internal/...
       - name: Check Minimum Go Version
         if: matrix.check == 'vet'
         run: |

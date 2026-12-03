@@ -480,9 +480,15 @@ func (store *responseStateStore) Store(id string, previous responseHistory, resu
 		if !ok {
 			break
 		}
+		store.order[0] = ""
 		store.order = store.order[1:]
 		saved = append(saved, children...)
 		removed = append(removed, evicted)
+	}
+	if cap(store.order) > responseStateCapacity*2 && len(store.order) <= responseStateCapacity {
+		compacted := make([]string, len(store.order), responseStateCapacity+1)
+		copy(compacted, store.order)
+		store.order = compacted
 	}
 	commit := store.persistLocked(saved, removed)
 	store.mu.Unlock()
@@ -514,14 +520,24 @@ func (store *responseStateStore) removeLocked(id string) ([]string, bool) {
 	}
 	// Read every affected payload before changing links or deleting persistent data.
 	children := make([]string, 0, len(loaded))
+	singleChild := len(loaded) == 1
 	for _, item := range loaded {
 		childID, child := item.id, item.state
 		child.ParentID = parent.ParentID
-		child.Contents = append(cloneResponseContents(parent.Contents), child.Contents...)
-		child.InlineInstructions = append(append([]string(nil), parent.InlineInstructions...), child.InlineInstructions...)
+		if singleChild {
+			child.Contents = append(parent.Contents, child.Contents...)
+			child.InlineInstructions = append(parent.InlineInstructions, child.InlineInstructions...)
+		} else {
+			child.Contents = append(cloneResponseContents(parent.Contents), child.Contents...)
+			child.InlineInstructions = append(append([]string(nil), parent.InlineInstructions...), child.InlineInstructions...)
+		}
 		if child.Record != nil && parent.Record != nil {
 			merged := *child.Record
-			merged.Input = append(append(append([]storedItem(nil), parent.Record.Input...), parent.Record.Output...), child.Record.Input...)
+			if singleChild {
+				merged.Input = append(append(parent.Record.Input, parent.Record.Output...), child.Record.Input...)
+			} else {
+				merged.Input = append(append(append([]storedItem(nil), parent.Record.Input...), parent.Record.Output...), child.Record.Input...)
+			}
 			child.Record = &merged
 		}
 		store.putLocked(childID, child)
@@ -794,8 +810,9 @@ func (s *server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	generateRequest := prepared.generate
 	generateRequest.Unary = !request.Stream || s.responseModes().FakeStream
 	events, err := s.generate(r.Context(), generateRequest)
+	var stream eventStream
 	if err == nil && request.Stream {
-		events, _, err = awaitStreamStart(r.Context(), events)
+		stream, _, err = awaitStreamStart(r.Context(), events)
 	}
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
@@ -805,7 +822,7 @@ func (s *server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	created := time.Now().Unix()
 	if request.Stream {
-		s.streamResponses(w, r, request, prepared, responseID, created, events, compaction)
+		s.streamResponses(w, r, request, prepared, responseID, created, stream, compaction)
 		return
 	}
 	result, err := consumeEvents(r.Context(), events)
@@ -2196,6 +2213,9 @@ func (o *responsesOutput) addSearch(queries []string, grounding *aistudio.Ground
 		return
 	}
 	sources, _ := o.search["sources"].([]map[string]any)
+	if sources == nil {
+		sources = []map[string]any{}
+	}
 	for _, source := range responseWebSearchSources(*grounding) {
 		if !slices.ContainsFunc(sources, func(known map[string]any) bool { return known["url"] == source["url"] }) {
 			sources = append(sources, source)
@@ -2273,7 +2293,7 @@ func newResponsesWriter(w http.ResponseWriter, id string, created int64, request
 	}
 }
 
-func (s *server) streamResponses(w http.ResponseWriter, r *http.Request, request responsesRequest, prepared responsesPreparation, id string, created int64, events <-chan aistudio.Event, compaction map[string]any) {
+func (s *server) streamResponses(w http.ResponseWriter, r *http.Request, request responsesRequest, prepared responsesPreparation, id string, created int64, events eventStream, compaction map[string]any) {
 	stream, err := openStream(w, sseHeartbeat)
 	defer stream.stop()
 	if err != nil {
@@ -2291,7 +2311,7 @@ func (s *server) streamResponses(w http.ResponseWriter, r *http.Request, request
 }
 
 // streamOutput 写出输出项事件与终止事件并保存最终响应，report 决定生成出错时是否写出 response.failed；返回生成或写出的错误
-func (s *server) streamOutput(ctx context.Context, writer *responsesStreamWriter, prepared responsesPreparation, events <-chan aistudio.Event, compaction map[string]any, report func(error) bool) error {
+func (s *server) streamOutput(ctx context.Context, writer *responsesStreamWriter, prepared responsesPreparation, events eventStream, compaction map[string]any, report func(error) bool) error {
 	writer.prefix = outputPrefix(compaction, prepared)
 	for index, item := range writer.prefix {
 		if item["type"] == "mcp_call" {
@@ -2307,7 +2327,7 @@ func (s *server) streamOutput(ctx context.Context, writer *responsesStreamWriter
 			return err
 		}
 	}
-	result, err := consumeStreamEvents(ctx, events, writer.live)
+	result, err := collectStreamEvents(ctx, events, writer.live, false)
 	if err != nil {
 		if report(err) {
 			_ = writer.failed(err)
@@ -2345,37 +2365,61 @@ func (writer *responsesStreamWriter) emit(eventType string, payload map[string]a
 		payload["response"] = responseView(response, writer.request.Include)
 	}
 	payload["type"] = eventType
-	write := func(w http.ResponseWriter) error {
+	if writer.w == nil {
 		payload["sequence_number"] = writer.sequence.Add(1) - 1
-		if w == nil {
-			return nil
+		return nil
+	}
+	err := writer.write(func(sequence int64) ([]byte, error) {
+		payload["sequence_number"] = sequence
+		data, err := json.Marshal(officialOrder("responses", payload))
+		if err != nil {
+			return nil, err
 		}
-		return writeSSE(w, eventType, officialOrder("responses", payload))
+		return append(append(sseFrameStart(eventType, len(data)), data...), "\n\n"...), nil
+	})
+	if err == nil {
+		setAccessLogResponseModel(writer.w, eventType, payload)
 	}
-	if stream, ok := writer.w.(*streamKeepalive); ok {
-		return stream.writeFrame(write)
-	}
-	return write(writer.w)
+	return err
 }
 
-// textDelta 写出正文的 response.output_text.delta 事件，字节与按官方字段顺序编码的同一事件相同
-func (writer *responsesStreamWriter) textDelta(text string) error {
-	write := func(w http.ResponseWriter) error {
-		sequence := writer.sequence.Add(1) - 1
-		if w == nil {
-			return nil
-		}
-		frame := sseFrameStart("response.output_text.delta", 192+len(text))
-		frame = appendJSONString(append(frame, `{"type":"response.output_text.delta","item_id":`...), writer.output.message["id"].(string))
-		frame = strconv.AppendInt(append(frame, `,"output_index":`...), int64(writer.index(writer.output.message)), 10)
-		frame = appendJSONString(append(frame, `,"content_index":0,"delta":`...), text)
-		frame = strconv.AppendInt(append(frame, `,"sequence_number":`...), sequence, 10)
-		return writeSSEFrame(w, append(frame, `,"logprobs":[]}`+"\n\n"...))
-	}
+// write 取下一个序号交给 build 生成帧并写出；流式响应在与心跳互斥的写锁内取号，序号的先后与写出的先后一致
+func (writer *responsesStreamWriter) write(build func(sequence int64) ([]byte, error)) error {
+	next := func() ([]byte, error) { return build(writer.sequence.Add(1) - 1) }
 	if stream, ok := writer.w.(*streamKeepalive); ok {
-		return stream.writeFrame(write)
+		return stream.writeFrame(next)
 	}
-	return write(writer.w)
+	frame, err := next()
+	if err != nil {
+		return err
+	}
+	return writeSSEFrame(writer.w, frame)
+}
+
+// textDelta 写出正文的 response.output_text.delta 事件
+func (writer *responsesStreamWriter) textDelta(text string) error {
+	return writer.deltaEvent("response.output_text.delta", writer.output.message, `,"content_index":0,"delta":`, text, `,"logprobs":[]`)
+}
+
+// reasoningDelta 写出思考摘要的 response.reasoning_summary_text.delta 事件
+func (writer *responsesStreamWriter) reasoningDelta(text string) error {
+	return writer.deltaEvent("response.reasoning_summary_text.delta", writer.output.reasoning, `,"summary_index":0,"delta":`, text, "")
+}
+
+// deltaEvent 写出 item 的文本增量事件，字节与按官方字段顺序编码的同一事件相同；field 为 sequence_number 之前的字段，tail 为其后的字段
+func (writer *responsesStreamWriter) deltaEvent(eventType string, item map[string]any, field, text, tail string) error {
+	if writer.w == nil {
+		writer.sequence.Add(1)
+		return nil
+	}
+	return writer.write(func(sequence int64) ([]byte, error) {
+		frame := sseFrameStart(eventType, 192+len(text))
+		frame = appendJSONString(append(append(append(frame, `{"type":"`...), eventType...), `","item_id":`...), item["id"].(string))
+		frame = strconv.AppendInt(append(frame, `,"output_index":`...), int64(writer.index(item)), 10)
+		frame = appendJSONString(append(frame, field...), text)
+		frame = strconv.AppendInt(append(frame, `,"sequence_number":`...), sequence, 10)
+		return append(append(frame, tail...), "}\n\n"...), nil
+	})
 }
 
 // index 返回输出项在响应 output 中的位置
@@ -2411,9 +2455,7 @@ func (writer *responsesStreamWriter) live(event aistudio.Event) error {
 		if event.Text == "" {
 			return nil
 		}
-		return writer.emit("response.reasoning_summary_text.delta", map[string]any{
-			"item_id": writer.output.reasoning["id"], "output_index": writer.index(writer.output.reasoning), "summary_index": 0, "delta": event.Text,
-		})
+		return writer.reasoningDelta(event.Text)
 	case aistudio.EventText:
 		return writer.textDelta(event.Text)
 	case aistudio.EventGrounding:

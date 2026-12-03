@@ -98,10 +98,15 @@ func accountTestEnvironment(ctx context.Context, _ string, locale, timezone stri
 
 func newAccountTestAdmin(t *testing.T) *runtimeAdmin {
 	t.Helper()
+	directory := t.TempDir()
 	pool := aistudio.NewAccountPool(nil, 1)
 	registry := newTestRequestRegistry(t)
 	workers := newAccountWorkerManager(pool, nil, registry, "", "", time.Second, 0, 1, 1)
-	t.Cleanup(func() { _ = workers.Close() })
+	t.Cleanup(func() {
+		if err := workers.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	service := &trackedService{
 		lifecycle: t.Context(), catalog: &cookieCatalogStub{pool: pool}, pool: pool, requests: registry,
 		workers: workers, modelRetries: make(map[string]struct{}),
@@ -109,12 +114,64 @@ func newAccountTestAdmin(t *testing.T) *runtimeAdmin {
 	service.timeout.Store(int64(time.Second))
 	admin := &runtimeAdmin{
 		lifecycle: t.Context(), config: config.Default(), pool: pool, workers: workers, service: service,
-		store: aistudio.NewAccountStore(t.TempDir()), requests: registry,
+		store: aistudio.NewAccountStore(directory), requests: registry,
 		checkAccess:        func(context.Context, *aistudio.StorageState, string, int) error { return nil },
 		resolveEnvironment: accountTestEnvironment,
 	}
 	admin.accountCommit = func() (*runtimeAdmin, func()) { return admin, func() {} }
+	// Join background account updates before closing workers or deleting their files.
+	t.Cleanup(func() {
+		admin.transitionMu.Lock()
+		transitions := make([]*accountTransition, 0, len(admin.transitions))
+		for _, transition := range admin.transitions {
+			transition.cancel()
+			transitions = append(transitions, transition)
+		}
+		admin.transitionMu.Unlock()
+		for _, transition := range transitions {
+			<-transition.done
+		}
+	})
 	return admin
+}
+
+func TestAccountTestAdminJoinsTransitionsBeforeRemovingFiles(t *testing.T) {
+	finished := make(chan error, 1)
+	var directory string
+	t.Run("cleanup", func(t *testing.T) {
+		admin := newAccountTestAdmin(t)
+		state, err := aistudio.ParseCookieImport("SAPISID=fixture; __Secure-1PAPISID=one; __Secure-3PAPISID=three")
+		if err != nil {
+			t.Fatal(err)
+		}
+		created, err := admin.addAccount(t.Context(), accountTestConfig("user@example.test"), state, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		account, err := admin.pool.Account(created.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		directory = account.Directory
+		entered := make(chan struct{})
+		admin.startTransition(created.ID, aistudio.AccountSyncing, func(ctx context.Context) {
+			close(entered)
+			<-ctx.Done()
+			finished <- os.WriteFile(filepath.Join(directory, "cleanup-fixture"), []byte("done"), 0o600)
+		})
+		workerBudgetResult(t, entered)
+	})
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Fatalf("account directory was removed before background work finished: %v", err)
+		}
+	default:
+		t.Fatal("test cleanup returned before its background account update finished")
+	}
+	if _, err := os.Stat(directory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("account directory was not removed after shutdown: %v", err)
+	}
 }
 
 func TestRestrictedCookieImportPersistsAndRejectsReimport(t *testing.T) {
@@ -712,6 +769,15 @@ func TestChromeImportVerifiesBeforePublication(t *testing.T) {
 			if err != nil || !exists || extension.OAuth == nil || extension.OAuth.RefreshToken != "fixture-oauth" || extension.Source.Browser != "chrome" {
 				t.Fatal("verified local Chrome import lost renewal material")
 			}
+			waitSync := func(accountID string) {
+				admin.transitionMu.Lock()
+				transition := admin.transitions[accountID]
+				admin.transitionMu.Unlock()
+				if transition != nil {
+					workerBudgetResult(t, transition.done)
+				}
+			}
+			waitSync(accounts[0].ID)
 			lease, err := admin.pool.AcquireAccount(ctx, accounts[0].ID)
 			if err != nil {
 				t.Fatal(err)
@@ -731,8 +797,12 @@ func TestChromeImportVerifiesBeforePublication(t *testing.T) {
 				t.Fatal("expired accounts lost raw Cookie duplicate protection")
 			}
 			accounts, err = admin.ImportChromeAccounts(ctx, api.ChromeImportInput{AccountIDs: []string{"fixture-id"}, Proxy: "http://127.0.0.1:4321"})
-			if err != nil || len(accounts) != 1 || calls != 2 || admin.service.catalog.(*cookieCatalogStub).refreshCalls != 2 {
+			if err != nil || len(accounts) != 1 || calls != 2 {
 				t.Fatalf("verified reimport did not update once: accounts=%v calls=%d error=%v", accounts, calls, err)
+			}
+			waitSync(accounts[0].ID)
+			if refreshed := admin.service.catalog.(*cookieCatalogStub).refreshCalls; refreshed != 2 {
+				t.Fatalf("verified reimport refreshed its catalog %d times, want 2", refreshed)
 			}
 			current, err := admin.pool.Account(previous.ID)
 			if err != nil || current != previous || current.Config.AuthUser != 0 || current.Config.Proxy != cfg.Proxy ||

@@ -23,7 +23,7 @@ import PaidUsageZeroState, { type Suggestion } from './PaidUsageZeroState.vue'
 import VideoSettings from './VideoSettings.vue'
 import VideoResult from './VideoResult.vue'
 import { localAttachment } from '../media-store'
-import { useRunningClock } from '../clock'
+import { useRunningClock } from '@/elapsed'
 import { mediaCodeOptions, videoCode, type MediaCodeLanguage } from './code'
 import { frameURL, maxReferences, useVideo, type VideoData, type VideoFrame } from './video'
 import { useMediaQuery } from '../media-query'
@@ -303,8 +303,7 @@ watch(
                 <VideoResult
                   v-for="(path, videoIndex) in turn.videos ?? ['']"
                   :key="videoIndex"
-                  :path="path"
-                  :aspect-ratio="turn.aspectRatio!"
+                  :src="path"
                 />
               </div>
               <div v-if="index < state.turns.length - 1" class="turn-separator"></div>

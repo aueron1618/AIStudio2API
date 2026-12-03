@@ -66,7 +66,8 @@ func (runtime *goWAARuntime) sendClearcut(shape clearcutShape, body []byte) {
 		runtime.elementsMu.Unlock()
 	}
 	class := requestClass{anonymous: shape == clearcutPlain}
-	timer := runtime.schedule(0, func(ctx context.Context) {
+	unloading := runtime.unloading.Load()
+	started := runtime.startTelemetrySend(unloading, func(ctx context.Context) {
 		if done != nil {
 			defer close(done)
 		}
@@ -77,11 +78,9 @@ func (runtime *goWAARuntime) sendClearcut(shape clearcutShape, body []byte) {
 				return
 			}
 		}
-		ctx, cancel := context.WithTimeout(withRequestClass(ctx, class), time.Minute)
-		defer cancel()
-		runtime.drain(runtime.do(ctx, http.MethodPost, target, body, headers))
+		runtime.drain(runtime.do(withRequestClass(ctx, class), http.MethodPost, target, body, headers))
 	})
-	if timer == nil && done != nil {
+	if !started && done != nil {
 		close(done)
 	}
 }
@@ -166,9 +165,12 @@ func (report cspReport) body(script string) (string, []byte, error) {
 	return target, []byte(encoded), err
 }
 
-// sendScriptReport 像 Firefox 一样以不带凭据的匿名请求发出解释器脚本的 CSP 违规报告，报告的策略与地址已在页面载入时校验
+// sendScriptReport 像 Firefox 一样以不带凭据的匿名请求发出解释器脚本的 CSP 违规报告；策略缺失或校验失败时跳过不发送
 func (runtime *goWAARuntime) sendScriptReport(script string) {
-	target, body, _ := runtime.scriptReport.body(script)
+	target, body, err := runtime.scriptReport.body(script)
+	if err != nil || target == "" {
+		return
+	}
 	headers := http.Header{}
 	headers.Set("Accept", "*/*")
 	headers.Set("Content-Type", "application/csp-report")
@@ -177,8 +179,8 @@ func (runtime *goWAARuntime) sendScriptReport(script string) {
 	headers.Set("Sec-Fetch-Mode", "no-cors")
 	headers.Set("Sec-Fetch-Site", "same-origin")
 	headers.Set("Priority", "u=4")
-	runtime.schedule(0, func(ctx context.Context) {
-		ctx, cancel := context.WithTimeout(withRequestClass(ctx, requestClass{anonymous: true}), time.Minute)
+	runtime.startBackground(nil, func(bg context.Context) {
+		ctx, cancel := context.WithTimeout(withRequestClass(bg, requestClass{anonymous: true}), time.Minute)
 		defer cancel()
 		runtime.drain(runtime.do(ctx, http.MethodPost, target, body, headers))
 	})

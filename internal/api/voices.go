@@ -3,14 +3,10 @@ package api
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -29,8 +25,10 @@ const voiceSampleText = "Hello! I'm ready to bring your story to life."
 var errVoiceNotFound = errors.New("voice not found")
 
 // storedVoice 是本地保存的一个自定义声音：描述作为风格提示，在 BaseVoice 预置音色上生成语音
+// 约束：Type 为空表示 prompted，复刻声音为 replicated，两者的描述都是生成时的风格
 type storedVoice struct {
 	ID           string    `json:"id"`
+	Type         string    `json:"type,omitempty"`
 	DisplayName  string    `json:"display_name"`
 	Input        string    `json:"input"`
 	BaseVoice    string    `json:"base_voice"`
@@ -54,138 +52,6 @@ type voiceRanking struct {
 type voiceRankings struct {
 	mu      sync.Mutex
 	entries map[string]*voiceRanking
-}
-
-// voiceStore 是自定义声音目录：每个声音为 <id>.json 与试听音频 <id>.wav
-type voiceStore struct {
-	dir string
-	mu  sync.RWMutex
-}
-
-// list 返回全部自定义声音，最新的在前
-func (store *voiceStore) list() ([]storedVoice, error) {
-	if store.dir == "" {
-		return nil, nil
-	}
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-	entries, err := os.ReadDir(store.dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	voices := make([]storedVoice, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
-			continue
-		}
-		voice, err := store.read(strings.TrimSuffix(entry.Name(), ".json"))
-		if errors.Is(err, errVoiceNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		voices = append(voices, voice)
-	}
-	slices.SortFunc(voices, func(a, b storedVoice) int { return b.CreateTime.Compare(a.CreateTime) })
-	return voices, nil
-}
-
-func (store *voiceStore) get(id string, withSample bool) (storedVoice, []byte, error) {
-	if store == nil || store.dir == "" {
-		return storedVoice{}, nil, errVoiceNotFound
-	}
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-	voice, err := store.read(id)
-	if err != nil || !withSample {
-		return voice, nil, err
-	}
-	sample, err := os.ReadFile(filepath.Join(store.dir, id+".wav"))
-	return voice, sample, err
-}
-
-// read loads metadata while the caller holds the store lock.
-func (store *voiceStore) read(id string) (storedVoice, error) {
-	var voice storedVoice
-	suffix, local := strings.CutPrefix(id, "voice_")
-	if !local || len(suffix) != 16 {
-		return voice, errVoiceNotFound
-	}
-	if _, err := hex.DecodeString(suffix); err != nil {
-		return voice, errVoiceNotFound
-	}
-	data, err := os.ReadFile(filepath.Join(store.dir, id+".json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return voice, errVoiceNotFound
-	}
-	if err != nil {
-		return voice, err
-	}
-	return voice, json.Unmarshal(data, &voice)
-}
-
-// save 写入一个自定义声音与它的试听音频
-func (store *voiceStore) save(ctx context.Context, voice storedVoice, sample []byte) error {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(store.dir, 0o755); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(voice, "", "  ")
-	if err != nil {
-		return err
-	}
-	// Publish metadata last so only complete voices are visible after a restart.
-	file, err := os.CreateTemp(store.dir, ".voice-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	_, err = file.Write(data)
-	if err := errors.Join(err, file.Close()); err != nil {
-		return err
-	}
-	wav := filepath.Join(store.dir, voice.ID+".wav")
-	audio, err := os.OpenFile(wav, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	_, err = audio.Write(sample)
-	if err := errors.Join(err, audio.Close()); err != nil {
-		_ = os.Remove(wav)
-		return err
-	}
-	if err := os.Rename(file.Name(), filepath.Join(store.dir, voice.ID+".json")); err != nil {
-		_ = os.Remove(wav)
-		return err
-	}
-	return nil
-}
-
-// remove 删除一个自定义声音
-func (store *voiceStore) remove(id string) error {
-	if store.dir == "" {
-		return errVoiceNotFound
-	}
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	if _, err := store.read(id); err != nil {
-		return err
-	}
-	if err := os.Remove(filepath.Join(store.dir, id+".json")); err != nil {
-		return err
-	}
-	if err := os.Remove(filepath.Join(store.dir, id+".wav")); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
 }
 
 // voiceID 去掉声音资源名的 voices/ 前缀
@@ -308,7 +174,7 @@ type voiceAudioData struct {
 // customVoiceObject 返回自定义声音的 Voice 资源，sample 非空时带试听音频
 func customVoiceObject(voice storedVoice, sample []byte) voiceObject {
 	object := voiceObject{
-		ID: voice.ID, Type: "prompted", DisplayName: voice.DisplayName, Model: "models/" + voice.Model,
+		ID: voice.ID, Type: cmp.Or(voice.Type, "prompted"), DisplayName: voice.DisplayName, Model: "models/" + voice.Model,
 		LanguageCode: voice.LanguageCode, Prompted: &promptedVoice{Input: voice.Input}, BaseVoice: voice.BaseVoice,
 		CreateTime: voice.CreateTime.UTC().Format(time.RFC3339),
 	}
@@ -443,7 +309,8 @@ func writeVoiceError(w http.ResponseWriter, id string, err error) {
 	writeGeminiError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 }
 
-// handleVoiceCreate 按 Gemini API CreateVoice 创建 prompted 声音：挑选最贴近描述的预置音色，以描述为风格生成试听音频后保存
+// handleVoiceCreate 按 Gemini API CreateVoice 创建 prompted 或 replicated 声音：prompted 挑选最贴近描述的预置音色，以描述为风格生成试听音频后保存
+// 约束：voice.base_voice 是服务扩展字段，指定 remix 的基础预置音色或已保存的自定义声音，不指定时按描述挑选
 func (s *server) handleVoiceCreate(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Store *bool `json:"store"`
@@ -452,6 +319,7 @@ func (s *server) handleVoiceCreate(w http.ResponseWriter, r *http.Request) {
 			DisplayName  string          `json:"display_name"`
 			Model        string          `json:"model"`
 			LanguageCode string          `json:"language_code"`
+			BaseVoice    string          `json:"base_voice"`
 			Prompted     *promptedVoice  `json:"prompted"`
 			Replicated   json.RawMessage `json:"replicated"`
 		} `json:"voice"`
@@ -461,13 +329,17 @@ func (s *server) handleVoiceCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setAccessLogRequestedModel(r.Context(), request.Voice.Model)
+	if request.Store != nil && !*request.Store {
+		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "store must be true.")
+		return
+	}
 	switch strings.ToLower(strings.TrimSpace(request.Voice.Type)) {
 	case "prompted":
 	case "replicated":
-		writeGeminiError(w, http.StatusBadRequest, "FAILED_PRECONDITION", "Voice replication runs on the Gemini API paid tier and is not available with Google AI plan accounts; create a prompted voice instead.")
+		s.createReplicatedVoice(w, r, request.Voice.DisplayName, request.Voice.Model, request.Voice.LanguageCode, request.Voice.Replicated)
 		return
 	default:
-		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", `voice.type must be "prompted".`)
+		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", `voice.type must be "prompted" or "replicated".`)
 		return
 	}
 	input := ""
@@ -476,10 +348,6 @@ func (s *server) handleVoiceCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if input == "" {
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "voice.prompted.input is required.")
-		return
-	}
-	if request.Store != nil && !*request.Store {
-		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", `store must be true when voice.type is "prompted".`)
 		return
 	}
 	if s.voices.dir == "" || s.service == nil {
@@ -502,6 +370,13 @@ func (s *server) handleVoiceCreate(w http.ResponseWriter, r *http.Request) {
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		return
 	}
+	remixed := ""
+	if remix := voiceID(request.Voice.BaseVoice); remix != "" {
+		if remixed, input, err = s.remixBase(model, remix, input); err != nil {
+			writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+			return
+		}
+	}
 	base, line, err := s.pickVoice(r.Context(), model, input)
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
@@ -509,6 +384,7 @@ func (s *server) handleVoiceCreate(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	base = cmp.Or(remixed, base)
 	sample, err := s.voiceSample(r.Context(), model.ID, base, input, line, request.Voice.LanguageCode)
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
@@ -516,10 +392,8 @@ func (s *server) handleVoiceCreate(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	random := make([]byte, 8)
-	_, _ = rand.Read(random)
 	voice := storedVoice{
-		ID: "voice_" + hex.EncodeToString(random), DisplayName: cmp.Or(strings.TrimSpace(request.Voice.DisplayName), "Custom Voice"),
+		ID: newCustomVoiceID(), DisplayName: cmp.Or(strings.TrimSpace(request.Voice.DisplayName), "Custom Voice"),
 		Input: input, BaseVoice: base, Model: model.ID, LanguageCode: strings.TrimSpace(request.Voice.LanguageCode), CreateTime: time.Now(),
 	}
 	if err := s.voices.save(r.Context(), voice, sample); err != nil {
@@ -532,6 +406,7 @@ func (s *server) handleVoiceCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 // pickVoice 返回这次创建使用的预置音色与试听台词：同一描述首次创建时排名，之后的创建依次取排名中的下一个音色
+// 约束：排名不随发起它的请求取消；请求取消时立即返回，不占用排名中的音色
 func (s *server) pickVoice(ctx context.Context, model aistudio.Model, input string) (string, string, error) {
 	key := model.ID + "\n" + input
 	rankings := &s.voiceRankings
@@ -546,24 +421,30 @@ func (s *server) pickVoice(ctx context.Context, model aistudio.Model, input stri
 	}
 	rankings.mu.Unlock()
 	if !found {
-		ranking.voices, ranking.line, ranking.err = s.rankVoices(ctx, model, input)
-		if ranking.err != nil {
-			rankings.mu.Lock()
-			delete(rankings.entries, key)
-			rankings.mu.Unlock()
-		}
-		close(ranking.ready)
+		detached := context.WithoutCancel(ctx)
+		go func() {
+			ranking.voices, ranking.line, ranking.err = s.rankVoices(detached, model, input)
+			if ranking.err != nil {
+				rankings.mu.Lock()
+				delete(rankings.entries, key)
+				rankings.mu.Unlock()
+			}
+			close(ranking.ready)
+		}()
 	}
 	select {
+	case <-ranking.ready:
 	case <-ctx.Done():
 		return "", "", ctx.Err()
-	case <-ranking.ready:
 	}
 	if ranking.err != nil {
 		return "", "", ranking.err
 	}
 	rankings.mu.Lock()
 	defer rankings.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
 	voice := ranking.voices[ranking.next%len(ranking.voices)]
 	ranking.next++
 	return voice, ranking.line, nil
@@ -572,12 +453,7 @@ func (s *server) pickVoice(ctx context.Context, model aistudio.Model, input stri
 // rankVoices 让文本模型从 TTS 模型的目录音色中选出最贴近描述的三个互不相同的预置音色，并写一句符合人设、与描述同语言的试听台词
 // 约束：模型给出的不同音色不足三个时，依次补入与第一个音色同性别、再其余的目录音色
 func (s *server) rankVoices(ctx context.Context, model aistudio.Model, input string) ([]string, string, error) {
-	names := make([]string, 0, len(model.VoiceDetails))
-	var catalog strings.Builder
-	for _, voice := range model.VoiceDetails {
-		names = append(names, voice.Name)
-		fmt.Fprintf(&catalog, "%s | %s | pitch %s | %s | %s | %s\n", voice.Name, voice.Gender, voice.Pitch, voice.Accent, strings.Join(voice.Descriptions, " "), voice.Trait)
-	}
+	names, catalog := voiceCatalog(model)
 	if len(names) == 0 {
 		return nil, "", fmt.Errorf("model %s has no prebuilt voices", model.ID)
 	}
@@ -586,7 +462,7 @@ func (s *server) rankVoices(ctx context.Context, model aistudio.Model, input str
 	schema := fmt.Sprintf(`{"type":"object","properties":{"voices":{"type":"array","items":{"type":"string","enum":%s},"minItems":%d,"maxItems":%d},"sample":{"type":"string"}},"required":["voices","sample"]}`, encoded, count, count)
 	prompt := fmt.Sprintf("Choose the %d different prebuilt TTS voices whose gender, age, pitch and timbre best match the voice description, best match first. ", count) +
 		"Also write one or two short sentences this character would say to introduce themselves, in the same language as the description.\n\n" +
-		"Voice description:\n" + input + "\n\nPrebuilt voices (name | gender | pitch | accent | description | trait):\n" + catalog.String()
+		"Voice description:\n" + input + "\n\nPrebuilt voices (name | gender | pitch | accent | description | trait):\n" + catalog
 	events, err := s.service.Generate(ctx, aistudio.GenerateRequest{
 		ID: newID("voice"), Unary: true, Model: voicePickModel,
 		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: prompt}}}},

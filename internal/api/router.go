@@ -138,6 +138,9 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 	public.HandleFunc("POST /v1/audio/transcriptions", s.handleOpenAITranscription)
 	public.HandleFunc("POST /v1/audio/translations", s.handleOpenAITranslation)
 	public.HandleFunc("GET /v1/live", s.handleGeminiLive)
+	for _, version := range []string{"v1beta", "v1alpha", "v1"} {
+		public.HandleFunc("GET /ws/google.ai.generativelanguage."+version+".GenerativeService.BidiGenerateContent", s.handleGeminiLiveStandard)
+	}
 	public.HandleFunc("GET /v1/robotics/stream", s.handleRoboticsStream)
 	public.HandleFunc("POST /v1/videos", s.handleOpenAIVideoCreate)
 	public.HandleFunc("GET /v1/videos", s.handleOpenAIVideoList)
@@ -153,6 +156,7 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 	public.HandleFunc("POST /v1beta/decisions", s.handleDecision)
 	public.HandleFunc("GET /v1beta/voices", s.handleVoiceList)
 	public.HandleFunc("POST /v1beta/voices", s.handleVoiceCreate)
+	public.HandleFunc("POST /v1beta/voices:improvePrompt", s.handleVoiceImprove)
 	public.HandleFunc("GET /v1beta/voices/{voice}", s.handleVoiceGet)
 	public.HandleFunc("DELETE /v1beta/voices/{voice}", s.handleVoiceDelete)
 	public.HandleFunc("POST /upload/v1beta/files", s.handleGeminiFileUpload)
@@ -185,6 +189,7 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 	root.Handle("/v1beta/", loggedHandler)
 	root.Handle("/upload/v1/", channelMiddleware(aistudio.ChannelPlayground,
 		requestLoggingMiddleware(config.Admin, corsMiddleware(s.geminiUploadHandler(publicHandler)))))
+	root.Handle("/ws/", loggedHandler)
 	root.Handle("/upload/", requestLoggingMiddleware(config.Admin, corsMiddleware(s.geminiUploadHandler(publicHandler))))
 	s.adminAuth = newAdminAuth(config)
 	root.Handle("/api/", s.adminAuth.handler(control))

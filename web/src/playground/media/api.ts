@@ -36,7 +36,7 @@ function headers(json = true): Headers {
   return result
 }
 
-// post 以 JSON 调用本服务公开接口，非 2xx 时抛出上游说明
+// post 以 JSON 调用本服务公开接口，非 2xx 或保活 200 返回错误体时抛出上游说明
 async function post<T>(path: string, body: unknown, signal: AbortSignal): Promise<T> {
   const response = await fetch(path, {
     method: 'POST',
@@ -45,7 +45,9 @@ async function post<T>(path: string, body: unknown, signal: AbortSignal): Promis
     signal,
   })
   if (!response.ok) throw new Error(await errorMessage(response))
-  return (await response.json()) as T
+  const result = (await response.json()) as T & { error?: { message?: string } }
+  if (result.error) throw new Error(result.error.message)
+  return result
 }
 
 // generateContent 调用 generateContent

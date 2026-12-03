@@ -372,7 +372,7 @@ func TestAntiTruncationStopEmitter(t *testing.T) {
 
 func antiTruncationTestResponse(t *testing.T, parts []Part, finish any) *RPCResponse {
 	t.Helper()
-	content, err := encodeContent(Content{Role: RoleAssistant, Parts: parts})
+	content, err := encodeContent(Content{Role: RoleAssistant, Parts: parts}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

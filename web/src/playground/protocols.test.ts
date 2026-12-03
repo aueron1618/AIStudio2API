@@ -6,7 +6,6 @@ import { generateCode } from './code'
 import {
   loadAttachmentBlob,
   attachmentURL,
-  cacheAttachmentBlob,
   copyAttachmentBlob,
   useAttachmentPreview,
 } from './attachment'
@@ -20,7 +19,12 @@ import { speechCode } from './media/speech-code'
 import { protocolCall, protocolsFor, protocolSupports } from './protocols'
 import { agentFields, apiKey, apiPart, buildRequest, hydratePart, publicAPIBase } from './request'
 import { defaultSettings, usePlayground } from './session'
-import { localAttachment, persistAttachment, type MediaUploads } from './media-store'
+import {
+  cacheAttachmentBlob,
+  localAttachment,
+  persistAttachment,
+  type MediaUploads,
+} from './media-store'
 import type { Part, PromptData, Turn } from './types'
 
 vi.mock('@/desktop', () => ({ keepPage: () => {} }))
@@ -688,7 +692,10 @@ describe('Interactions and current media capabilities', () => {
           arguments: { n: 1 },
         },
       }).parts,
-    ).toEqual([{ functionCall: { id: 'function-id', name: 'fixture', args: { n: 1 } } }])
+    ).toEqual([])
+    expect(call.decoder.event({ event_type: 'step.stop' }).parts).toEqual([
+      { functionCall: { id: 'function-id', name: 'fixture', args: { n: 1 } } },
+    ])
     const completed = {
       event_type: 'interaction.completed',
       interaction: {

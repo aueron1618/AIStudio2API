@@ -148,7 +148,7 @@ func TestAssistantGeneratePreservesAntiTruncationAndChannel(t *testing.T) {
 						return nil, ctx.Err()
 					}
 					body := []byte(`[]`)
-					if rpc.Method == assistantStreamMethod {
+					if rpc.Method == assistantLegacyStreamMethod {
 						step := make([]any, 16)
 						step[0] = []any{[]any{[]any{[]any{nil, text}}, "model"}}
 						step[11], step[12], step[15] = 1, 1, []int{4, 2, 1}

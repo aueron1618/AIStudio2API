@@ -486,6 +486,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `GENERATE_CONTENT_ACCOUNTS` | 逗号分隔的账户 ID；仅对已迁移到后台任务接口的模型改用 `GenerateContent`，不改变 Agent 的路由；保存后立即生效 | 空 |
 | `BUILD_NATIVE_NONSTREAM` | 自动路由的非流式请求优先 Build 原生单次调用；固定 URL 优先 | `true` |
 | `BUILD_CHAT_MODELS` | 关闭时公开 API 不列出或接受 `-build` 对话模型，不改变固定 Build 入口的通道路由；保存后立即生效 | `true` |
+| `BUILD_CHAT_PROTOCOL` | `-build` 对话模型使用的上游协议；保存后下一次请求生效 | `auto` |
 | `NONSTREAM_KEEPALIVE` | 非流式请求等待结果期间每 10 秒写出一个换行 | `true` |
 | `FAKE_STREAM` | 流式请求按非流式取得完整结果后再以流式输出 | `false` |
 | `YOUTUBE_LINKS` | 用户消息文本中的 YouTube 链接作为视频外部媒体发送 | `false` |
@@ -509,6 +510,8 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 
 `LISTEN_ADDR` 与 `PREVIEW_LISTEN_ADDR` 使用 `host:port`，端口范围为 `1..65535`。时长和容量必须为正值，但 `WARM_WORKER_LIMIT` 允许为 0；`MAX_ACCOUNT_SWITCHES` 为非负整数，`WARM_STARTUP_CONCURRENCY` 范围为 `1..MAX_ACTIVE_WORKERS`。没有设置常驻数或启动并发时，默认值不会超过活动上限；显式设置仍按范围校验。代理使用 `http`、`https` 或 `socks5` origin，可带 `user:password@`；命令行 `--auth` 与 `--proxy` 覆盖启动生成服务时读取的保存值。
 
+`BUILD_CHAT_PROTOCOL` 取值 `auto`（默认，按账户页面启动数据 `TSDtV` 标志 `45831005` 自适应选择，缺省走 `legacy` 并告警一次）、`agency`（固定走 `AppletGenerationService/StreamRunAgentTask`）或 `legacy`（固定走 `MakerSuiteService/CodeAssistantOffline`）；无效值提示并按 `auto` 运行，出错不回退到另一套协议；保存后下一次请求生效。
+
 `GET /api/config` 与 `PUT /api/config` 同时暴露保存值和当前生效值：
 
 | 字段 | 语义 |
@@ -520,6 +523,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `max_account_switches`、`account_switch_interval`、`max_quota_switches` | 换号判断使用保存后的非额度错误换号上限、最短间隔与额度换号上限 |
 | `routing_strategy`、`account_order`、`model_channels`、`model_accounts` | 保存后立即应用的路由策略、账户顺序、模型通道与账户约束；固定 URL 仍优先 |
 | `upstream_channels`、`build_native_nonstream` | 新请求使用保存后的通道启用范围及自动路由非流式偏好，固定 URL 不跨通道回退 |
+| `build_chat_models`、`build_chat_protocol` | 新请求使用保存后的 Build 对话模型开关与上游协议选择，不改变固定 URL 的通道约束 |
 | `nonstream_keepalive`、`fake_stream` | 保存后立即作用于新请求的非流式保活与假流式设置 |
 | `youtube_links`、`strip_thought_signatures` | 新请求使用保存后的 YouTube 链接识别与历史思考签名剥离设置 |
 | `search_model_aliases` | 保存后立即作用于新请求与模型列表的搜索后缀型号开关 |
@@ -802,6 +806,7 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 | Gemini Decision | `POST /v1beta/decisions`，调用目录方法 `createDecision` |
 | Gemini Files | `POST /upload/v1beta/files`、`GET /v1beta/files`、`GET/DELETE /v1beta/files/{file}` |
 | Realtime | `GET /v1/live`、`GET /v1/robotics/stream` |
+| Gemini Live | `GET /ws/google.ai.generativelanguage.<版本>.GenerativeService.BidiGenerateContent` |
 
 管理端路由：
 
@@ -918,7 +923,7 @@ API 试用页位于 `web/src/playground/`，路由与官网相同（`/prompts/ne
 
 Gemini 端点返回的语音 `audio/L16` 在页面封装为 WAV。
 
-日志页保留最近 2000 条事件，按请求与运行阶段合并后先显示最近 200 行。关闭自动滚动时，当前首行保持固定，新日志追加在末尾。请求详情与阶段步骤在首次展开时渲染。
+日志页保留最近 10000 条事件，按请求与运行阶段合并后先显示最近 200 行。关闭自动滚动时，当前首行保持固定，新日志追加在末尾。请求详情与阶段步骤在首次展开时渲染。
 
 管理面板默认打开日志页，不是账户页；侧栏折叠与账户地区不预填保持现有行为。抗截断 normal view 只在公开响应和用量展示层隐藏保留前缀，不修改实际目录与审计请求名。`requested_model` 保留原始请求，`response_model` 记录响应模型；用量展示只移除一次 `抗截断-`，保留 `models/` 与模型后缀。工具调用数来自实际观察到的内部传输工具和普通函数调用，不按抗截断开关固定填 1，内部工具名和统计字段不泄漏到生成响应，详见 [协议规范](protocol.md#抗截断与普通响应视图) 与 [用量账本](logging.md#用量账本)。
 

@@ -75,13 +75,14 @@ func TestAwaitStreamStartPreservesToolCounter(t *testing.T) {
 	usage := &aistudio.Usage{InputTokens: 7, OutputTokens: 1, TotalTokens: 8}
 	event := aistudio.Event{Kind: aistudio.EventError, Err: failure, AntiTruncationToolCalls: 2, FrameUsage: usage}
 	replay, startUsage, err := awaitStreamStart(t.Context(), testEventStream(event))
-	if !errors.Is(err, failure) || replay == nil || startUsage != usage {
+	if !errors.Is(err, failure) || !replay.hasFirst || startUsage != usage {
 		t.Fatalf("first error=%v replay=%v", err, replay)
 	}
-	if got := <-replay; got.Kind != event.Kind || got.Err != failure || got.AntiTruncationToolCalls != 2 {
+	events := replay.channel(t.Context())
+	if got := <-events; got.Kind != event.Kind || got.Err != failure || got.AntiTruncationToolCalls != 2 {
 		t.Fatalf("first error lost metadata: %+v", got)
 	}
-	if _, ok := <-replay; ok {
+	if _, ok := <-events; ok {
 		t.Fatal("first error was replayed more than once")
 	}
 }
