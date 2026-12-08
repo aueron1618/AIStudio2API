@@ -112,6 +112,30 @@ func TestVoiceDesignLifecycle(t *testing.T) {
 	}
 }
 
+func TestVoiceRemixBaseFieldPrecedence(t *testing.T) {
+	model := aistudio.Model{ID: "fixture-tts", Capabilities: map[string]bool{"speech_metadata": true, "speech_route": true}, VoiceDetails: []aistudio.VoiceDetail{{Name: "Kore"}}}
+	service := &antiTruncationTestService{models: []aistudio.Model{model}}
+	service.generate = func(context.Context, aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
+		t.Fatal("invalid remix base must be rejected before generation")
+		return nil, nil
+	}
+	handler := NewHandler(service, Config{VoicesDir: t.TempDir()})
+	for _, tc := range []struct{ name, fields, want string }{
+		{"fork", `"base_voice":"old","prompted":{"input":"calm"}`, "old"},
+		{"upstream", `"prompted":{"input":"calm","base_voice":"nested"}`, "nested"},
+		{"prefer upstream", `"base_voice":"old","prompted":{"input":"calm","base_voice":"nested"}`, "nested"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/v1beta/voices", strings.NewReader(`{"voice":{"type":"prompted","model":"fixture-tts",`+tc.fields+`}}`))
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), tc.want) {
+				t.Fatalf("invalid base %q: status=%d response=%s", tc.want, w.Code, w.Body)
+			}
+		})
+	}
+}
+
 func TestVoiceRankingWaitRespectsCancellation(t *testing.T) {
 	model := aistudio.Model{ID: "fixture-tts"}
 	ranking := &voiceRanking{ready: make(chan struct{}), voices: []string{"Kore"}}

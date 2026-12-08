@@ -199,14 +199,17 @@ npm.cmd --prefix web run build
 
 - 文件导入：`--storage-state`
 - Cookie 导入：`--cookie`、`--cookie-file` 或 `--cdp`，账户邮箱按 Cookie 验证，`--authuser N` 选择官网 `/u/N/` 会话。支持请求头、多行文本、扩展/storage-state JSON 和 Netscape 文件，UTF-8 上限 1 MiB；只保留 google.com 及其子域 Cookie 并检查签名所需凭据。优先使用受保护的文件，避免 Cookie 写入命令行历史
-- `--cdp` 接受 `host:port`、HTTP 调试地址或浏览器级 `ws://` 地址，经 CDP `Storage.getCookies` 读取该浏览器的全部未分区 Cookie，再附加到第一个页面读取 `navigator.language` 与 Intl 时区，未给 `--locale`、`--timezone` 时作为账户的语言与时区
+- `--cdp` 接受 `host:port`、HTTP 调试地址或浏览器级 `ws://` 地址：
+  - Chromium 经 CDP `Storage.getCookies` 读取全部未分区 Cookie，再附加到第一个页面读取 `navigator.language` 与 Intl 时区，未给 `--locale`、`--timezone` 时作为账户的语言与时区
+  - Firefox 内核浏览器（`/json/version` 无 CDP 信息、产品名为 Firefox，或 `ws://` 根路径与 `/session`）经 WebDriver BiDi `session.new` 与 `storage.getCookies` 按默认用户上下文和 `https://aistudio.google.com` 的 `storageKey` 分区读取
+  - 同键保留先出现的未分区项，排除第三方站点与其余容器的 Cookie
 - 管理页面支持粘贴或读文件，并可选择验证方式。`POST /api/accounts/import/cookies` 接受 `{items:[{email?,cookies?,cdp?,auth_user,method?}],proxy?,locale?,timezone?}`，每批最多 100 项、整个 JSON 上限 8 MiB，每项 Cookie UTF-8 上限 1 MiB、最多 1000 条。`method` 在每项内，省略为 `browser`，在无头 Camoufox 中验证真实邮箱并保存轮换 Cookie 与指纹；显式 `http` 直接请求 AI Studio 页面识别真实邮箱并验证 `ListModels`，受 `INIT_TIMEOUT` 限制，不启动浏览器或执行 WAA。失败不隐式降级。上传的 `email`、身份、origins 与 OAuth 扩展不可信，只在真实验证成功后发布账户，已有账户不覆盖
 - HTTP 导入任务成功只代表认证状态已提交，不同步新的 PageCatalog；后续显式启动服务或刷新时，才按所选后端及 Worker 预算获取目录。不能把 202、HTTP 认证通过或账户 `ready` 当成目录、WAA、生成或 Drive 授权全部就绪
 - 登录、Chrome/Cookie 导入与账户编辑使用 `AccountEnvironmentFields` 的普通输入框，手工填写 locale/IANA 时区；新账户不预填地区，Cookie 对话框在“更多设置”中填写，当前未接入候选选择组件。服务端按显式输入、CDP 浏览器地区、出口 IP 地理位置的顺序补齐新账户的地区。`PUT /api/accounts/{id}` 的 `locale`、`timezone` 写入配置且运行时继续复用
 - 管理页面的创建、重新登录、Chrome 与 Cookie 导入统一返回 `202 {task}`，不再提供旧 201 同步单对象。任务用独立于 HTTP 请求、但绑定管理生命周期的 context 顺序处理账户，`GET /api/accounts/tasks` 和 SSE `account_tasks` 给出当前列表；`items[].code` 记录解析、验证与重复失败。明显非法的 `method`、`auth_user`（须为 0 到 9）及旧顶层 `method` 在 202 前返回 400
 - 显式 DELETE 取消并等待执行释放后返回 204、移除记录；停服取消但未 DELETE 的任务保留 `state=failed`，未完成项为 `state=failed,code=account_task_canceled`。排队项为 `pending`，执行项为 `running`，正常终态为 `done` 或 `failed`。账户任务仅在内存登记，不写入 `states.db`，重启不恢复；客户端断开不能代替 DELETE
 - 浏览器登录任务带登录窗口 ID，页内登录窗口隐藏或页面刷新后以同一 ID 重新连接；管理页面通过共享任务状态与 SSE 更新各项结果
-- “从指纹浏览器导入”从本机进程命令行找出带 `--remote-debugging-port` 的浏览器（端口为 0 时读取用户数据目录的 `DevToolsActivePort`），逐个读取 Cookie 并识别账户，列出可导入、已导入与未登录的浏览器
+- “从指纹浏览器导入”从本机进程命令行找出带 `--remote-debugging-port` 的浏览器（端口为 0 时读取 Chromium 用户数据目录的 `DevToolsActivePort` 或外部 Firefox profile 目录的 `WebDriverBiDiServer.json`，不给端口值时按 Firefox 默认端口 9222），逐个读取 Cookie 并识别账户，列出可导入、已导入与未登录的浏览器
 - 隔离登录：`--login`
 - 浏览器导入：Chrome 导入参数
 
@@ -749,7 +752,13 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 
 额度冷却按 `quota_unit`、`quota_limit`、`quota_metric`、错误文案依次判定周期。明确的每日限额在美国太平洋时间次日零点恢复；分钟限额按有效的 `window_start_time` 恢复；通用 429 按同一账户同一 scope 的连续次数冷却 1、5、15、30、60 分钟，成功后从 1 分钟重新开始，同范围已有更晚恢复的冷却时保留它。没有明确恢复时间的 `reached your usage limit` 或 Build 助手每用户套餐限额也在同一 scope 按该档位递增；套餐限额的活跃冷却不因并发失败而延长，过期后再次失败才升档。`RetryInfo` 与 `Retry-After` 提供的重试时间优先。所有额度项均为 `limit: 0` 时标为无配额，仍遵守明确的周期或重试时间。全局范围由额度元数据确认，其余错误只冷却失败模型或能力 scope；正文后的额度错误与 Live 会话错误使用同一规则。冷却日志只记录实际生效的期限，陈旧代际或检查时间不覆盖新状态。HTTP 错误响应按可重试时刻返回 `Retry-After`，Gemini 同时返回 `RetryInfo`。
 
-套餐错误若明确写出 `resets in 10 hours, 2 minutes`，按该恢复时刻冷却；订阅模型遇到额度错误时后台刷新权益与目录，同一账户每分钟最多一次。管理端可手动清除某一 scope 的冷却；每日恢复仍按美国太平洋时间计算。
+- 写明恢复时间的套餐限额形如 `You've reached your usage limit for this model (resets in 10 hours, 2 minutes)`；没有重试时间的套餐限额为 `You've reached your usage limit`，或 Build 写代码助手步骤带每用户额度标记
+- 按连续次数冷却的错误按同一账户同一 scope 计数，该 scope 成功一次后从 1 分钟重新开始；没有重试时间的套餐限额在冷却未结束时的并发失败沿用当前期限
+- `RetryInfo` 与 `Retry-After` 提供的重试时间优先；同范围已有更晚恢复的冷却时保留它
+- 错误列出的额度项上限全部为 0（`limit: 0`）时冷却类型为无配额，期限同样按上述规则
+- 全局范围由额度元数据确认，其余错误只冷却失败模型或能力 scope；正文后的额度错误与 Live 会话错误使用同一规则
+- 订阅模型遇到额度错误或收到不带周期、重试时间与限额详情的 429 时，后台刷新该账户的权益与目录，同一账户每分钟最多一次；档位变化时清除该账户的短期限额冷却
+- 管理端可手动清除某一 scope 的冷却；每日恢复仍按美国太平洋时间计算
 
 全部候选账户都在冷却，且本请求累计冷却排队已到 1 分钟或最早恢复晚于剩余排队预算时，套餐限额与每日限额冷却中的账户仍接收请求：上游按每个请求判定是否放行，用尽后较短的请求仍可能完成；同一请求依次发往这些账户、每个账户一次，上游放行即完成，被拒的账户按上游原因更新冷却，全部拒绝时返回最后一次的 429。此回退仍受 URL 固定通道、API key 与模型账户绑定约束。
 
@@ -833,6 +842,14 @@ OpenAI Responses 的 `previous_response_id` 与 Gemini Interactions 的 `previou
 - 节点写入在释放节点表的锁之后按顺序提交，提交期间其他续接与查询照常进行
 - 对话库与续接状态库在服务就绪后交还空闲页，请求账本在后台清理过期记录后交还
 - 旧 `states(seq,id,data)` 到 `nodes(seq,id,parent,data)` 的迁移在事务中保留 seq、ID 与 Data 原始字节并提取 ParentID；无效数据或冲突导致回滚。原生库就绪后的迁移测试仍是升级门禁，不以文档说明代替验证
+
+请求账本（`runtime/requests.db`）：
+
+- 表结构只维护 `internal/requestdb/requestdb.go` 中的一份 `schema`，不写按版本的 migration；打开数据库时由 `internal/sqlitedb` 与 `schema` 对齐：
+  - 明细表 `requests` 与正文表 `request_bodies` 缺少的列按 `schema` 的列定义以 `ALTER TABLE ... ADD COLUMN` 补齐（新增列须带默认值）
+  - 汇总表 `hours` 与 `days` 是可从 `requests` 重算的派生表，建表定义变化时删掉重建，随后从 `requests` 逐日重算；服务器本地时区变化导致 `days` 起点不对齐，或 `requests` 非空而汇总表为空时同样从 `requests` 重建
+  - 索引定义变化时删掉重建；`schema` 中不再定义的表、索引、视图与触发器一并删除
+- 明细与汇总的维度列只收请求发生时就确定、用于用量页筛选与分组的事实（当前为模型、账户、通道、协议、状态、API key 六个维度）；限额、预算、分组、用户这类业务状态不进入账本
 
 新增上游能力从 `internal/aistudio` 开始：编码真实数组槽位、解码服务器事件，再由 `internal/api` 投影到公开协议。模型方法、上下文、输出上限、工具、声音、图片规格和视频规格均来自实时 `ListModels`。
 
@@ -982,7 +999,7 @@ CGO_ENABLED=1 go build -trimpath -tags desktop,production,gtk3 -o aistudio2api .
 
 上面的 Bash 命令用于 Linux，macOS 不加 `gtk3`。Linux 的主窗口与托盘菜单把 WebKitGTK 的硬件加速策略设为 `WebviewGpuPolicyNever`，页面由 CPU 绘制，不经 GL 合成。Linux 启动时检查会话总线的 `org.kde.StatusNotifierWatcher`；没有托盘宿主（例如未安装托盘扩展的 GNOME）时关闭窗口即退出，宿主之后出现时再创建托盘。
 
-Linux AppImage 由 `build/linux/appimage.sh` 在 Ubuntu 22.04 上以 `wails3 generate appimage` 打包，随包带上 WebKitGTK、GTK 与 GLib，以及构建机的 GIO 模块（TLS、代理与设置）和 GTK 输入法模块（含 ibus 与 fcitx5）；AppRun 以 `GIO_MODULE_DIR` 与 `GTK_IM_MODULE_FILE` 让程序只加载这些随包模块。
+Linux AppImage 由 `build/linux/appimage.sh` 在 Ubuntu 22.04 上以 `linuxdeploy` 收集依赖、用 `mksquashfs` 打包，随包带上 WebKitGTK、GTK 与 GLib，以及构建机的 GIO 模块（TLS、代理与设置）和 GTK 输入法模块（含 ibus 与 fcitx5）；AppRun 以 `GIO_MODULE_DIR` 与 `GTK_IM_MODULE_FILE` 让程序只加载这些随包模块。
 
 Windows 桌面版启动时经 Wails 查询 WebView2 运行时版本。查不到且以显示窗口方式启动时，用消息框询问是否安装，询问的同时在后台下载微软 Evergreen 引导程序：
 
@@ -1018,15 +1035,17 @@ Windows 与 Linux 托盘菜单的“开机自启动”每次打开菜单时从�
 - `appicon.svg` 为图标源文件，`appicon.png` 与 `windows/icon.ico` 由 `wails3 generate icons` 从它生成
 - `darwin/appicon.svg` 是按 macOS 图标网格缩到 824/1024 并带投影的同一图标；`darwin/icons.icns` 由它渲染的 1024 像素 PNG 经 `wails3 generate icons` 生成；同一 PNG 缩到 512 像素为 `internal/desktop/icons/appicon-mac.png`，macOS 桌面版启动时设为 Dock 与对话框图标
 - `darwin/*.lproj/InfoPlist.strings` 为各语言的麦克风与摄像头使用说明，打包时与 `icons.icns` 一起放入 `.app` 的 `Contents/Resources/`，系统对话框与菜单随之按系统语言显示
-- `cmd/aistudio2api/rsrc_windows_amd64.syso` 包含 Windows 图标、清单与版本信息，`go build` 构建 Windows amd64 时自动嵌入；它由以下命令生成：
+- `cmd/aistudio2api/rsrc_windows_amd64.syso` 包含 Windows 图标、清单与版本信息，`go build` 构建 Windows amd64 时自动嵌入。CI 用 llvm-mingw 的 `windres` 生成该文件；非标签构建使用版本号 `0.0.0`：
 
 ```bash
-wails3 generate syso -arch amd64 -icon build/windows/icon.ico -manifest build/windows/wails.exe.manifest -info build/windows/info.json -out cmd/aistudio2api/rsrc_windows_amd64.syso
+bash build/windows/syso.sh 0.0.0 cmd/aistudio2api/rsrc_windows_amd64.syso
 ```
 
 默认 SpiderMonkey 运行不准备 Camoufox，显式浏览器登录或浏览器 Cookie 验证时才按需准备；HTTP Cookie 验证不启动浏览器。`WAA_BACKEND=camoufox` 时在管理服务启动后于后台下载，生成服务等准备完成后就绪，管理页面显示下载/解压进度与可重试的错误。贡献内容聚焦单一功能或协议变更，并使用脱敏后的请求与响应样例。
 
-GitHub Actions 的 `build.yml` 保留 `main`、`v*` 标签、Pull Request 与手动触发，统一调用仅有 `workflow_call` 入口的 `checks.yml`，不重复运行独立检查。检查执行前端 typecheck、test、lint、format:check、build，以及 `go.mod` 最低版本的 Go 单元测试与 vet；通过后再并行构建各平台发行包，Release 与 Docker 继续由这组检查门控。前端固定使用 Node.js 24.15.0/npm 11，产物在各 Go 任务间共享；Linux、Windows 与 macOS 原生任务经 `.github/actions/static-libraries` 下载对应目标的 SpiderMonkey 与 libwebp 静态库。Go 模块与编译缓存按任务、架构和工具链在 `main` 上保存，标签与 Pull Request 恢复缓存，SQLite、SpiderMonkey 与 libwebp 的 CGO 编译产物随 Go 编译缓存复用。发行包和镜像注入标签或提交版本，保留 fork 更新链路：
+GitHub Actions 的 `build.yml` 在推送 `main`、推送 `v*` 标签、Pull Request 和手动触发时均调用一次 `checks.yml`，后者仅接受 `workflow_call`。前端在 Node.js 24.15.0/npm 11 上执行类型检查、测试、lint、格式检查与生产构建，只上传一份 `frontend` 供各平台打包复用。Go 使用 `go.mod` 指定的版本：在 Linux 上运行 vet 和单元测试，并针对 Windows amd64 交叉执行 `go vet -tags desktop,production`，不运行 Windows 单元测试。检查通过后才并行打包；Pull Request 与手动运行不发布 Release 或镜像。
+
+Linux、Windows 与 macOS 构建任务经 `.github/actions/static-libraries` 下载对应目标的 SpiderMonkey 与 libwebp 静态库。Go 模块与编译缓存按任务、架构和工具链在 `main` 上保存，标签与 Pull Request 恢复缓存，SQLite、SpiderMonkey 与 libwebp 的 CGO 编译产物随 Go 编译缓存复用。
 
 - `internal/chromeauth/native/abe_helper_amd64.bin` 是 Windows Chrome 导入用于解密 App-Bound 主密钥的无导出 x64 DLL，使用上文的 llvm-mingw UCRT 版 clang 从 `abe_helper.c` 编译，只链接 Windows 系统库与系统 UCRT：
 
@@ -1048,7 +1067,7 @@ x86_64-w64-mingw32-clang -shared -O2 -s -o internal/chromeauth/native/abe_helper
 
 贡献内容聚焦单一功能或协议变更，并使用脱敏后的请求与响应样例。
 
-发布包使用当前稳定版 Go 构建：
+发布包使用 `go.mod` 指定的 Go 版本构建。仅当仓库变量 `BUILD_MACOS=true` 时生成 macOS 桌面和命令行包；跳过 macOS 不阻塞其他平台发布。
 
 - Windows amd64：桌面版 `aistudio2api-<版本>-windows-amd64.zip`，保留同名顶层目录，其中有 `aistudio2api.exe` 与 launcher `start.bat`；链接启用 `--gc-sections` / `--icf=safe`，7z 使用 ZIP Deflate 压缩
 - macOS：最低 macOS 13.0，arm64 与 amd64 合并的桌面版，ad-hoc 签名的 `AIStudio2API.app` 打成 zip 与 LZMA 压缩的 dmg；两个架构分别设置 SpiderMonkey 与 libwebp 的头文件和链接路径
@@ -1060,13 +1079,13 @@ Linux 命令行版与 Docker 镜像中的程序由 `zig cc` 以 musl 静态链�
 发布流程：
 
 - 推送 `v*` 版本标签后自动创建 Release 并附上这些发布包；含 `-` 的标签发布为预发布版本
-- `main` 和 `v*` 标签均构建 `browser` 与 `no-browser` 两种 linux/amd64、linux/arm64 镜像，共四个原生 runner 任务。CI 先下载同次 `build-linux` 的对应架构发行包，再通过 Dockerfile 的 `release-browser` / `release-no-browser` 装入静态程序，不重复编译前端或 Go。程序已注入 tag 或 7 位提交 SHA；本地源码构建仍使用 `browser` / `no-browser` 目标与 `VERSION` 参数，默认 target 为 `browser`
-- 两种镜像共用证书与时区层；无浏览器目标跳过 Camoufox 下载和 GUI 依赖，内置浏览器目标保留 Windows 字体、fontconfig、Xvfb 与软件 GL，删除 macOS 字体和 fontconfig。Compose 不固定 `TZ`，默认 UTC，保留管理登录及缺少 `ADMIN_PASSWORD` / `PROXY_API_KEY` 拒绝启动的校验
-- 两种版本的 GitHub Actions 层缓存、digest artifact 和 manifest 发布任务相互隔离，镜像推送到本仓库 GHCR（本 fork 为 `ghcr.io/aueron1618/aistudio2api`）。`main` push 发布 `latest` 与 `main-<6位SHA>`，无浏览器版追加 `-no-browser`，包括 `latest-no-browser`；正式 tag 发布 `vX.Y.Z` / `X.Y.Z` 并更新 latest，预发布不更新 latest。当前工作流不生成裸 `main` / `main-no-browser` 标签，latest 也会被 main 推送覆盖
-- 每个架构在发布 digest artifact 前以 `--network none --read-only` 容器运行 CLI 帮助和镜像内容检查；两种镜像都检查证书与时区，内置版校验 Windows 字体与 Xvfb、确认 macOS 字体已删除，无浏览器版确认未设置 `CAMOUFOX_PATH`、没有浏览器及 GTK/Xvfb/Mesa 包。每种 manifest 必须恰好收集本变体的两个架构 digest 才发布，避免混入另一种版本
+- 推送 `main` 或 `v*` 标签时，linux/amd64 与 linux/arm64 各用一个原生 runner。每个 runner 下载同次 `build-linux` 的对应架构发行包，再用 Bake 一次构建 `full` 和 `slim`，分别对应 Dockerfile 的 `release` 和 `release-slim`，不重复编译前端或 Go。本地从源码构建完整版时不指定 `--target`，精简版用 `--target slim`；两者都支持 `--build-arg VERSION=...`
+- 两种镜像分别在 Debian 和 Alpine 中安装证书与时区数据；无浏览器目标跳过 Camoufox 下载和 GUI 依赖，内置浏览器目标保留 Windows 字体、fontconfig、Xvfb 与软件 GL，删除 macOS 字体和 fontconfig。Compose 不固定 `TZ`，默认 UTC，保留管理登录及缺少 `ADMIN_PASSWORD` / `PROXY_API_KEY` 拒绝启动的校验
+- 层缓存按架构与变体隔离。每个 runner 上传一个 digest artifact，内含 `full/` 和 `slim/` 两个目录；同一个 `docker-manifest` 任务按目录分别发布到本仓库 GHCR（本 fork 为 `ghcr.io/aueron1618/aistudio2api`）。`main` push 发布 `latest` / `main-<6位SHA>` 与 `slim` / `main-<6位SHA>-slim`；正式 tag 发布 `vX.Y.Z` / `X.Y.Z` 与 `vX.Y.Z-slim` / `X.Y.Z-slim` 并更新 `latest` / `slim`。预发布也保留各自的版本标签，但不覆盖滚动标签
+- 每个架构在发布 digest artifact 前以 `--network none --read-only` 容器运行 CLI 帮助和镜像内容检查；两种镜像都检查证书与时区，内置版校验 Windows 字体与 Xvfb、确认 Linux/macOS 字体配置已删除，精简版（Alpine `slim`）确认未设置 `CAMOUFOX_PATH` 且没有 `/opt/camoufox`。每种 manifest 必须恰好收集本变体的两个架构 digest 才发布，避免混入另一种版本
 - 普通构建产物在 Actions 中保留七天，Release 附件长期保留
 
-Docker 下载的 artifact 名为 `packages-linux-<arch>`，内容为该架构的 `.tar.gz`；解包时只去掉一层目录，程序落在 `release/linux-<arch>/aistudio2api`，与两个 `release-*` 目标的 COPY 路径一致。发布程序内的版本为 tag 或 7 位 SHA；镜像 `main-<6位SHA>` 是独立的镜像标签格式。
+Docker 下载的 artifact 名为 `packages-linux-<arch>`，内容为该架构的 `.tar.gz`；解包时只去掉一层目录，程序落在 `release/linux-<arch>/aistudio2api`，与 `release` / `release-slim` 目标的 COPY 路径一致。发布程序内的版本为 tag 或 7 位 SHA；镜像 `main-<6位SHA>` 是独立的镜像标签格式。
 
 管理端“版本”页的在线更新由 `internal/app/update.go` 实现：
 
@@ -1075,12 +1094,15 @@ Docker 下载的 artifact 名为 `packages-linux-<arch>`，内容为该架构的
 | 读取版本 | `GET /api/update` 从 `aueron1618/AIStudio2API` 的 GitHub `/releases/latest` 跳转确认正式版本，从 `/releases.atom` 读取对应条目的纯文本说明，不调用 REST API。成功缓存一小时；失败后按限流恢复时间或默认 5 分钟再查，`?refresh=1` 可手动检查。请求经 `PROXY` 的第一个代理，未设置时经系统代理 |
 | 更新方式 | 链接时写入更新管理方的构建为 `managed`；非正式语义版本（含预发布、构建元数据或提交 SHA）为 `development`；正式版本在容器标记存在时为 `container`，其他受支持平台为 `binary`，包括 Linux 桌面 AppImage 与 deb |
 | 下载与校验 | `POST /api/update` 只在 `binary` 且有新版本时安装。安装时才查询本 fork 已确认 tag 的 REST 元数据，精确匹配当前平台资产，并核对其 SHA-256；缺少有效摘要或校验不符即停止。Windows 使用 `.zip`，Linux/macOS 命令行版使用 `.tar.gz`，macOS 桌面版使用 `darwin-universal.zip`，Linux 桌面版使用 `.AppImage` 或 `.deb` |
-| 替换 | `minio/selfupdate` 替换当前可执行文件，失败时恢复原文件；Windows 上原文件改名为 `.aistudio2api.exe.old` |
+| 替换 | `replaceExecutable` 先解析符号链接定位真实可执行文件，在同目录写出 `.<文件名>.new`，把原文件改名为 `.<文件名>.old` 后换入新文件，失败时恢复原文件；Windows 上原文件改名为 `.aistudio2api.exe.old` 并隐藏，重启后由 `removeReplacedExecutables` 清理 |
 | 重启 | 返回 202 后按收到 SIGTERM 的顺序停止 HTTP 服务、生成服务与 Camoufox（HTTP 服务最多等待进行中的连接 10 秒，之后断开），再以原参数加 `-open-ui=false` 启动新程序：Windows 上新进程沿用当前控制台，其他系统以 exec 替换当前进程 |
 | 桌面版替换与重启 | Windows 与 macOS 桌面版经 Wails 更新器把新版本暂存到系统临时目录，返回 202 后启动更新辅助进程并按上一行的顺序退出；辅助进程等待原进程结束（最多 30 秒），替换可执行文件或 `AIStudio2API.app`，启动新版本后删除备份与暂存文件 |
-| Linux 桌面版替换与重启 | 从 AppImage 运行时把新版本写到 `APPIMAGE` 所在目录后改名覆盖原文件；deb 安装时经 `pkexec apt-get install` 安装，桌面环境弹出管理员认证；返回 202 后启动等待原进程结束的 `sh`，按收到 SIGTERM 的顺序退出，原进程结束后以无参数启动 AppImage 文件或 `/usr/bin/aistudio2api`，与 Windows 和 macOS 一样显示主窗口 |
+| Linux 桌面版替换与重启 | 从 AppImage 运行时把新版本写到 `APPIMAGE` 所在目录后改名覆盖原文件；deb 安装时经 `pkexec apt-get install` 安装，桌面环境弹出管理员认证 |
 
 `managed`、`development`、`container` 与已是最新版本时 `POST /api/update` 返回 409；页面每秒读取 `/api/status`，版本变化或返回 401 时刷新。
+
+- 下载的发布包按当前系统与架构为 `aistudio2api-<版本>-<系统>-<架构>.zip`（Windows）或 `.tar.gz`，macOS 桌面版为 `aistudio2api-<版本>-darwin-universal.zip`，Linux 桌面版为 `aistudio2api-<版本>-linux-<架构>.AppImage` 或 `.deb`
+- Linux 桌面版返回 202 后启动等待原进程结束的 `sh`，按收到 SIGTERM 的顺序退出，原进程结束后以无参数启动 AppImage 文件或 `/usr/bin/aistudio2api`，与 Windows 和 macOS 一样显示主窗口
 
 分发方从源码编译时用两个链接参数写入版本号与更新管理方：
 

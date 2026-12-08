@@ -71,7 +71,10 @@ The three projects connect to AI Studio, the Gemini web app and Antigravity, and
 ## Core Capabilities
 
 - **Fixed Channel URLs**: This fork's `UPSTREAM_CHANNELS` retains both Playground and Build by default. `/v1` uses Playground and `/build/v1` uses Build without cross-channel fallback. Upstream has disabled generation through the legacy Build app proxy; its `PROXY_GENERATION_DISABLED` reason is returned unchanged. On free accounts both channels share one daily request count per model
-- **Build Chat Models**: Every model selectable in the Build chat panel is also listed as `<model>-build` (for example `gemini-3.8-flash-build`; can be turned off under “Runtime & channels” in Settings). Responses come from the Build code assistant with function calling, tool-result continuation, and Google Search, and count against Build chat quota (free requests or the Google AI subscription). Each account uses one Build app, where conversations can continue even after a service restart. The assistant's system prompt shapes response style, format, and persona. Google has restricted AI Studio access for groups of accounts that used `-build` models
+- **Build Chat Models**: Every model selectable in the Build chat panel is also listed as `<model>-build` (for example `gemini-3.8-flash-build`; can be turned off under “Runtime & channels” in Settings), answered by the Build code assistant with its system prompt
+  - Supports function calling, tool-result continuation, and Google Search; usage is billed to the Build chat quota (free requests or the Google AI subscription)
+  - Each account uses one Build app, and the same conversation continues in that app, including after a service restart
+  - ⚠️ Every request to these models carries the Build code assistant's own injected system prompt, which shapes the answer's style, format, and persona. Accounts that used `-build` models have been flagged in batches by Google's risk controls
 - **High-Concurrency Multi-Account**: Detects Free, Pro, Ultra, and Plus benefits and routes across accounts by the live model catalog with round-robin or fill-first
 - **Low-Memory WAA Backends**: In-process SpiderMonkey generates official proofs by default without a resident browser. Workers start on demand and close after 30 idle seconds with the default zero warm pool. Camoufox remains optional; legacy `WAA_BACKEND=go` is accepted as an alias for `spidermonkey`
 - **Four API Protocols**: OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Gemini GenerateContent; Responses supports context compaction through `/v1/responses/compact` and `compaction` and `compaction_trigger` input items, and Anthropic Messages supports `context_management` tool-result and thinking clearing and threshold compaction
@@ -96,7 +99,7 @@ The three projects connect to AI Studio, the Gemini web app and Antigravity, and
 - **Files and Transcribe**: File upload, metadata, content, deletion, and audio transcription
 - **Live and Robotics**: WebSocket text, audio, JPEG images, media end, tool calls, resumption, and interruption; Live clients of the Google Gen AI SDKs connect directly
 - **Anti-Fingerprinting**: Each account keeps a stable Firefox fingerprint and network exit, and the official WAA runs in the Firefox page environment of SpiderMonkey or in a Camoufox page
-- **GUI Launcher**: Manage accounts, service controls, live logs, models, requests, usage, and configuration in the web UI. Usage can be broken down by masked API key label, and the quota overview shows account pool quotas by model or account. The UI supports dark and light themes and seven languages: 简体中文, 繁體中文, English, 日本語, 한국어, Français, and Deutsch
+- **GUI Launcher**: Manage accounts, service controls, live logs, models, requests, usage (broken down by masked API key once several keys are in use), account pool quota by model or account, and configuration in the web UI. The UI supports dark and light themes and seven languages: 简体中文, 繁體中文, English, 日本語, 한국어, Français, and Deutsch
 - **Desktop App**: Windows, macOS, and Linux desktop apps show the management UI in a window and keep running after it closes when a system tray is available. On Linux without a tray host, closing the window exits the app
 - **Online Update**: The Version page reads releases from `aueron1618/AIStudio2API`, never the upstream repository. Desktop apps and Linux/macOS command-line builds can download, verify, and restart. Linux AppImages are replaced in place; deb updates request administrator authentication. If the new version has not started within a minute, the browser console reports how to reopen the app and where its logs are. Development builds require rebuilding; containers update with the image
 - **Modular Architecture**: Go handles protocols, scheduling, APIs, and management; SpiderMonkey or Camoufox runs WAA, with Camoufox prepared on demand for browser login
@@ -115,7 +118,7 @@ The three projects connect to AI Studio, the Gemini web app and Antigravity, and
 - **Memory**: In-process SpiderMonkey with no resident Workers by default; cold starts and large contexts require extra memory. The native JS heap is not directly limited by Go's `GOMEMLIMIT`, so monitor process RSS. See [runtime memory](docs/memory.md) (Chinese).
 - **Network**: Stable internet connection to Google AI Studio
 
-The frontend's supported Node versions follow `web/package.json` `engines.node`; `npm run dev/build/test` use the local Vite+ `vp` runner. Native libraries must match: SpiderMonkey `v158.0.1-aistudio2api.2` adds `mz_gzip` / `mz_gzip_bound`, so the `.1` static library is not compatible; libwebp remains `v1.6.0-aistudio2api.1`. The optional browser is `158.0.1-clock.2` from [Mag1cFall/camoufox](https://github.com/Mag1cFall/camoufox/releases), separate from this fork's application releases.
+The frontend's supported Node versions follow `web/package.json` `engines.node`; `npm run dev/build/test` use the local Vite+ `vp` runner. Native libraries must match: SpiderMonkey uses `v159.0-aistudio2api.3`, and libwebp remains `v1.6.0-aistudio2api.1`. The optional browser is `159.0-beta.43-stealth.1` from [Mag1cFall/camoufox](https://github.com/Mag1cFall/camoufox/releases), separate from this fork's application releases.
 
 ## Installation
 
@@ -138,7 +141,7 @@ npm ci
 npm run build
 cd ..
 mkdir spidermonkey
-curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v158.0.1-aistudio2api.2/spidermonkey-v158.0.1-aistudio2api.2-windows-amd64.tar.gz
+curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.3/spidermonkey-v159.0-aistudio2api.3-windows-amd64.tar.gz
 tar -xzf spidermonkey\windows.tar.gz -C spidermonkey
 mkdir libwebp
 curl.exe -L -o libwebp\libwebp.tar.gz https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-windows-amd64.tar.gz
@@ -164,7 +167,7 @@ With `WAA_BACKEND=camoufox`, the program prepares Camoufox for the current platf
 
 ### Method 2: macOS and Linux Desktop App
 
-On macOS, download `darwin-universal.dmg` from Releases, open it, and drag `AIStudio2API.app` into Applications. The app is ad-hoc signed; when the system blocks the first launch, click "Open Anyway" in System Settings → Privacy & Security, or run:
+Releases include macOS builds only when the repository variable `BUILD_MACOS` is set to `true`. Download `aistudio2api-<version>-darwin-universal.dmg`, open it, and drag `AIStudio2API.app` into Applications. The app is ad-hoc signed; when the system blocks the first launch, click "Open Anyway" in System Settings → Privacy & Security, or run:
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/AIStudio2API.app
@@ -213,7 +216,7 @@ cd ..
 arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 platform=$([ "$(uname -s)" = Darwin ] && echo darwin || echo linux)
 mkdir -p spidermonkey
-curl -L https://github.com/Mag1cFall/firefox/releases/download/v158.0.1-aistudio2api.2/spidermonkey-v158.0.1-aistudio2api.2-$platform-$arch.tar.gz | tar -xz -C spidermonkey
+curl -L https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.3/spidermonkey-v159.0-aistudio2api.3-$platform-$arch.tar.gz | tar -xz -C spidermonkey
 mkdir -p libwebp
 curl -L https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-$platform-$arch.tar.gz | tar -xz -C libwebp
 export CGO_ENABLED=1 CGO_CPPFLAGS="-I$PWD/spidermonkey/include -I$PWD/libwebp/include" CGO_LDFLAGS="-L$PWD/spidermonkey/lib -L$PWD/libwebp/lib"
@@ -251,30 +254,30 @@ Two image variants are available. Both default to in-process SpiderMonkey and a 
 | Variant | Rolling tag | Main commit tag | Pinned version tags |
 | --- | --- | --- | --- |
 | Bundled browser (default) | `latest` | `main-<6-char SHA>` | `vX.Y.Z`, `X.Y.Z` |
-| No browser | `latest-no-browser` | `main-<6-char SHA>-no-browser` | `vX.Y.Z-no-browser`, `X.Y.Z-no-browser` |
+| Slim (Alpine, no browser) | `slim` | `main-<6-char SHA>-slim` | `vX.Y.Z-slim`, `X.Y.Z-slim` |
 
 The browser variant bundles the matching Camoufox for the target architecture, Windows fonts, fontconfig, Xvfb and software GL libraries at build time. A build-only tool selects fonts using the complete Windows fingerprint list, family aliases, substitutions and locale fallback preferences. Matching files are kept byte-for-byte, including every face, weight and glyph in a TTC, together with shared emoji fonts; unused fonts and Linux/macOS font configurations are removed. Language packs, audio and graphics libraries remain intact, and the pruning tool does not enter the runtime image. Offline, read-only CI verifies the retained font SHA256 checksums and enforces an 800 MiB budget for the browser directory. `CAMOUFOX_PATH=/opt/camoufox/camoufox-bin` avoids runtime downloads for sign-in, browser-based cookie verification and the browser backend. Bundling the browser does not launch it. This variant requires GitHub Releases access during the build.
 
 Compare image sizes using the same metric: registry layers are compressed, extracted image files are larger, and the containerd image store may retain both compressed layers and unpacked snapshots. Docker disk usage is therefore not the download size.
 
-The no-browser variant contains the application (including statically linked SpiderMonkey and libwebp), system certificates and timezone data, without Camoufox, its fonts or GTK/Xvfb/GL dependencies. Its build does not download a browser. Keep `WAA_BACKEND=spidermonkey` and add accounts through **HTTP cookie verification**, existing authentication files or remote pairing. Browser sign-in, default browser-based cookie verification and `WAA_BACKEND=camoufox` require the bundled-browser variant. The no-browser image does not disable the application's on-demand downloader; do not invoke those browser features in this variant.
+The `slim` variant is based on Alpine 3.21 and contains only the application (including statically linked SpiderMonkey and libwebp), system certificates and timezone data, without Camoufox, its fonts or GTK/Xvfb/GL dependencies, making it significantly smaller. Its build does not download a browser. Keep `WAA_BACKEND=spidermonkey` and add accounts through **HTTP cookie verification**, existing authentication files or remote pairing. Browser sign-in, default browser-based cookie verification and `WAA_BACKEND=camoufox` require the bundled-browser variant. The slim image does not disable the application's on-demand downloader; do not invoke those browser features in this variant.
 
-Pushes to this repository's `main` and `v*` tags build and publish separate multi-architecture images for both variants at `ghcr.io/aueron1618/aistudio2api`. A `main` push updates `latest` / `latest-no-browser` and creates the corresponding `main-<6-char SHA>` tags. Stable version tags also update latest; prerelease tags do not. The workflow does not generate bare `main` or `main-no-browser` tags, and latest is not stable-release-only; use a version tag or digest to pin a deployment. CI reuses the Linux static packages from the same run instead of rebuilding the frontend and Go binary. Every variant and architecture runs an offline, read-only smoke test, and each variant manifest requires both architecture digests. HTML previews also use port `2050`.
+Pushes to this repository's `main` and `v*` tags build and publish separate multi-architecture images for both variants at `ghcr.io/aueron1618/aistudio2api`. A `main` push updates `latest` / `slim` and creates the corresponding `main-<6-char SHA>` / `main-<6-char SHA>-slim` tags. Stable version tags also update `latest` / `slim`; prerelease tags do not. CI reuses the Linux static packages from the same run instead of rebuilding the frontend and Go binary. Every variant and architecture runs an offline, read-only smoke test, and each variant manifest requires both architecture digests. HTML previews also use port `2050`.
 
-To select the no-browser variant, change the existing Compose service's `image` and `build` fields as follows, leaving its other settings unchanged. `build.target` also selects the correct variant when using `--build`:
+To select the slim variant, change the existing Compose service's `image` and `build` fields as follows, leaving its other settings unchanged. `build.target` also selects the correct variant when using `--build`:
 
 ```yaml
-image: ghcr.io/aueron1618/aistudio2api:latest-no-browser
+image: ghcr.io/aueron1618/aistudio2api:slim
 build:
   context: .
-  target: no-browser
+  target: slim
 ```
 
 Build each variant from source:
 
 ```bash
-docker build --target browser -t aistudio2api:browser .
-docker build --target no-browser -t aistudio2api:no-browser .
+docker build -t aistudio2api:latest .
+docker build --target slim -t aistudio2api:slim .
 ```
 
 Omitting `--target` still builds the bundled-browser variant.
@@ -748,7 +751,7 @@ The table lists program defaults when settings are omitted. `.env.example` expli
 | `PROXY_API_KEY` | empty | Public API keys, comma-separated; saving in Settings applies immediately without restart |
 | `API_KEY_ACCOUNTS` | empty | Accounts each key may use, written as `key:account\|account`; keys not listed can use every account. You can also tick accounts per key on the Settings page; takes effect when saved |
 | `AUTO_START` | `false` | Start the generation service when the manager starts |
-| `HIDE_DOCK_ICON` | `false` | On the macOS desktop app, show the icon only in the menu bar instead of the Dock; the service keeps running after the window closes. Changes in Settings take effect immediately |
+| `HIDE_DOCK_ICON` | `false` | On the macOS desktop app, show the icon only in the menu bar instead of the Dock; the service keeps running after the window closes |
 | `REQUEST_BODY_LOG` | `false` | Store public API request and response bodies, each truncated to 64 KiB, keeping the latest 1000 |
 | `LOG_FILE` | `true` | Also write service logs to `runtime/logs/`, rotating at 10 MB per file |
 | `LOG_MAX_TOTAL_MB` | `500` | Total size limit of the log directory; the oldest files are removed beyond it; at least 20 |

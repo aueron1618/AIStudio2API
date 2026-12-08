@@ -53,6 +53,8 @@ type UsageQuery struct {
 	Location *time.Location
 	Filters  UsageFilters
 	Stack    string
+	// Attempts 为真时 UsagePairs 按实际发往上游的尝试汇总各账户与模型的次数，含对冲落败、换号前失败与内容策略失败
+	Attempts bool
 }
 
 // UsageLatency 汇总一组请求的平均值与分位耗时
@@ -148,6 +150,14 @@ type RequestAttempt struct {
 	Superseded bool `json:"superseded,omitempty"`
 }
 
+// UpstreamCall 记录一次实际发往上游的生成调用
+type UpstreamCall struct {
+	Account     string `json:"account"`
+	Channel     string `json:"channel"`
+	State       string `json:"state,omitempty"`
+	RateLimited bool   `json:"rate_limited,omitempty"`
+}
+
 // FirstEventLatency 是一个模型与通道近期原请求首事件等待的 p95 与样本数
 type FirstEventLatency struct {
 	Model   string `json:"model"`
@@ -228,7 +238,9 @@ type UsageRecord struct {
 	AverageTokensPerSecond float64          `json:"average_tokens_per_second"`
 	Error                  string           `json:"error"`
 	Attempts               []RequestAttempt `json:"attempts"`
-	HasBody                bool             `json:"has_body"`
+	// UpstreamCalls is null for legacy rows and [] for an observed zero.
+	UpstreamCalls []UpstreamCall `json:"upstream_calls"`
+	HasBody       bool           `json:"has_body"`
 }
 
 // UsageRecordPage 是按完成时间倒序的一页请求记录，NextCursor 为空表示没有更早的记录
@@ -355,7 +367,8 @@ func (s *server) handleUsagePairs(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	pairs, err := s.config.Ledger.UsagePairs(r.Context(), UsageQuery{From: from, To: to, Filters: parseUsageFilters(values)})
+	attempts := values.Get("attempts") == "1" || strings.EqualFold(values.Get("attempts"), "true")
+	pairs, err := s.config.Ledger.UsagePairs(r.Context(), UsageQuery{From: from, To: to, Filters: parseUsageFilters(values), Attempts: attempts})
 	if err != nil {
 		writeAdminError(w, statusFromError(err), "usage_failed", err.Error())
 		return
@@ -406,6 +419,16 @@ func (s *server) handleUsageRecords(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, page)
 }
 
+type exportWriter struct {
+	io.Writer
+	started bool
+}
+
+func (out *exportWriter) Write(data []byte) (int, error) {
+	out.started = true
+	return out.Writer.Write(data)
+}
+
 func (s *server) handleUsageExport(w http.ResponseWriter, r *http.Request) {
 	query, err := parseUsageRecordQuery(r)
 	if err != nil {
@@ -416,8 +439,14 @@ func (s *server) handleUsageExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	w.Header().Set("Cache-Control", "no-store")
-	if err := s.config.Ledger.ExportRecords(r.Context(), query, w); err != nil {
-		SetAccessLogError(r.Context(), err)
+	out := &exportWriter{Writer: w}
+	if err := s.config.Ledger.ExportRecords(r.Context(), query, out); err != nil {
+		if out.started {
+			// A partial CSV must not look like a successfully completed download.
+			panic(http.ErrAbortHandler)
+		}
+		w.Header().Del("Content-Disposition")
+		writeAdminError(w, http.StatusInternalServerError, "usage_records_failed", err.Error())
 	}
 }
 

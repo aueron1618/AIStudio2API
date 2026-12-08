@@ -1,6 +1,7 @@
 package app
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -42,6 +43,15 @@ func TestRequestRowReusesAverageTokensPerSecond(t *testing.T) {
 		}
 		if row.AverageTokensPerSecond != data.Usage.AverageTokensPerSecond || row.AverageTokensPerSecond != want {
 			t.Fatalf("average changed between log and ledger: row=%v log=%v want=%v", row.AverageTokensPerSecond, data.Usage.AverageTokensPerSecond, want)
+		}
+	}
+}
+
+func TestRequestRowObservedCalls(t *testing.T) {
+	for _, calls := range [][]api.UpstreamCall{nil, {{Account: "fixture", Channel: "build", State: "failed", RateLimited: true}}} {
+		row := requestRow(api.AccessLog{Account: "fixture", UpstreamCalls: calls}, time.Now())
+		if row.UpstreamCalls == nil || !slices.Equal(row.UpstreamCalls, calls) {
+			t.Fatalf("new row calls=%#v, observed=%#v", row.UpstreamCalls, calls)
 		}
 	}
 }

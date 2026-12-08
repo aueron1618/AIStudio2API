@@ -39,8 +39,47 @@ const models = computed(() =>
 const update = ref<UpdateStatus | null>(null)
 const startPending = ref(false)
 const stopPending = ref(false)
+const refreshingRequests = ref(false)
 const launchCancellationRequested = ref(false)
-const notice = reactive({ message: '', tone: 'success' as 'success' | 'error' })
+const notice = reactive({ id: 0, message: '', tone: 'success' as 'success' | 'info' | 'error' })
+// floatBottomOffset 是底部固定栏占用的高度，单位 px，右下浮层栈从其上方开始排列
+const floatBottomOffset = ref(0)
+// settingsUnsaved 表示服务配置页存在尚未保存的修改
+const settingsUnsaved = ref(false)
+// pendingLeave 是设置未保存时等待用户确认的离开或退出动作，非空时显示站内确认框
+const pendingLeave = shallowRef<(() => void) | null>(null)
+// discardSettingsAction 由设置页登记，确认放弃修改时还原表单
+let discardSettingsAction: (() => void) | null = null
+
+// registerSettingsDiscard 登记或注销设置页放弃未保存修改的回调
+function registerSettingsDiscard(action: (() => void) | null): void {
+  discardSettingsAction = action
+}
+
+// requestUnsavedLeave 在设置页存在未保存修改时打开站内确认框，否则立即执行动作
+function requestUnsavedLeave(action: () => void): void {
+  if (!settingsUnsaved.value) {
+    action()
+    return
+  }
+  pendingLeave.value = action
+}
+
+// confirmUnsavedLeave 放弃未保存设置并执行待确认的离开或退出动作
+function confirmUnsavedLeave(): void {
+  const action = pendingLeave.value
+  pendingLeave.value = null
+  discardSettingsAction?.()
+  settingsUnsaved.value = false
+  action?.()
+}
+
+// cancelUnsavedLeave 关闭未保存确认框并留在当前页面
+function cancelUnsavedLeave(): void {
+  pendingLeave.value = null
+}
+// disconnected 表示管理事件流持续断开超过防抖时限，正在等待自动重连
+const disconnected = ref(false)
 const loading = reactive({
   status: true,
   accounts: true,
@@ -58,7 +97,8 @@ const errors = reactive({
   config: '',
 })
 // pendingDelete 为撤销时限内尚未提交的账户删除
-const pendingDelete = shallowRef<{ accounts: Account[]; timer: number } | null>(null)
+const pendingDelete = shallowRef<{ id: number; accounts: Account[] } | null>(null)
+let deleteSequence = 0
 const deletingAccounts = ref(new Set<string>())
 const visibleAccounts = computed(() =>
   accounts.value.filter(
@@ -93,7 +133,10 @@ let eventConnection: EventSource | undefined
 // consoleGeneration 为 startConsole 与 stopConsole 的调用序号，离开后才完成的初始化据此不再订阅事件
 let consoleGeneration = 0
 const consoleActive = ref(false)
-let noticeTimer: number | undefined
+let disconnectTimer: number | undefined
+let hasOpenedEvents = false
+let replacingLogs = false
+let replacingRequests = false
 let pendingLogs: AdminLog[] = []
 let logFlushTimer: number | undefined
 let logFlushFrame = 0
@@ -102,17 +145,16 @@ let requestFlushTimer: number | undefined
 let taskRevision = 0
 let taskLoad = 0
 
-// showNotice 显示一次操作结果，成功提示 3.2 秒后关闭，错误提示保留到手动关闭或下一条提示
-function showNotice(message: string, tone: 'success' | 'error'): void {
+// showNotice 显示一次操作结果，成功与提示的倒计时由浮层组件管理，错误提示保留到手动关闭或下一条提示
+function showNotice(message: string, tone: 'success' | 'info' | 'error'): void {
+  notice.id++
   notice.message = message
   notice.tone = tone
-  window.clearTimeout(noticeTimer)
-  if (tone === 'success') noticeTimer = window.setTimeout(closeNotice, 3200)
 }
 
-// closeNotice 关闭当前提示
-function closeNotice(): void {
-  window.clearTimeout(noticeTimer)
+// closeNotice 关闭当前提示；给出 id 时只在仍为该条提示时关闭
+function closeNotice(id?: number): void {
+  if (id !== undefined && notice.id !== id) return
   notice.message = ''
 }
 
@@ -248,32 +290,39 @@ async function loadAccountTasks(): Promise<void> {
   }
 }
 
+// requestRefreshCount 跟踪进行中的请求与冷却刷新次数
+let requestRefreshCount = 0
+
 // loadRequestData 刷新请求列表与冷却
 async function loadRequestData(): Promise<void> {
-  await Promise.all([loadRequests(), loadCooldowns()])
+  requestRefreshCount++
+  refreshingRequests.value = true
+  try {
+    await Promise.all([loadRequests(), loadCooldowns()])
+  } finally {
+    if (--requestRefreshCount === 0) refreshingRequests.value = false
+  }
 }
 
 // deleteAccounts 隐藏账户并在撤销时限结束后删除，新的删除会先提交上一批
 function deleteAccounts(accounts: Account[]): void {
   void commitDelete()
-  pendingDelete.value = { accounts, timer: window.setTimeout(() => void commitDelete(), 6000) }
+  pendingDelete.value = { id: ++deleteSequence, accounts }
 }
 
 // undoDelete 撤销尚未提交的账户删除
 function undoDelete(): void {
   if (pendingDelete.value === null) return
-  window.clearTimeout(pendingDelete.value.timer)
   pendingDelete.value = null
 }
 
 // committingDelete 跟踪已发出、尚未完成的账户删除请求，新的添加或导入入口先等它结束
 let committingDelete: Promise<void> | null = null
 
-// commitDelete 立即提交等待中的账户删除并等待进行中的删除结束，页面关闭时使用 keepalive 请求
-async function commitDelete(keepalive = false): Promise<void> {
+// commitDelete 立即提交等待中的账户删除并等待进行中的删除结束，页面关闭时使用 keepalive 请求；给出 id 时只在仍为该批删除时提交
+async function commitDelete(keepalive = false, id?: number): Promise<void> {
   const pending = pendingDelete.value
-  if (pending !== null) {
-    window.clearTimeout(pending.timer)
+  if (pending !== null && (id === undefined || pending.id === id)) {
     pendingDelete.value = null
     const ids = pending.accounts.map((account) => account.id)
     deletingAccounts.value = new Set([...deletingAccounts.value, ...ids])
@@ -361,13 +410,19 @@ async function stopService(): Promise<void> {
 function flushLogs(): void {
   logFlushTimer = undefined
   logFlushFrame = 0
-  if (pendingLogs.length === 0) return
-  logs.value = logs.value.concat(pendingLogs).slice(-10000)
+  if (pendingLogs.length === 0 && !replacingLogs) return
+  if (replacingLogs) {
+    logs.value = pendingLogs.slice(-10000)
+    replacingLogs = false
+  } else {
+    logs.value = logs.value.concat(pendingLogs).slice(-10000)
+  }
   pendingLogs = []
 }
 
 function resetLogs(): void {
   pendingLogs = []
+  replacingLogs = false
   window.clearTimeout(logFlushTimer)
   if (logFlushFrame !== 0) cancelAnimationFrame(logFlushFrame)
   logFlushTimer = undefined
@@ -375,11 +430,12 @@ function resetLogs(): void {
   logs.value = []
 }
 
-// flushRequests 把连续到达的请求事件合批写入，一批只更新一次请求列表
+// flushRequests 把连续到达的请求事件合批写入，一批只更新一次请求列表；重连快照不含在途请求时清空旧列表
 function flushRequests(): void {
   requestFlushTimer = undefined
-  if (pendingRequests.length === 0) return
-  let next = requests.value
+  if (pendingRequests.length === 0 && !replacingRequests) return
+  let next = replacingRequests ? [] : requests.value
+  replacingRequests = false
   for (const incoming of pendingRequests) next = upsertRequest(next, incoming)
   pendingRequests = []
   requests.value = next
@@ -387,6 +443,7 @@ function flushRequests(): void {
 
 function resetRequests(): void {
   pendingRequests = []
+  replacingRequests = false
   window.clearTimeout(requestFlushTimer)
   requestFlushTimer = undefined
   requests.value = []
@@ -448,8 +505,18 @@ function waitForRestart(previous = status.value?.version, startedAt = Date.now()
   }, 1000)
 }
 
+// markConnected 清除断线防抖计时并恢复已连接状态
+function markConnected(): void {
+  if (disconnectTimer !== undefined) {
+    window.clearTimeout(disconnectTimer)
+    disconnectTimer = undefined
+  }
+  disconnected.value = false
+}
+
 // handleAdminEvent 应用一条管理事件，各区域在收到第一份快照时结束加载
 function handleAdminEvent(event: AdminEvent): void {
+  markConnected()
   if (event.type === 'status') {
     status.value = event.data
     loading.status = false
@@ -457,7 +524,7 @@ function handleAdminEvent(event: AdminEvent): void {
   }
   if (event.type === 'log') {
     pendingLogs.push(event.data)
-    if (logs.value.length === 0 && document.visibilityState === 'visible') {
+    if (!replacingLogs && logs.value.length === 0 && document.visibilityState === 'visible') {
       // 首屏尚无日志且页面可见时在下一帧立即刷出，避免白等 250ms 批处理窗口
       if (logFlushFrame === 0 && logFlushTimer === undefined)
         logFlushFrame = requestAnimationFrame(flushLogs)
@@ -479,6 +546,14 @@ function handleAdminEvent(event: AdminEvent): void {
   if (event.type === 'cooldowns') {
     cooldowns.value = event.data
     loading.cooldowns = false
+    // The cooldown snapshot follows all initial log events, even when there were none.
+    if (replacingLogs) {
+      window.clearTimeout(logFlushTimer)
+      flushLogs()
+    }
+    // 服务端初始快照紧随 cooldowns 发出当前在途请求，短窗口内无请求到达即表示快照为空
+    if (replacingRequests && requestFlushTimer === undefined)
+      requestFlushTimer = window.setTimeout(flushRequests, 150)
     return
   }
   if (event.type === 'account_tasks') {
@@ -486,6 +561,10 @@ function handleAdminEvent(event: AdminEvent): void {
     return
   }
   pendingRequests.push(event.data)
+  if (pendingRequests.length === 1 && requestFlushTimer !== undefined) {
+    window.clearTimeout(requestFlushTimer)
+    requestFlushTimer = undefined
+  }
   if (requestFlushTimer === undefined) requestFlushTimer = window.setTimeout(flushRequests, 32)
 }
 
@@ -503,22 +582,47 @@ async function startConsole(): Promise<void> {
     loadConfig(),
     loadAccountTasks(),
   ])
-  if (generation !== consoleGeneration) return
-  api.updateStatus().then(
-    (value) => (update.value = value),
-    () => undefined,
-  )
+  if (generation !== consoleGeneration || !consoleActive.value) return
+  hasOpenedEvents = false
   eventConnection = openAdminEvents(
     (event) => {
       if (generation === consoleGeneration && consoleActive.value) handleAdminEvent(event)
     },
     () => {
       if (generation !== consoleGeneration || !consoleActive.value) return
-      resetLogs()
-      resetRequests()
+      markConnected()
+      if (!hasOpenedEvents) {
+        hasOpenedEvents = true
+        resetLogs()
+        resetRequests()
+      } else {
+        // 重连时保留已有日志与请求，等新快照到达后再整批替换
+        pendingLogs = []
+        window.clearTimeout(logFlushTimer)
+        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(logFlushFrame)
+        logFlushTimer = undefined
+        logFlushFrame = 0
+        replacingLogs = true
+        pendingRequests = []
+        window.clearTimeout(requestFlushTimer)
+        requestFlushTimer = undefined
+        replacingRequests = true
+      }
       loading.requests = false
       void loadAccountTasks()
     },
+    () => {
+      if (generation !== consoleGeneration || !consoleActive.value) return
+      if (disconnected.value || disconnectTimer !== undefined) return
+      disconnectTimer = window.setTimeout(() => {
+        disconnectTimer = undefined
+        if (generation === consoleGeneration && consoleActive.value) disconnected.value = true
+      }, 3000)
+    },
+  )
+  api.updateStatus().then(
+    (value) => (update.value = value),
+    () => undefined,
   )
 }
 
@@ -528,6 +632,10 @@ function stopConsole(): void {
   consoleActive.value = false
   eventConnection?.close()
   eventConnection = undefined
+  markConnected()
+  hasOpenedEvents = false
+  replacingLogs = false
+  replacingRequests = false
   status.value = null
   loading.status = true
   accountTasks.value = []
@@ -535,8 +643,16 @@ function stopConsole(): void {
   loading.config = true
   resetLogs()
   resetRequests()
-  window.clearTimeout(noticeTimer)
+  window.clearTimeout(logFlushTimer)
+  if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(logFlushFrame)
+  logFlushTimer = undefined
+  logFlushFrame = 0
+  window.clearTimeout(requestFlushTimer)
+  requestFlushTimer = undefined
   notice.message = ''
+  floatBottomOffset.value = 0
+  settingsUnsaved.value = false
+  pendingLeave.value = null
   window.removeEventListener('pagehide', flushDelete)
   flushDelete()
 }
@@ -559,6 +675,14 @@ export function useConsole() {
     loading,
     errors,
     notice,
+    floatBottomOffset,
+    settingsUnsaved,
+    pendingLeave,
+    registerSettingsDiscard,
+    requestUnsavedLeave,
+    confirmUnsavedLeave,
+    cancelUnsavedLeave,
+    disconnected,
     pendingDelete,
     serviceState,
     startPending,
@@ -570,6 +694,7 @@ export function useConsole() {
     loadAccountTasks,
     rememberAccountTask,
     loadRequestData,
+    refreshingRequests,
     updateAccount,
     deleteAccounts,
     undoDelete,

@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
-	"github.com/google/uuid"
 )
 
 const (
@@ -496,8 +495,14 @@ func (runtime *goWAARuntime) loadGDPCredits(ctx context.Context, apiKey string, 
 	flags := runtime.pageFlags
 	claim := flags.gdpClaim && !profile.member && profile.claimable
 	if claim || profile.member && profile.offers > 0 {
+		if extension == "" {
+			extension = runtime.currentLoggingExtension()
+		}
 		accounts := runtime.sendPageRPCs(ctx, apiKey, visitID, extension, []pageRPC{{"ListBillingAccounts", "[]"}})[0]
 		if targeting := billingTargetingBody(accounts); flags.billingTargeting && targeting != "" {
+			if extension == "" {
+				extension = runtime.currentLoggingExtension()
+			}
 			runtime.sendPageRPCs(ctx, apiKey, visitID, extension, []pageRPC{{"EvaluateTargeting", targeting}})
 		}
 	}
@@ -561,7 +566,10 @@ func (runtime *goWAARuntime) requestStartup(ctx context.Context, apiKey string, 
 						runtime.loadPageToken(ctx, apiKey, visitID, pageStartupRPCs[index][position])
 						return
 					}
-					body := runtime.sendPageRPCs(ctx, apiKey, visitID, "", pageStartupRPCs[index][position:position+1])[0]
+					var body []byte
+					if ctx.Err() == nil {
+						body = runtime.sendPageRPCs(ctx, apiKey, visitID, runtime.currentLoggingExtension(), pageStartupRPCs[index][position:position+1])[0]
+					}
 					if index == 0 && position == 0 {
 						runtime.preferences = body
 						close(runtime.preferencesReady)
@@ -749,7 +757,7 @@ func (runtime *goWAARuntime) rejectCookieBar(ctx context.Context) error {
 	}
 	now := time.Now()
 	runtime.analytics.rejected(now)
-	record := cookieBarRecord{Category: "2A", Date: now.UTC().Format("2006-01-02T15:04:05.000Z"), SiteID: cookieBarSite, Status: "REJECTED", UUID: uuid.NewString()}
+	record := cookieBarRecord{Category: "2A", Date: now.UTC().Format("2006-01-02T15:04:05.000Z"), SiteID: cookieBarSite, Status: "REJECTED", UUID: newUUIDv4()}
 	body, err := json.Marshal([]any{auditRecordBody(text, record), 264, []any{nil, nil, nil, nil, []any{runtime.userAgent, runtime.cookieBarLanguage}}, []any{now.UnixMilli(), now.UnixMilli()}})
 	if err != nil {
 		return err

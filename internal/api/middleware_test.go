@@ -16,7 +16,7 @@ import (
 
 func TestAuthMiddlewarePriorityAndMatching(t *testing.T) {
 	requiredKey := "secret-123"
-	handler := apiKeyMiddleware(Config{APIKey: requiredKey}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := authMiddleware(func() (string, map[string][]string) { return requiredKey, nil }, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -81,10 +81,10 @@ func TestDynamicAPIKeysPreserveAdmittedScope(t *testing.T) {
 	reads := 0
 	var admitted context.Context
 	admin := &modelLogAdmin{}
-	handler := requestLoggingMiddleware(admin, apiKeyMiddleware(Config{APIKeys: func() (string, map[string][]string) {
+	handler := requestLoggingMiddleware(admin, authMiddleware(func() (string, map[string][]string) {
 		reads++
 		return keys, bindings
-	}}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		admitted = r.Context()
 		StartAccessLog(admitted)
 		w.WriteHeader(http.StatusNoContent)
@@ -163,7 +163,7 @@ func TestDynamicAPIKeysWithRequestedAccountAndChannel(t *testing.T) {
 				}
 				return testEventStream(aistudio.Event{Kind: aistudio.EventText, Text: "ok"}, aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "stop"}), nil
 			}}
-			handler := NewHandler(service, Config{APIKeys: func() (string, map[string][]string) { return keys, bindings }})
+			handler := NewHandler(service, Config{APIKeyState: func() (string, map[string][]string) { return keys, bindings }})
 			request := func(key, account string, status int) {
 				t.Helper()
 				selected, channel = nil, ""
@@ -225,10 +225,13 @@ func TestAuthenticationBeforeBodyCaptureAndDecoding(t *testing.T) {
 		t.Run(route.path, func(t *testing.T) {
 			admin, ledger := &modelLogAdmin{}, &modelLogLedger{enabled: true}
 			keyReads := 0
-			handler := NewHandler(nil, Config{Admin: admin, Ledger: ledger, APIKeys: func() (string, map[string][]string) {
-				keyReads++
-				return "authorized-key", map[string][]string{"authorized-key": {"allowed-account"}}
-			}})
+			handler := NewHandler(nil, Config{
+				Admin: admin, Ledger: ledger, APIKey: "wrong-key", APIKeys: func() string { return "wrong-key" },
+				APIKeyState: func() (string, map[string][]string) {
+					keyReads++
+					return "authorized-key", map[string][]string{"authorized-key": {"allowed-account"}}
+				},
+			})
 			request := httptest.NewRequest(http.MethodPost, route.path, nil)
 			body := &bodyReadSpy{ReadCloser: io.NopCloser(strings.NewReader("credential-secret"))}
 			request.Body = body
@@ -253,6 +256,30 @@ func (admin *modelLogAdmin) RecordAccessStart(entry AccessLog) { admin.started =
 
 func (admin *modelLogAdmin) RecordAccessLog(entry AccessLog) {
 	admin.entry = entry
+}
+
+func TestObservedCallsAtRequestFinish(t *testing.T) {
+	metadata := &accessLogMetadata{account: "final", channel: "build", failureStatus: http.StatusTooManyRequests}
+	begin := metadata.upstreamCallObserver()
+	first := begin("first", "build")
+	first("failed", false)
+	first("completed", false)
+	late := begin("final", "build")
+	begin("final", "playground")
+	entry := metadata.finished(http.StatusOK, false)
+	late("completed", false)
+	want := []UpstreamCall{
+		{Account: "first", Channel: "build", State: "failed"},
+		{Account: "final", Channel: "build", State: "failed", RateLimited: true},
+		{Account: "final", Channel: "playground", State: "cancelled"},
+	}
+	if entry.Status != http.StatusTooManyRequests || !slices.Equal(entry.UpstreamCalls, want) {
+		t.Fatalf("status=%d calls=%+v, want 429 and %+v", entry.Status, entry.UpstreamCalls, want)
+	}
+	begin("final", "build")
+	if calls := metadata.finished(http.StatusOK, false).UpstreamCalls; calls[1].State != "completed" || calls[3].State != "cancelled" {
+		t.Fatalf("same-target hedge inherited an already observed result: %+v", calls)
+	}
 }
 
 type modelLogLedger struct {
@@ -454,16 +481,22 @@ func TestAccessLogResponseModelRequiresSuccessfulWrite(t *testing.T) {
 	}
 }
 
-// TestDynamicAPIKeyHotReload 验证 PROXY_API_KEY 热替换后对下一次请求立即生效，并同步切换无密钥时的跨源拦截与上下文密钥绑定
+// TestDynamicAPIKeyHotReload 验证 PROXY_API_KEY 与 API_KEY_ACCOUNTS 热替换后对下一次请求立即生效，切换无密钥跨源拦截，且在途请求沿用准入时的账户范围快照
 func TestDynamicAPIKeyHotReload(t *testing.T) {
 	currentKey := ""
-	bindings := map[string][]string{"key-b": {"acct-b"}, "key-c": {"acct-c"}}
+	currentAccounts := map[string][]string{"key-b": {"acct-b"}, "key-c": {"acct-c"}}
+	keyState := func() (string, map[string][]string) { return currentKey, currentAccounts }
 	pool := aistudio.NewAccountPool([]*aistudio.Account{
 		{ID: "acct-b", State: aistudio.AccountReady, Config: aistudio.AccountConfig{Enabled: true}},
 		{ID: "acct-c", State: aistudio.AccountReady, Config: aistudio.AccountConfig{Enabled: true}},
 	}, 1)
+	pool.SetAPIKeyAccounts(currentAccounts)
 	var allowed []string
-	handler := apiKeyMiddleware(Config{APIKey: "unused-static-key", APIKeys: func() (string, map[string][]string) { return currentKey, bindings }}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var onAdmitted func()
+	handler := authMiddleware(keyState, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if onAdmitted != nil {
+			onAdmitted()
+		}
 		allowed = pool.ScopedSelection(r.Context(), aistudio.AccountSelection{}).AllowedAccountIDs
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -496,8 +529,18 @@ func TestDynamicAPIKeyHotReload(t *testing.T) {
 		t.Fatalf("configured key-b: code=%d allowed=%v", code, allowed)
 	}
 
-	// 3. 热切为新密钥：旧 key-b 立即失效 401，新 key-c 立即放行并绑定 acct-c
-	currentKey = "key-c"
+	// 3. 在途请求期间轮换掉 key-b 及其账户绑定：已准入请求仍沿用 acct-b 快照，不放宽到全号池
+	onAdmitted = func() {
+		currentKey = "key-c"
+		currentAccounts = map[string][]string{"key-c": {"acct-c"}}
+		pool.SetAPIKeyAccounts(currentAccounts)
+	}
+	if code := send(map[string]string{"Authorization": "Bearer key-b"}); code != http.StatusOK || len(allowed) != 1 || allowed[0] != "acct-b" {
+		t.Fatalf("in-flight key-b after rotation: code=%d allowed=%v want [acct-b]", code, allowed)
+	}
+	onAdmitted = nil
+
+	// 4. 轮换后新请求：旧 key-b 立即失效 401，新 key-c 立即放行并绑定 acct-c
 	if code := send(map[string]string{"Authorization": "Bearer key-b"}); code != http.StatusUnauthorized {
 		t.Fatalf("rotated old key-b: code=%d want 401", code)
 	}
@@ -505,8 +548,10 @@ func TestDynamicAPIKeyHotReload(t *testing.T) {
 		t.Fatalf("rotated new key-c: code=%d allowed=%v", code, allowed)
 	}
 
-	// 4. 热切回空密钥：免密恢复，跨源保护恢复
+	// 5. 热切回空密钥：免密恢复，跨源保护恢复
 	currentKey = ""
+	currentAccounts = nil
+	pool.SetAPIKeyAccounts(nil)
 	if code := send(nil); code != http.StatusOK || len(allowed) != 0 {
 		t.Fatalf("cleared key: code=%d allowed=%v", code, allowed)
 	}

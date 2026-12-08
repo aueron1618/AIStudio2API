@@ -8,22 +8,20 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	sentencepiece "github.com/Mag1cFall/go-sentencepiece"
 )
 
 func TestTokenizerCacheIdleRelease(t *testing.T) {
 	now := time.Now()
-	cache := tokenizerCache{processor: new(sentencepiece.Processor), lastUsed: now}
+	cache := tokenizerCache{bpe: new(compactBPE), lastUsed: now}
 	if cache.releaseBefore(now.Add(-time.Second)) {
 		t.Fatal("released recently used tokenizer")
 	}
-	cache.users = 1
+	cache.acquire()
 	if cache.releaseBefore(now.Add(time.Hour)) {
 		t.Fatal("released tokenizer while encoding")
 	}
-	cache.users = 0
-	if !cache.releaseBefore(now.Add(time.Second)) || cache.processor != nil {
+	cache.release()
+	if !cache.releaseBefore(time.Now()) || cache.bpe != nil {
 		t.Fatal("idle tokenizer was retained")
 	}
 	if cache.releaseBefore(now.Add(time.Second)) {
@@ -40,15 +38,19 @@ func TestTokenizerReloadPreservesCounts(t *testing.T) {
 		}
 		return result
 	}
+	clearTokenizerCountCaches()
 	first := counts()
 	if !ReleaseIdleTokenizer(time.Now().Add(time.Second)) {
 		t.Fatal("tokenizer not loaded")
 	}
+	clearTokenizerCountCaches()
 	second := counts()
 	if !reflect.DeepEqual(first, second) {
 		t.Fatalf("counts changed: %v -> %v", first, second)
 	}
-	ReleaseIdleTokenizer(time.Now().Add(time.Second))
+	if !ReleaseIdleTokenizer(time.Now().Add(time.Second)) {
+		t.Fatal("tokenizer was not reloaded")
+	}
 	if localTextTokens("") != 0 {
 		t.Fatal("empty text has tokens")
 	}

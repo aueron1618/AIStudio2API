@@ -290,6 +290,24 @@ describe('console model visibility', () => {
   })
 })
 
+it('replaces logs on reconnect even when the new snapshot is empty', async () => {
+  const state = await start()
+  const [receive, open] = vi.mocked(openAdminEvents).mock.calls[0]!
+  open()
+  const old = { time: '', level: 'INFO', source: 'fixture', message: 'old', event: '' } as const
+  state.logs.value = [old]
+  open()
+  expect(state.logs.value).toEqual([old])
+  receive({ type: 'cooldowns', data: [] })
+  expect(state.logs.value).toEqual([])
+
+  open()
+  const current = { ...old, message: 'current' }
+  receive({ type: 'log', data: current })
+  receive({ type: 'cooldowns', data: [] })
+  expect(state.logs.value).toEqual([current])
+})
+
 describe('portal tab preferences', () => {
   const tabs = ['logs', 'accounts', 'usage', 'version', 'access'] as const
 

@@ -32,7 +32,10 @@
 ## 核心能力
 
 - **固定通道入口**: 本 fork 的 `UPSTREAM_CHANNELS` 默认保留 Playground 与 Build；`/v1` 固定 Playground，`/build/v1` 固定 Build，不跨通道回退。Build 应用代理是旧通道，上游已停用其生成，返回 `PROXY_GENERATION_DISABLED` 时保留上游原因；免费账户的两个通道共用同一模型的每日请求次数
-- **Build 对话模型**: Build 对话面板可选的模型各提供一个 `<模型>-build`（如 `gemini-3.8-flash-build`，可在设置“运行与通道”中关闭），由 Build 写代码助手连同其系统提示词回复，支持函数调用、工具结果续接与 Google 搜索，用量计入 Build 对话额度（免费请求或 Google AI 订阅额度）；每个账户使用一个 Build 应用，同一段对话在应用中续接，服务重启后照常续接。这类模型的回答风格、格式和身份受助手系统提示词影响；用过 `-build` 模型的账户曾被 Google 成批限制使用 AI Studio
+- **Build 对话模型**: Build 对话面板可选的模型各提供一个 `<模型>-build`（如 `gemini-3.8-flash-build`，可在设置“运行与通道”中关闭），由 Build 写代码助手连同其系统提示词回复
+  - 支持函数调用、工具结果续接与 Google 搜索，用量计入 Build 对话额度（免费请求或 Google AI 订阅额度）
+  - 每个账户使用一个 Build 应用，同一段对话在应用中续接，服务重启后照常续接
+  - ⚠️ 这类模型的每次请求都带有 Build 写代码助手自带的系统提示词注入，回答风格、格式与身份会受其影响；用过 `-build` 模型的账户曾被谷歌批量风控
 - **多账户高并发**: 识别 Free、Pro、Ultra 与 Plus 权益，按实时模型目录在账户间轮询或优先复用
 - **低内存与两种 WAA 后端**: 默认由进程内 SpiderMonkey 生成官方 proof，不常驻浏览器；零热池按需启动，空闲 30 秒后释放 Worker。仍可选择 Camoufox 后端，旧配置 `WAA_BACKEND=go` 仍按 `spidermonkey` 运行
 - **四套 API 协议**: OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Gemini GenerateContent；Responses 支持 `/v1/responses/compact` 与 `compaction`、`compaction_trigger` 输入项的上下文压缩，Anthropic Messages 支持 `context_management` 的工具结果与思考清理和阈值压缩
@@ -57,7 +60,7 @@
 - **Files 与 Transcribe**: 支持文件上传、查询、内容读取、删除和音频转录
 - **Live 与 Robotics**: 通过 WebSocket 支持文本、音频、JPEG、媒体结束、工具调用、恢复和中断；Google Gen AI SDK 的 Live 客户端可直接连接
 - **反指纹检测**: 为每个账户固定 Firefox 指纹与出口，官方 WAA 在 SpiderMonkey 的 Firefox 页面环境或 Camoufox 页面中运行
-- **图形界面启动器**: 通过网页管理账户、服务启停、实时日志、模型、请求、用量统计和配置；可按脱敏的 API key 标识查看用量，按模型或账户查看号池额度。界面提供深色与浅色两种配色，以及简体中文、繁體中文、English、日本語、한국어、Français 与 Deutsch 七种语言
+- **图形界面启动器**: 通过网页管理账户、服务启停、实时日志、模型、请求、用量统计（用过多把 API key 时可按脱敏 key 拆分）、按模型或账户查看的号池额度和配置。界面提供深色与浅色两种配色，以及简体中文、繁體中文、English、日本語、한국어、Français 与 Deutsch 七种语言
 - **桌面版**: Windows、macOS 与 Linux 桌面应用在窗口中显示管理页面；有系统托盘时关闭窗口后继续运行，Linux 桌面环境没有托盘宿主时关闭窗口即退出
 - **在线更新**: 管理端“版本”页读取 `aueron1618/AIStudio2API` 的发行版本，不会更新回上游。桌面版与 Linux、macOS 命令行版可下载、校验并重启；Linux AppImage 原地替换，deb 通过系统管理员认证安装。新版本 1 分钟内没有启动时，浏览器中的管理页面提示重新打开程序与日志位置。源码开发版重新构建，容器随镜像更新
 - **模块化架构**: Go 负责协议、调度、API 与管理端，SpiderMonkey 或 Camoufox 执行 WAA，Camoufox 按需处理浏览器登录
@@ -76,7 +79,7 @@
 - **内存**: 默认进程内 SpiderMonkey、零常驻 Worker；首次请求和大上下文仍需要额外内存。原生 JS 堆不由 Go 的 `GOMEMLIMIT` 直接约束，需观察进程 RSS。配置取舍见 [运行时内存](docs/memory.md)
 - **网络**: 稳定的互联网连接访问 Google AI Studio
 
-前端版本范围以 `web/package.json` 的 `engines.node` 为准，`npm run dev/build/test` 使用本地 Vite+ `vp` runner。原生依赖必须匹配：SpiderMonkey `v158.0.1-aistudio2api.2` 新增 `mz_gzip` / `mz_gzip_bound` 符号，不能沿用 `.1` 静态库；libwebp 仍为 `v1.6.0-aistudio2api.1`。可选浏览器为 [Mag1cFall/camoufox](https://github.com/Mag1cFall/camoufox/releases) 的 `158.0.1-clock.2`，不是应用自身的 fork 发行源。
+前端版本范围以 `web/package.json` 的 `engines.node` 为准，`npm run dev/build/test` 使用本地 Vite+ `vp` runner。原生依赖必须匹配：SpiderMonkey 使用 `v159.0-aistudio2api.3`，libwebp 仍为 `v1.6.0-aistudio2api.1`。可选浏览器为 [Mag1cFall/camoufox](https://github.com/Mag1cFall/camoufox/releases) 的 `159.0-beta.43-stealth.1`，不是应用自身的 fork 发行源。
 
 ## 安装步骤
 
@@ -99,7 +102,7 @@ npm ci
 npm run build
 cd ..
 mkdir spidermonkey
-curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v158.0.1-aistudio2api.2/spidermonkey-v158.0.1-aistudio2api.2-windows-amd64.tar.gz
+curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.3/spidermonkey-v159.0-aistudio2api.3-windows-amd64.tar.gz
 tar -xzf spidermonkey\windows.tar.gz -C spidermonkey
 mkdir libwebp
 curl.exe -L -o libwebp\libwebp.tar.gz https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-windows-amd64.tar.gz
@@ -125,7 +128,7 @@ go build -tags desktop,production -ldflags="-H windowsgui" -o aistudio2api.exe .
 
 ### 方式二：macOS 与 Linux 桌面版
 
-macOS 从 Releases 下载 `darwin-universal.dmg`，打开后把 `AIStudio2API.app` 拖入“应用程序”。应用使用 ad-hoc 签名，首次打开被系统拦截时，在“系统设置 → 隐私与安全性”中点击“仍要打开”，或执行：
+仅在仓库变量 `BUILD_MACOS=true` 时，Release 才包含 macOS 构建。下载 `aistudio2api-<版本>-darwin-universal.dmg`，打开后把 `AIStudio2API.app` 拖入“应用程序”。应用使用 ad-hoc 签名，首次打开被系统拦截时，在“系统设置 → 隐私与安全性”中点击“仍要打开”，或执行：
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/AIStudio2API.app
@@ -174,7 +177,7 @@ cd ..
 arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 platform=$([ "$(uname -s)" = Darwin ] && echo darwin || echo linux)
 mkdir -p spidermonkey
-curl -L https://github.com/Mag1cFall/firefox/releases/download/v158.0.1-aistudio2api.2/spidermonkey-v158.0.1-aistudio2api.2-$platform-$arch.tar.gz | tar -xz -C spidermonkey
+curl -L https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.3/spidermonkey-v159.0-aistudio2api.3-$platform-$arch.tar.gz | tar -xz -C spidermonkey
 mkdir -p libwebp
 curl -L https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-$platform-$arch.tar.gz | tar -xz -C libwebp
 export CGO_ENABLED=1 CGO_CPPFLAGS="-I$PWD/spidermonkey/include -I$PWD/libwebp/include" CGO_LDFLAGS="-L$PWD/spidermonkey/lib -L$PWD/libwebp/lib"
@@ -212,30 +215,30 @@ docker compose up -d
 | 版本 | 滚动标签 | main 提交标签 | 固定版本标签 |
 | --- | --- | --- | --- |
 | 内置浏览器（默认） | `latest` | `main-<6位SHA>` | `vX.Y.Z`、`X.Y.Z` |
-| 无浏览器 | `latest-no-browser` | `main-<6位SHA>-no-browser` | `vX.Y.Z-no-browser`、`X.Y.Z-no-browser` |
+| 精简无浏览器（Alpine） | `slim` | `main-<6位SHA>-slim` | `vX.Y.Z-slim`、`X.Y.Z-slim` |
 
 内置浏览器版在构建时打包对应架构、版本匹配的 Camoufox，以及 Windows 字体、fontconfig、Xvfb 和软件 GL 运行库。构建工具按完整 Windows 指纹字体清单、字体族别名、替换表及语言回退配置筛选字体，保留命中的整份字体文件（含 TTC 全部字重与字形）和共享 emoji，不改写字体内容；移除未被托管 Windows 指纹使用的字体及 Linux/macOS 字体配置。语言包、音频与图形库保持不变，裁剪工具本身不进入最终镜像。CI 在断网只读环境校验保留字体的 SHA256，并限制浏览器目录不超过 800 MiB。路径为 `/opt/camoufox/camoufox-bin`，通过镜像内 `CAMOUFOX_PATH` 指定；浏览器 Cookie 验证、登录及 Camoufox 后端无需运行时再下载，也不会因预装浏览器而常驻浏览器进程。该版本构建需要访问 GitHub Releases。
 
 比较镜像大小时需统一口径：registry 下载层是压缩大小，展开后的镜像文件更大；containerd 镜像存储还可能同时保留压缩层与展开快照，Docker 显示的磁盘占用不等于下载大小。
 
-无浏览器版仅保留应用（含静态链接的 SpiderMonkey 与 libwebp）、系统证书与时区数据，不包含 Camoufox、配套字体或 GTK/Xvfb/GL 依赖，构建时也不下载浏览器。请保持 `WAA_BACKEND=spidermonkey`，通过 Cookie **HTTP 验证**、已有登录态文件或远程添加导入账户。浏览器登录、默认 Cookie 浏览器验证及 `WAA_BACKEND=camoufox` 需要内置浏览器版；无浏览器版没有改变应用的按需下载机制，不应在该版本触发这些浏览器功能。
+精简镜像（`slim`）基于 Alpine 3.21，仅保留应用（含静态链接的 SpiderMonkey 与 libwebp）、系统证书与时区数据，不包含 Camoufox、配套字体或 GTK/Xvfb/GL 依赖，镜像体积显著更小，构建时也不下载浏览器。请保持 `WAA_BACKEND=spidermonkey`，通过 Cookie **HTTP 验证**、已有登录态文件或远程添加导入账户。浏览器登录、默认 Cookie 浏览器验证及 `WAA_BACKEND=camoufox` 需要内置浏览器版；精简镜像没有改变应用的按需下载机制，不应在该版本触发这些浏览器功能。
 
-CI 在本仓库 `main` 与 `v*` tag 推送时，为两种版本分别构建并发布 `ghcr.io/aueron1618/aistudio2api` 的双架构镜像。`main` 推送会更新 `latest` / `latest-no-browser` 并生成对应的 `main-<6位SHA>` 标签；正式版本标签也更新 latest，预发布标签不覆盖 latest。当前工作流不生成裸 `main` 或 `main-no-browser` 标签，latest 不代表仅稳定发行版；需固定版本时使用版本标签或 digest。CI 复用同次构建的 Linux 静态发行程序，不重复编译前端与 Go；每个变体、架构均执行断网只读冒烟，每个变体收齐两个架构 digest 后才发布 manifest。HTML 预览另使用 `2050` 端口。
+CI 在本仓库 `main` 与 `v*` tag 推送时，为两种版本分别构建并发布 `ghcr.io/aueron1618/aistudio2api` 的双架构镜像。`main` 推送会更新 `latest` / `slim` 并生成对应的 `main-<6位SHA>` / `main-<6位SHA>-slim` 标签；正式版本标签也更新 `latest` / `slim`，预发布标签不覆盖。CI 复用同次构建的 Linux 静态发行程序，不重复编译前端与 Go；每个变体、架构均执行断网只读冒烟，每个变体收齐两个架构 digest 后才发布 manifest。HTML 预览另使用 `2050` 端口。
 
-使用无浏览器版时，将已有 Compose 服务的 `image` 和 `build` 字段改为以下内容，其余配置保持不变；`build.target` 确保使用 `--build` 时不会构建成内置浏览器版：
+使用精简镜像时，将已有 Compose 服务的 `image` 和 `build` 字段改为以下内容，其余配置保持不变；`build.target` 确保使用 `--build` 时不会构建成内置浏览器版：
 
 ```yaml
-image: ghcr.io/aueron1618/aistudio2api:latest-no-browser
+image: ghcr.io/aueron1618/aistudio2api:slim
 build:
   context: .
-  target: no-browser
+  target: slim
 ```
 
 从源码分别构建两种版本：
 
 ```bash
-docker build --target browser -t aistudio2api:browser .
-docker build --target no-browser -t aistudio2api:no-browser .
+docker build -t aistudio2api:latest .
+docker build --target slim -t aistudio2api:slim .
 ```
 
 不指定 `--target` 时仍构建内置浏览器版。
@@ -709,7 +712,7 @@ cp .env.example .env
 | `PROXY_API_KEY` | 空 | 公开 API key，多个以逗号分隔；设置页保存后立即生效，无需重启 |
 | `API_KEY_ACCOUNTS` | 空 | 各 key 可用的账户，每项写成 `key:账户\|账户`，未列出的 key 可用全部账户；也可在设置页按 key 勾选账户，保存后立即生效 |
 | `AUTO_START` | `false` | 管理程序启动后自动启动生成服务 |
-| `HIDE_DOCK_ICON` | `false` | macOS 桌面版只在菜单栏显示图标、不显示 Dock 图标，关闭窗口后服务继续运行；在设置页修改立即生效 |
+| `HIDE_DOCK_ICON` | `false` | macOS 桌面版只在菜单栏显示图标、不显示 Dock 图标，关闭窗口后服务继续运行 |
 | `REQUEST_BODY_LOG` | `false` | 保存公开 API 请求与响应正文，各截断到 64 KiB，保留最近 1000 条 |
 | `LOG_FILE` | `true` | 同时把服务日志写入 `runtime/logs/`，单文件 10 MB 轮转 |
 | `LOG_MAX_TOTAL_MB` | `500` | 日志目录总量上限，超出时删除最旧的文件，不小于 20 |

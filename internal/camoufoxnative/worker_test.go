@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/gorilla/websocket"
 )
 
@@ -180,8 +182,8 @@ func newWorkerPageFixture(t *testing.T) *workerPageFixture {
 		client: client, connection: client.connection, ctx: ctx, cancel: cancel,
 		contextID: "main", selected: "main", page: "main-page", options: Options{Model: "fixture", Headless: true},
 		chats: []*chatTab{{contextID: "main", page: "main-page"}}, tabs: map[string]*tabUse{"main": {}},
-		// No process is started, and Close cannot signal the synthetic PID.
-		process: &browserProcess{closed: true, command: &exec.Cmd{Process: &os.Process{Pid: -1}}},
+		// Stub the OS tree stop. The peer controls parent exit independently of command replies.
+		process: &browserProcess{treeStopped: true, done: make(chan struct{}), profile: t.TempDir(), command: &exec.Cmd{Process: &os.Process{Pid: -1}}},
 	}
 	worker.idle = time.AfterFunc(idleMinimizeDelay, worker.minimizeMemory)
 	t.Cleanup(func() {
@@ -190,6 +192,38 @@ func newWorkerPageFixture(t *testing.T) *workerPageFixture {
 		}
 	})
 	return &workerPageFixture{worker: worker, peer: peer, commands: commands, live: map[string]bool{"main": true}, peak: 1, closeFailures: make(map[string]int)}
+}
+
+// Hold a real tab reference until the test lets the background task finish.
+// Reload observes the reset signal, not a particular page initialization command.
+func (fixture *workerPageFixture) holdChatReset(t *testing.T) (*chatTab, func()) {
+	t.Helper()
+	worker := fixture.worker
+	ctx := t.Context()
+	tab, err := worker.acquireChat(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reset, resume := make(chan struct{}), make(chan struct{})
+	worker.mu.Lock()
+	use := worker.tabs[tab.contextID]
+	tab.resetting, use.resetting = reset, reset
+	worker.syncReadyPages()
+	worker.mu.Unlock()
+	worker.pending.Go(func() {
+		select {
+		case <-resume:
+		case <-ctx.Done():
+		}
+		worker.releaseChat(tab, false)
+		worker.mu.Lock()
+		tab.resetting, use.resetting = nil, nil
+		worker.syncReadyPages()
+		close(reset)
+		worker.notifyChats()
+		worker.mu.Unlock()
+	})
+	return tab, func() { close(resume) }
 }
 
 func (fixture *workerPageFixture) reply(t *testing.T, command bidiTestCommand) {
@@ -220,9 +254,6 @@ func (fixture *workerPageFixture) reply(t *testing.T, command bidiTestCommand) {
 		fixture.navigated = append(fixture.navigated, id)
 		if command.Params["url"] == "about:blank" {
 			break
-		}
-		if command.Params["url"] != aiStudioOrigin+"/prompts/new_chat?model=fixture&temporary=true" {
-			t.Fatalf("cold-start URL = %v", command.Params["url"])
 		}
 		var headers []any
 		for _, name := range append([]string{"x-aistudio-visit-id"}, publicHeaderNames...) {
@@ -264,6 +295,9 @@ func (fixture *workerPageFixture) reply(t *testing.T, command bidiTestCommand) {
 			value = map[string]any{"type": "string", "value": "snapshot"}
 		}
 		result = map[string]any{"type": "success", "result": value}
+	case "browser.close":
+		close(fixture.worker.process.done)
+		clear(fixture.live)
 	case "session.end":
 		clear(fixture.live)
 	case "session.subscribe":
@@ -308,6 +342,9 @@ func TestCloseDoesNotRearmIdleMemoryTimer(t *testing.T) {
 		if unboost == nil {
 			t.Fatal("frame boost failed")
 		}
+		late := func() { t.Error("timer fired after shutdown") }
+		worker.settle = time.AfterFunc(time.Minute, late)
+		worker.unboostAfter(late, time.Minute)
 		closed := make(chan error, 1)
 		go func() { closed <- worker.Close() }()
 		unload := requireBiDiTestCommand(t, fixture.commands)
@@ -318,7 +355,7 @@ func TestCloseDoesNotRearmIdleMemoryTimer(t *testing.T) {
 		synctest.Wait()
 		time.Sleep(pageUnloadDelay)
 		end := requireBiDiTestCommand(t, fixture.commands)
-		if end.Method != "session.end" {
+		if end.Method != "browser.close" {
 			t.Fatalf("close command = %+v", end)
 		}
 		fixture.reply(t, end)
@@ -327,8 +364,11 @@ func TestCloseDoesNotRearmIdleMemoryTimer(t *testing.T) {
 		}
 		unboost()
 		unboost()
+		worker.unboostAfter(late, time.Minute)
 		worker.minimizeMemory()
-		if worker.idle != nil || worker.frameBoosts != 0 {
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		if worker.idle != nil || worker.settle != nil || worker.unboostTimers != nil || worker.frameBoosts != 0 {
 			t.Fatal("late frame cleanup rearmed a closed worker's memory timer")
 		}
 	})
@@ -338,21 +378,8 @@ func TestReloadWaitsForAsyncChatResetBeforeBudgetReuse(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fixture := newWorkerPageFixture(t)
 		worker := fixture.worker
-		tab, err := worker.acquireChat(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		ctx, cancel := context.WithCancel(t.Context())
-		body := &protectedResponseBody{ctx: ctx, cancel: cancel, worker: worker, done: true, completed: true,
-			release: func(completed, call bool) { worker.releaseChat(tab, completed && !call) }}
-		if err := body.Close(); err != nil {
-			t.Fatal(err)
-		}
-		// Reset is a real goroutine, blocked in boostFrames before inputMu.
-		reset := requireBiDiTestCommand(t, fixture.commands)
-		if reset.Method != "browsingContext.getTree" {
-			t.Fatalf("reset barrier = %+v", reset)
-		}
+		tab, finishReset := fixture.holdChatReset(t)
+		use := worker.tabs[tab.contextID]
 		reloaded, reused := make(chan error, 1), make(chan error, 1)
 		go func() {
 			err := worker.Reload(t.Context())
@@ -363,11 +390,11 @@ func TestReloadWaitsForAsyncChatResetBeforeBudgetReuse(t *testing.T) {
 			}
 			reused <- err
 		}()
-		fixture.drain(t)
-		if len(reloaded) != 0 || fixture.created != 0 {
+		requireNoBiDiTestCommand(t, fixture.commands)
+		if len(reloaded) != 0 || len(reused) != 0 || fixture.created != 0 || !tab.busy || use.requests != 1 {
 			t.Errorf("Reload reused its budget before reset completed: live=%d peak=%d created=%d", len(fixture.live), fixture.peak, fixture.created)
 		}
-		fixture.reply(t, reset)
+		finishReset()
 		fixture.drain(t)
 		if err := <-reloaded; err != nil {
 			t.Fatal(err)
@@ -376,8 +403,11 @@ func TestReloadWaitsForAsyncChatResetBeforeBudgetReuse(t *testing.T) {
 			t.Fatal(err)
 		}
 		worker.pending.Wait()
-		if fixture.peak > 2 || len(fixture.live) != 2 || len(fixture.navigated) != 1 || fixture.navigated[0] != "main" {
+		if fixture.peak > 2 || fixture.created != 1 || len(fixture.live) != 2 || !fixture.live["main"] || len(fixture.navigated) != 1 || fixture.navigated[0] != "main" {
 			t.Fatalf("reset/reload exceeded maxActive=2 or replaced an idle page: peak=%d live=%v navigated=%v", fixture.peak, fixture.live, fixture.navigated)
+		}
+		if tab.busy || tab.resetting != nil || worker.tabs["main"] != use || use.requests != 0 || use.resetting != nil {
+			t.Fatal("reloading the original page did not release its reset reference")
 		}
 	})
 }
@@ -434,12 +464,8 @@ func TestReloadCancellationKeepsPendingResetOwned(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fixture := newWorkerPageFixture(t)
 		worker := fixture.worker
-		tab, err := worker.acquireChat(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		worker.releaseChat(tab, true)
-		reset := requireBiDiTestCommand(t, fixture.commands)
+		tab, finishReset := fixture.holdChatReset(t)
+		use, reset := worker.tabs[tab.contextID], tab.resetting
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		reloaded := make(chan error, 1)
@@ -455,13 +481,13 @@ func TestReloadCancellationKeepsPendingResetOwned(t *testing.T) {
 		default:
 			t.Fatal("Reload did not cancel its cleanup wait")
 		}
-		if worker.tabs["main"].requests != 1 || tab.resetting == nil || fixture.created != 0 {
+		if worker.tabs["main"] != use || use.requests != 1 || !tab.busy || reset == nil || tab.resetting != reset || use.resetting != reset || fixture.created != 0 {
 			t.Fatal("canceled Reload abandoned its reset or opened another page")
 		}
-		fixture.reply(t, reset)
-		fixture.drain(t)
+		finishReset()
 		worker.pending.Wait()
-		if tab.busy || tab.resetting != nil || worker.tabs["main"].requests != 0 || len(fixture.live) != 1 {
+		requireNoBiDiTestCommand(t, fixture.commands)
+		if tab.busy || tab.resetting != nil || use.resetting != nil || worker.tabs["main"] != use || use.requests != 0 || len(fixture.live) != 1 || !fixture.live["main"] {
 			t.Fatal("reset failed to finish after Reload canceled its wait")
 		}
 	})
@@ -473,7 +499,7 @@ func TestReloadWaitsForRetiredResetClose(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				fixture := newWorkerPageFixture(t)
 				worker := fixture.worker
-				tab, err := worker.acquireChat(t.Context())
+				tab, err := worker.acquireChat(t.Context(), "")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -660,12 +686,15 @@ func TestCloseUnloadsRetiredTabsBeforeSessionEnd(t *testing.T) {
 		requireNoBiDiTestCommand(t, fixture.commands)
 		time.Sleep(pageUnloadDelay)
 		end := requireBiDiTestCommand(t, fixture.commands)
-		if end.Method != "session.end" || !unloaded["main"] || !unloaded["retired"] {
-			t.Fatalf("tracked pages were not unloaded before session end: %+v", end)
+		if end.Method != "browser.close" || !unloaded["main"] || !unloaded["retired"] {
+			t.Fatalf("tracked pages were not unloaded before browser close: %+v", end)
 		}
 		fixture.reply(t, end)
 		if err := <-closed; err != nil || !worker.released || len(worker.tabs) != 0 || worker.idle != nil {
 			t.Fatalf("unload prevented final cleanup: %v", err)
+		}
+		if cmd := <-fixture.commands; cmd.err == nil || !worker.process.cleanShutdown {
+			t.Fatalf("confirmed graceful exit did not close the transport directly: %+v", cmd)
 		}
 	})
 }
@@ -673,20 +702,20 @@ func TestCloseUnloadsRetiredTabsBeforeSessionEnd(t *testing.T) {
 func TestCloseUnloadTimeoutStillReleasesWorker(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fixture := newWorkerPageFixture(t)
+		start := time.Now()
 		closed := make(chan error, 1)
 		go func() { closed <- fixture.worker.Close() }()
 		command := requireBiDiTestCommand(t, fixture.commands)
 		if command.Method != "browsingContext.navigate" {
 			t.Fatalf("unload command = %+v", command)
 		}
-		time.Sleep(4 * time.Second)
-		select {
-		case err := <-closed:
-			if err != nil || !fixture.worker.released || len(fixture.worker.tabs) != 0 {
-				t.Fatalf("timed out unload did not clean up: %v", err)
-			}
-		default:
-			t.Fatal("unload telemetry blocked worker shutdown")
+		<-fixture.worker.client.done
+		close(fixture.worker.process.done)
+		if err := <-closed; err != nil || !fixture.worker.released || len(fixture.worker.tabs) != 0 {
+			t.Fatalf("timed out unload did not clean up: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 6*time.Second || fixture.worker.process.cleanShutdown {
+			t.Fatalf("stalled graceful close exceeded its budget or reported clean exit: %v", elapsed)
 		}
 	})
 }
@@ -697,12 +726,12 @@ func TestRetireCloseJoinsBackgroundBeforeRelease(t *testing.T) {
 		worker := fixture.worker
 		worker.pending.Add(1)
 		worker.Retire()
+		closed := make(chan error, 1)
+		go func() { closed <- worker.Close() }()
 		unload := requireBiDiTestCommand(t, fixture.commands)
 		if unload.Method != "browsingContext.navigate" || unload.Params["url"] != "about:blank" {
 			t.Fatalf("retirement did not unload its owned page: %+v", unload)
 		}
-		closed := make(chan error, 1)
-		go func() { closed <- worker.Close() }()
 		fixture.reply(t, unload)
 		synctest.Wait()
 		time.Sleep(pageUnloadDelay)
@@ -715,6 +744,7 @@ func TestRetireCloseJoinsBackgroundBeforeRelease(t *testing.T) {
 		if len(closed) != 0 || worker.released {
 			t.Error("Close released a retired Worker before background activity ended")
 		}
+		close(worker.process.done)
 		worker.pending.Done()
 		if err := <-closed; err != nil || !worker.released || len(worker.tabs) != 0 {
 			t.Fatalf("retired Close did not finish cleanup: %v", err)
@@ -724,6 +754,109 @@ func TestRetireCloseJoinsBackgroundBeforeRelease(t *testing.T) {
 		}
 		if _, retained := retiringCaches.Load(worker); retained {
 			t.Fatal("successful no-cache retirement retained ownership")
+		}
+	})
+}
+
+func TestCloseFallsBackWhenBrowserCloseDoesNotExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newWorkerPageFixture(t)
+		worker := fixture.worker
+		worker.chats, worker.tabs = nil, nil
+		closed := make(chan error, 1)
+		go func() { closed <- worker.Close() }()
+		cmd := requireBiDiTestCommand(t, fixture.commands)
+		if cmd.Method != "browser.close" {
+			t.Fatalf("graceful close command = %+v", cmd)
+		}
+		// Acknowledge the command but leave the synthetic parent running.
+		writeBiDiTestMessage(t, fixture.peer, map[string]any{"type": "success", "id": cmd.ID, "result": map[string]any{}})
+		requireNoBiDiTestCommand(t, fixture.commands)
+		start := time.Now()
+		end := <-fixture.commands
+		if end.Method != "session.end" || time.Since(start) != 2500*time.Millisecond {
+			t.Fatalf("fallback after %s: %+v", time.Since(start), end)
+		}
+		fixture.reply(t, end)
+		<-worker.client.done
+		close(worker.process.done)
+		if err := <-closed; err != nil || !worker.released || worker.process.cleanShutdown {
+			t.Fatalf("fallback did not finish forced cleanup: %v", err)
+		}
+	})
+}
+
+func TestAbortDisconnectsWithoutSessionShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newWorkerPageFixture(t)
+		worker := fixture.worker
+		closed := make(chan error, 1)
+		go func() { closed <- worker.abort() }()
+		if cmd := <-fixture.commands; cmd.err == nil {
+			t.Fatalf("startup abort sent a shutdown command: %+v", cmd)
+		}
+		close(worker.process.done)
+		if err := <-closed; err != nil || !worker.released || worker.process.cleanShutdown || worker.idle != nil {
+			t.Fatalf("abort did not release the worker: %v", err)
+		}
+	})
+}
+
+func TestRetireRetriesPrivateProfileAfterCacheHandoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		profile, cache := t.TempDir(), t.TempDir()
+		lock := flock.New(filepath.Join(cache, ".lock"))
+		if err := lock.Lock(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = lock.Unlock() })
+		if err := os.Mkdir(filepath.Join(profile, "startupCache"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// RemoveAll rejects a final dot. All accesses still refer to this test's directory.
+		process := &browserProcess{profile: profile + string(os.PathSeparator) + ".", cacheDirectory: cache, done: make(chan struct{})}
+		if err := process.close(time.Second, func(context.Context, *browserProcess) error { return nil }); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("missing parent exit: %v", err)
+		}
+		worker := &Worker{process: process, options: Options{CacheDirectory: cache}, cacheLock: lock}
+		t.Cleanup(func() { retiringCaches.Delete(worker); retiringCaches.Delete(cache) })
+		worker.Retire()
+		synctest.Wait()
+		time.Sleep(browserProcessCloseTimeout)
+		synctest.Wait()
+		retiring.Wait()
+		next := flock.New(lock.Path())
+		t.Cleanup(func() { _ = next.Unlock() })
+		if acquired, err := next.TryLock(); err != nil || acquired || process.terminated() || worker.released {
+			t.Fatalf("cache handed off before the parent was reaped: %t, %v", acquired, err)
+		}
+		close(process.done)
+		if err := WaitRetired(); err == nil || !process.terminated() || process.closed || worker.released {
+			t.Fatalf("profile removal failure was not retryable: %v", err)
+		}
+		if retry, _ := retiringCaches.Load(worker); retry != worker {
+			t.Fatal("private profile retry lost its owner after handoff")
+		}
+		if acquired, err := next.TryLock(); err != nil || !acquired {
+			t.Fatalf("cache held after confirmed termination: %t, %v", acquired, err)
+		}
+		marker := filepath.Join(cache, profileStartupDirectoryName, "new-owner")
+		if err := os.WriteFile(marker, []byte("new"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		successor := &Worker{cacheLock: next, options: Options{CacheDirectory: cache}}
+		retiringCaches.Store(cache, successor)
+		process.profile = profile
+		worker.Retire()
+		retiring.Wait()
+		if owner, _ := retiringCaches.Load(cache); owner != successor || !next.Locked() || !worker.released {
+			t.Fatal("private cleanup changed the new owner's retirement or lock")
+		}
+		if data, err := os.ReadFile(marker); err != nil || string(data) != "new" {
+			t.Fatalf("retry overwrote the successor's cache: %q, %v", data, err)
+		}
+		if _, err := os.Stat(profile); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("retry left its private profile: %v", err)
 		}
 	})
 }

@@ -61,6 +61,7 @@ type accessLogMetadata struct {
 	queueWait       time.Duration
 	proof           ProofTiming
 	attempts        []RequestAttempt
+	upstreamCalls   []UpstreamCall
 	authorized      bool
 	apiKey          string
 }
@@ -138,6 +139,32 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 	} else if status < http.StatusBadRequest && metadata.failureStatus >= http.StatusBadRequest {
 		status = metadata.failureStatus
 	}
+	calls := slices.Clone(metadata.upstreamCalls)
+	// Only an unambiguous final target can inherit the request outcome. A hedge
+	// can start last, even on the same account and channel as the winner.
+	final := -1
+	for i, call := range calls {
+		if len(calls) == 1 || metadata.account != "" && call.Account == metadata.account && call.Channel == metadata.channel {
+			if final >= 0 {
+				final = -1
+				break
+			}
+			final = i
+		}
+	}
+	for i := range calls {
+		if calls[i].State != "" {
+			continue
+		}
+		if status == 499 || i != final {
+			calls[i].State = "cancelled"
+		} else if status >= http.StatusBadRequest || metadata.err != "" {
+			calls[i].State = "failed"
+			calls[i].RateLimited = status == http.StatusTooManyRequests
+		} else {
+			calls[i].State = "completed"
+		}
+	}
 	return AccessLog{
 		Status: status, FirstEvent: metadata.firstEvent, FirstOutput: metadata.firstOutput, TrailingError: metadata.trailingError, QueueWait: metadata.queueWait, Proof: metadata.proof,
 		UpstreamBytes: metadata.upstreamBytes, Usage: metadata.usage, ToolCalls: metadata.toolCalls,
@@ -147,7 +174,7 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 		RequestID: metadata.requestID, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
 		RequestedModel: metadata.requestedModel, ResponseModel: metadata.responseModel,
 		FinishReason: metadata.finishReason, Error: metadata.err, Canceled: metadata.canceled, Generation: metadata.generation,
-		Attempts: slices.Clone(metadata.attempts), Authorized: metadata.authorized, APIKey: metadata.apiKey,
+		Attempts: slices.Clone(metadata.attempts), UpstreamCalls: calls, Authorized: metadata.authorized, APIKey: metadata.apiKey,
 	}
 }
 
@@ -434,12 +461,33 @@ func SetAccessLogGenerationResult(ctx context.Context, usage *aistudio.Usage, to
 	}
 }
 
+// upstreamCallObserver 返回记录本次请求实际发往上游生成调用的观察函数
+func (metadata *accessLogMetadata) upstreamCallObserver() func(account, channel string) func(state string, rateLimited bool) {
+	return func(account, channel string) func(state string, rateLimited bool) {
+		metadata.mu.Lock()
+		index := len(metadata.upstreamCalls)
+		metadata.upstreamCalls = append(metadata.upstreamCalls, UpstreamCall{Account: account, Channel: channel})
+		metadata.mu.Unlock()
+		var once sync.Once
+		return func(state string, rateLimited bool) {
+			once.Do(func() {
+				metadata.mu.Lock()
+				metadata.upstreamCalls[index].State = state
+				metadata.upstreamCalls[index].RateLimited = rateLimited
+				metadata.mu.Unlock()
+			})
+		}
+	}
+}
+
 func requestLoggingMiddleware(admin AdminService, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
-		metadata := &accessLogMetadata{admin: admin, method: r.Method, path: r.URL.Path, requestID: newID("req"), startedAt: started}
+		metadata := &accessLogMetadata{admin: admin, method: r.Method, path: r.URL.Path, requestID: newID("req"), startedAt: started, upstreamCalls: []UpstreamCall{}}
 		writer := &accessLogResponseWriter{ResponseWriter: w, metadata: metadata}
-		request := r.WithContext(context.WithValue(r.Context(), accessLogContextKey{}, metadata))
+		ctx := context.WithValue(r.Context(), accessLogContextKey{}, metadata)
+		ctx = aistudio.ContextWithUpstreamCallObserver(ctx, metadata.upstreamCallObserver())
+		request := r.WithContext(ctx)
 		next.ServeHTTP(writer, request)
 		if admin == nil {
 			return
@@ -646,15 +694,11 @@ func sameOriginMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// apiKeyMiddleware uses one snapshot for admission, account scope, and the masked log label.
-func apiKeyMiddleware(config Config, next http.Handler) http.Handler {
+// authMiddleware 校验公开请求的 API key，单次快照同时处理跨源拦截、密钥校验、准入账户范围快照与 Anthropic 加密密钥派生
+func authMiddleware(keyState func() (string, map[string][]string), next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		configuredKeys := config.APIKey
-		var accounts map[string][]string
-		if config.APIKeys != nil {
-			configuredKeys, accounts = config.APIKeys()
-		}
-		keys := apiKeys(configuredKeys)
+		configured, accounts := keyState()
+		keys := apiKeys(configured)
 		label := ""
 		if len(keys) == 0 {
 			if !publicBrowserOriginAllowed(r) {
@@ -674,7 +718,7 @@ func apiKeyMiddleware(config Config, next http.Handler) http.Handler {
 			}
 			if r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens" {
 				// Derive the cipher from the admitted configuration without retaining the full key list.
-				ctx = context.WithValue(ctx, anthropicCipherContextKey{}, anthropicSearchCipher(configuredKeys))
+				ctx = context.WithValue(ctx, anthropicCipherContextKey{}, anthropicSearchCipher(configured))
 			}
 			r = r.WithContext(ctx)
 		}

@@ -166,7 +166,12 @@ func TestSelfUpdaterReleaseDelivery(t *testing.T) {
 				t.Fatalf("verified download: api=%d asset=%d progress=%+v", metadata.Load(), downloads.Load(), updater.progress)
 			}
 			if target.binary != "" {
-				executable, err := extractExecutable(downloaded, base+target.format, target.binary)
+				opened, _, err := openArchiveExecutable(downloaded, base+target.format, target.binary)
+				if err != nil {
+					t.Fatalf("release archive layout failed: %v", err)
+				}
+				executable, err := io.ReadAll(opened)
+				_ = opened.Close()
 				if err != nil || !bytes.Equal(executable, payload) {
 					t.Fatalf("release archive layout failed: %v", err)
 				}

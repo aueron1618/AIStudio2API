@@ -25,11 +25,11 @@ REQUEST_BODY_LOG=false
 ## 其他保留项
 
 - Camoufox 无头模式限制缓存与资源使用，不通过关闭安全沙箱或禁用 WebGL 来省内存。
-- 浏览器受保护响应按 64 KiB 编码并使用背压；消费后释放缓冲，失败、取消和关闭会清理 XHR 与回调。
+- 原有 XHR 响应路径按 64 KiB 分块并使用背压。页面生成流跟随上游 `v0.3.18`，按到达顺序在内存中排队，不沿用 XHR 的固定窗口，也不写临时文件。客户端读取较慢时，尚未读取的数据可能增加内存占用；已消费的数据会释放，关闭响应会取消等待读取。
 - 账户 DOM、JS 原型和 Cookie 相互隔离，不共享可变页面状态。
 - 大日志折叠时卸载详情；请求正文显式加载，关闭或切换记录时取消未完成的请求并释放原文与格式化副本。
 - 默认不记录请求正文；启用后使用 gzip 压缩存储，但不加密。数据库按上游 schema 自动补列并清理未声明对象，旧 `bodies` 表不再额外迁移；当前 `request_bodies` 正文继续保留。
-- `no-browser` Docker 目标保留 HTTP Cookie 导入与 SpiderMonkey，不包含 Camoufox 的系统依赖；默认 `browser` 目标支持浏览器功能。CI 的 `release-no-browser` / `release-browser` 复用同次构建的静态发行程序，运行时边界相同。
+- 默认 Docker 镜像内置浏览器；`slim` 目标使用 Alpine，不包含浏览器及其系统依赖。CI 的 `release` 与 `release-slim` 目标复用同次构建的静态发行程序。
 - HTTP Cookie 导入只验证并提交认证状态，不为同步新 PageCatalog 启动 WAA 或浏览器；目录由后续显式启动/刷新取得。两个后端页面固定 `temporary=true`，不发送额外 Hello 预热生成。
 
 ## 取舍与测量

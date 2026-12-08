@@ -99,6 +99,7 @@ describe('Access fixed-channel contracts', () => {
       'chat',
       'image',
       'speech',
+      'voice',
       'transcription',
       'music',
       'video',
@@ -215,7 +216,8 @@ describe('Access fixed-channel contracts', () => {
     const step = client.steps(clientInput(aliasModel))[0]!
     if (step.kind !== 'fields') throw new Error('Missing fields')
     expect(
-      step.fields.find((field) => field.label === messages['access.field.newapiModels'])?.value,
+      step.fields.find((field) => field.label.startsWith(messages['access.field.newapiModels']))
+        ?.value,
     ).toBe(`build-only,${alias}`)
     expect(client.noModel).not.toBe(true)
   })
@@ -271,7 +273,7 @@ describe('Access fixed-channel contracts', () => {
       testModel: string
       runTest: () => Promise<void>
       testing: boolean
-      results: { ok: boolean }[]
+      results: { status: string }[]
       baseUrls: { url: string }[]
     }>(AccessPanel, props)
     cleanups.push(instance.unmount)
@@ -295,7 +297,7 @@ describe('Access fixed-channel contracts', () => {
       origin,
     ])
     expect(instance.state.testing).toBe(false)
-    expect(instance.state.results.map((result) => result.ok)).toEqual([true, true])
+    expect(instance.state.results.map((result) => result.status)).toEqual(['ok', 'ok'])
   })
 
   it('keeps Claude tier choices on the same channel as the selected provider', async () => {
@@ -321,8 +323,8 @@ describe('Access fixed-channel contracts', () => {
       keyShown: boolean
       displayKey: string
       key: string
-      steps: ClientStep[]
-      copyValue: (index: number) => string
+      displaySteps: ClientStep[]
+      stepViews: ({ kind: 'code'; code: string; copy: string } | { kind: 'fields' })[]
     }>(AccessPanel, props)
     cleanups.push(unmount)
     state.keyShown = true
@@ -331,8 +333,11 @@ describe('Access fixed-channel contracts', () => {
     await nextTick()
     expect(state.keyShown).toBe(false)
     expect(state.displayKey).not.toContain('fixture-key')
-    expect(JSON.stringify(state.steps)).not.toContain('fixture-key')
-    expect(state.copyValue(0)).toContain('offline\\"fixture-key')
+    expect(JSON.stringify(state.displaySteps)).not.toContain('fixture-key')
+    const first = state.stepViews[0]!
+    if (first.kind !== 'code') throw new Error('Expected code step')
+    expect(first.code).not.toContain('fixture-key')
+    expect(first.copy).toContain('offline\\"fixture-key')
     props.config.active_proxy_api_key = ''
     await nextTick()
     expect(state.key).toBe('aistudio2api')

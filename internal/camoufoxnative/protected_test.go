@@ -365,7 +365,7 @@ func TestProtectedCanceledCloseJoinsStopBeforeNextTurn(t *testing.T) {
 		next := make(chan *chatTab, 1)
 		go func() {
 			closed <- body.Close()
-			acquired, err := worker.acquireChat(t.Context())
+			acquired, err := worker.acquireChat(t.Context(), "")
 			if err != nil {
 				t.Error(err)
 			}

@@ -376,6 +376,53 @@ export const endpointGroups: EndpointGroup[] = [
     ],
   },
   {
+    name: 'Gemini Voices',
+    description: 'access.endpoint.voices',
+    auth: 'gemini',
+    endpoints: [
+      {
+        method: 'POST',
+        path: '/v1beta/voices',
+        summary: 'access.ep.voiceCreate',
+        docs: `${gemini}voices`,
+        body: {
+          store: true,
+          voice: {
+            model: '{model}',
+            type: 'prompted',
+            display_name: 'Warm Narrator',
+            prompted: { input: 'A warm, calm narrator in her 40s with a gentle British accent.' },
+          },
+        },
+      },
+      {
+        method: 'GET',
+        path: '/v1beta/voices',
+        summary: 'access.ep.voiceList',
+        docs: `${gemini}voices`,
+      },
+      {
+        method: 'GET',
+        path: '/v1beta/voices/{id}',
+        summary: 'access.ep.voiceGet',
+        docs: `${gemini}voices`,
+      },
+      {
+        method: 'DELETE',
+        path: '/v1beta/voices/{id}',
+        summary: 'access.ep.voiceDelete',
+        docs: `${gemini}voices`,
+      },
+      {
+        method: 'POST',
+        path: '/v1beta/voices:improvePrompt',
+        summary: 'access.ep.voiceImprove',
+        docs: project,
+        body: { input: 'A warm narrator' },
+      },
+    ],
+  },
+  {
     name: 'Videos',
     description: 'access.endpoint.videos',
     auth: 'openai',
@@ -542,7 +589,16 @@ curl "$UPLOAD_URL" \\
           type: 'setup',
           model: '{model}',
           input_modalities: ['text'],
-          output_modalities: ['text'],
+          output_modalities: ['audio'],
+        },
+      },
+      {
+        method: 'GET',
+        path: '/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent',
+        summary: 'access.ep.liveStandard',
+        docs: `${gemini}live`,
+        socket: {
+          setup: { model: 'models/{model}', generationConfig: { responseModalities: ['AUDIO'] } },
         },
       },
       {

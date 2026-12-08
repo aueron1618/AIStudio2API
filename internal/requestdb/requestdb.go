@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS requests (
  average_tokens_per_second REAL NOT NULL DEFAULT 0,
  proof_ms INTEGER NOT NULL DEFAULT 0, proof_lock_ms INTEGER NOT NULL DEFAULT 0,
  proof_interaction_ms INTEGER NOT NULL DEFAULT 0, proof_refresh_ms INTEGER NOT NULL DEFAULT 0, proof_compute_ms INTEGER NOT NULL DEFAULT 0,
- api_key TEXT NOT NULL DEFAULT '');
+ api_key TEXT NOT NULL DEFAULT '', upstream_calls TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
 CREATE INDEX IF NOT EXISTS requests_model_time ON requests(model, time);
 CREATE INDEX IF NOT EXISTS requests_account_time ON requests(account, time);
@@ -102,6 +102,7 @@ type Row struct {
 	AverageTokensPerSecond float64
 	Error                  string
 	Attempts               []api.RequestAttempt
+	UpstreamCalls          []api.UpstreamCall
 }
 
 // write 是写入协程处理的一条用量或正文
@@ -302,18 +303,26 @@ func (store *Store) write(batch []write) (err error) {
 			if err != nil {
 				return err
 			}
+			upstreamCalls := ""
+			if row.UpstreamCalls != nil {
+				encodedCalls, err := json.Marshal(row.UpstreamCalls)
+				if err != nil {
+					return err
+				}
+				upstreamCalls = string(encodedCalls)
+			}
 			result, err := tx.Exec(`INSERT OR IGNORE INTO requests (
  id, time, protocol, path, model, account, channel, status, state,
  duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, tool_calls, error, attempts,
  cached_tokens, requested_model, response_model, average_tokens_per_second,
- proof_ms, proof_lock_ms, proof_interaction_ms, proof_refresh_ms, proof_compute_ms, api_key)
- VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+ proof_ms, proof_lock_ms, proof_interaction_ms, proof_refresh_ms, proof_compute_ms, api_key, upstream_calls)
+ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 				row.ID, row.Time.UnixMilli(), row.Protocol, row.Path, row.Model, row.Account, row.Channel, row.Status, row.State,
 				row.Duration.Milliseconds(), row.FirstEvent.Milliseconds(), row.Queue.Milliseconds(),
 				row.InputTokens, row.ReasoningTokens, row.ReplyTokens, row.TotalTokens, row.ToolCalls, row.Error, string(encoded),
 				row.CachedTokens, row.RequestedModel, row.ResponseModel, row.AverageTokensPerSecond,
 				row.Proof.Total.Milliseconds(), row.Proof.Lock.Milliseconds(), row.Proof.Interaction.Milliseconds(),
-				row.Proof.Refresh.Milliseconds(), row.Proof.Compute.Milliseconds(), row.APIKey)
+				row.Proof.Refresh.Milliseconds(), row.Proof.Compute.Milliseconds(), row.APIKey, upstreamCalls)
 			if err != nil {
 				return err
 			}
@@ -504,8 +513,11 @@ func (store *Store) RequestBody(ctx context.Context, id string) (api.RequestBody
 	return body, nil
 }
 
-// gzipWriters 复用正文的 gzip 压缩器
-var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(nil) }}
+// gzipWriters 复用正文的无状态 gzip 压缩器，避免每个池化写入器常驻 740 KiB 滑动窗口
+var gzipWriters = sync.Pool{New: func() any {
+	writer, _ := gzip.NewWriterLevel(nil, gzip.StatelessCompression)
+	return writer
+}}
 
 // compress 以 gzip 压缩一段正文
 func compress(text string) ([]byte, error) {

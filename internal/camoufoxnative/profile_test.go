@@ -172,7 +172,7 @@ func TestWindowsFontconfigGroupedFonts(t *testing.T) {
 			if strings.Contains(content, `<const>hintfull</const>`) || !strings.Contains(content, `<const>hintslight</const>`) || !strings.Contains(content, `<family>fantasy</family><prefer><family>Arial</family>`) {
 				t.Fatal("Windows rendering preferences or fantasy alias were lost")
 			}
-			for alias, substitute := range windowsFontData.Substitutes {
+			for alias, substitute := range windowsFontData().Substitutes {
 				if !strings.Contains(content, "<string>"+alias+"</string>") || !strings.Contains(content, "<string>"+substitute+"</string>") {
 					t.Fatalf("missing Windows font substitution: %s -> %s", alias, substitute)
 				}

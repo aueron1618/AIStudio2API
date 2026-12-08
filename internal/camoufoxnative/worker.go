@@ -90,14 +90,34 @@ type Worker struct {
 	inputMu sync.Mutex
 	// inputWaiters 是正在等待 inputMu 的前台操作数
 	inputWaiters atomic.Int32
-	// frameMu 保护 frameBoosts、idle 与刷新帧率的切换
+	// frameMu 保护 frameBoosts、frameClosed、unboostTimers、idle 与刷新帧率的切换
 	frameMu sync.Mutex
 	// frameBoosts 是进行中的界面操作数，大于 0 时页面以 interactiveFrameRate 刷新
 	frameBoosts int
+	// frameClosed 表示 Worker 已开始关闭，不再发送帧率或内存回收命令
+	frameClosed bool
+	// unboostTimers 保存响应结束后尚未到期的延迟降帧定时器，由 frameMu 保护
+	unboostTimers map[*time.Timer]struct{}
 	// idle 在最后一次界面操作 idleMinimizeDelay 后发出 memory-pressure，由 frameMu 保护
 	idle *time.Timer
 	// settle 在 Worker 就绪 readyMinimizeDelay 后发出一次 memory-pressure
 	settle *time.Timer
+	// chromeCtxID 缓存浏览器主窗口界面层的 BiDi context ID，由 mu 保护
+	chromeCtxID string
+	// chromeSubscribed 表示已为浏览器主窗口订阅 script.message，由 mu 保护
+	chromeSubscribed bool
+	// chromeBridgeReady 表示浏览器主窗口常驻流式响应桥已安装，由 mu 保护
+	chromeBridgeReady bool
+	// chromeBridgeChID 是常驻主窗口流式响应桥使用的 script.message 通道 ID，由 mu 保护
+	chromeBridgeChID string
+	// bridgeInitMu 串行化主窗口常驻流式响应桥的首次安装
+	bridgeInitMu sync.Mutex
+	// bridgeMu 保护 bridgeStreams 与 bridgeCancel
+	bridgeMu sync.Mutex
+	// bridgeStreams 按 streamID 分发主窗口流式响应桥推送的响应头、正文块与结束标记
+	bridgeStreams map[string]*bidiChannel
+	// bridgeCancel 结束主窗口流式响应桥的分发协程
+	bridgeCancel context.CancelFunc
 }
 
 // tabUse 是一个标签页中进行中的受保护请求数，retired 表示该标签页已被重新载入的页面替换
@@ -146,6 +166,7 @@ func Start(ctx context.Context, options Options) (*Worker, error) {
 		return nil, err
 	}
 	options.CacheDirectory = cacheDirectory
+	options.deferProfileState = pending
 	worker := &Worker{cacheLock: cacheLock, options: options, tabs: make(map[string]*tabUse), rhythm: account}
 	worker.ctx, worker.cancel = context.WithCancel(context.Background())
 	failed := true
@@ -180,6 +201,9 @@ func Start(ctx context.Context, options Options) (*Worker, error) {
 		}
 		worker.idle = time.AfterFunc(idleMinimizeDelay, worker.minimizeMemory)
 		worker.settle = time.AfterFunc(readyMinimizeDelay, worker.minimizeMemory)
+	}
+	if len(worker.chats) > 0 {
+		worker.scheduleIdlePrepare(worker.chats[0])
 	}
 	failed = false
 	return worker, nil
@@ -300,11 +324,14 @@ const idleMinimizeDelay = 5 * time.Minute
 // readyMinimizeDelay 为无头 Worker 就绪后发出一次 memory-pressure 的延迟，回收浏览器启动与首次载入留下的渲染目标与 GC 垃圾
 const readyMinimizeDelay = 2 * time.Second
 
+// responseUnboostDelay 为流式响应结束后保持高刷新帧率的宽限时长，覆盖伴随 CountTokens、HaTS 与页面后台动画帧
+var responseUnboostDelay = 3 * time.Second
+
 // minimizeMemory 在没有进行中的界面操作时发出 memory-pressure heap-minimize，各进程回收 GC 堆与软件 WebRender 的渲染缓存
 func (worker *Worker) minimizeMemory() {
 	worker.frameMu.Lock()
 	defer worker.frameMu.Unlock()
-	if worker.frameBoosts > 0 || worker.idle == nil {
+	if worker.frameBoosts > 0 || worker.frameClosed {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -321,6 +348,9 @@ func (worker *Worker) boostFrames(ctx context.Context) (func(), error) {
 	}
 	worker.frameMu.Lock()
 	defer worker.frameMu.Unlock()
+	if worker.frameClosed {
+		return func() {}, nil
+	}
 	if worker.frameBoosts == 0 {
 		if _, err := worker.chromeEvaluate(ctx, "Services.prefs.setIntPref('gfx.display.frame-rate-divisor', 1); gBrowser.selectedBrowser.renderLayers = true"); err != nil {
 			return nil, fmt.Errorf("提高 Camoufox 刷新帧率: %w", err)
@@ -335,8 +365,11 @@ func (worker *Worker) boostFrames(ctx context.Context) (func(), error) {
 		once.Do(func() {
 			worker.frameMu.Lock()
 			defer worker.frameMu.Unlock()
+			if worker.frameClosed {
+				return
+			}
 			worker.frameBoosts--
-			if worker.frameBoosts > 0 || worker.idle == nil {
+			if worker.frameBoosts > 0 {
 				return
 			}
 			restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -351,23 +384,129 @@ func (worker *Worker) boostFrames(ctx context.Context) (func(), error) {
 	}, nil
 }
 
+// unboostAfter 在 delay 后释放一次帧率提升；Worker 关闭前已排队的定时器被取消
+func (worker *Worker) unboostAfter(unboost func(), delay time.Duration) {
+	if delay <= 0 {
+		unboost()
+		return
+	}
+	worker.frameMu.Lock()
+	if worker.frameClosed {
+		worker.frameMu.Unlock()
+		return
+	}
+	if worker.unboostTimers == nil {
+		worker.unboostTimers = make(map[*time.Timer]struct{})
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		worker.frameMu.Lock()
+		delete(worker.unboostTimers, timer)
+		closed := worker.frameClosed
+		worker.frameMu.Unlock()
+		if !closed {
+			unboost()
+		}
+	})
+	worker.unboostTimers[timer] = struct{}{}
+	worker.frameMu.Unlock()
+}
+
+// stopFrameTimers 停止全部空闲回收与延迟降帧定时器，并阻止关闭后继续发送帧率恢复命令
+func (worker *Worker) stopFrameTimers() {
+	worker.frameMu.Lock()
+	worker.frameClosed = true
+	worker.frameBoosts = 0
+	if worker.idle != nil {
+		worker.idle.Stop()
+		worker.idle = nil
+	}
+	if worker.settle != nil {
+		worker.settle.Stop()
+		worker.settle = nil
+	}
+	for timer := range worker.unboostTimers {
+		timer.Stop()
+	}
+	worker.unboostTimers = nil
+	worker.frameMu.Unlock()
+}
+
 // browserWindowURL 是浏览器主窗口界面层文档的地址
 const browserWindowURL = "chrome://browser/content/browser.xhtml"
 
-// chromeEvaluate 在浏览器主窗口的界面层执行表达式
-func (worker *Worker) chromeEvaluate(ctx context.Context, expression string) (map[string]any, error) {
+// chromeContext 返回浏览器主窗口界面层的 BiDi context ID，首次查询后缓存在 Worker 上
+func (worker *Worker) chromeContext(ctx context.Context) (string, error) {
+	worker.mu.Lock()
+	cached := worker.chromeCtxID
+	worker.mu.Unlock()
+	if cached != "" {
+		return cached, nil
+	}
 	tree, err := worker.client.command(ctx, "browsingContext.getTree", map[string]any{"maxDepth": 0, "moz:scope": "chrome"})
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	contexts, _ := tree["contexts"].([]any)
 	for _, item := range contexts {
 		window, _ := item.(map[string]any)
 		if window["url"] == browserWindowURL {
-			return worker.client.evaluate(ctx, window["context"].(string), expression)
+			id, _ := window["context"].(string)
+			if id != "" {
+				worker.mu.Lock()
+				worker.chromeCtxID = id
+				worker.mu.Unlock()
+				return id, nil
+			}
 		}
 	}
-	return nil, errors.New("Camoufox BiDi 没有浏览器主窗口")
+	return "", errors.New("Camoufox BiDi 没有浏览器主窗口")
+}
+
+// chromeEvaluate 在浏览器主窗口的界面层执行表达式
+func (worker *Worker) chromeEvaluate(ctx context.Context, expression string) (map[string]any, error) {
+	contextID, err := worker.chromeContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return worker.client.evaluate(ctx, contextID, expression)
+}
+
+// ensureChromeChannel 预先缓存浏览器主窗口 context 并订阅 script.message，避免在请求热路径触发跨进程会话订阅等待
+func (worker *Worker) ensureChromeChannel(ctx context.Context) (string, error) {
+	contextID, err := worker.chromeContext(ctx)
+	if err != nil {
+		return "", err
+	}
+	worker.mu.Lock()
+	subscribed := worker.chromeSubscribed
+	worker.mu.Unlock()
+	if !subscribed {
+		// 优先仅为浏览器主窗口订阅 script.message，若引擎限制 contexts 为内容页则退回全局订阅（BiDi 规范保证去重）
+		if _, err := worker.client.command(ctx, "session.subscribe", map[string]any{
+			"events":   []string{"script.message"},
+			"contexts": []string{contextID},
+		}); err != nil {
+			if _, globalErr := worker.client.command(ctx, "session.subscribe", map[string]any{
+				"events": []string{"script.message"},
+			}); globalErr != nil {
+				return "", fmt.Errorf("订阅主窗口 script.message: %w", globalErr)
+			}
+		}
+		worker.mu.Lock()
+		worker.chromeSubscribed = true
+		worker.mu.Unlock()
+	}
+	return contextID, nil
+}
+
+// chromeCallFunction 在浏览器主窗口的界面层调用函数声明，支持传入 bidiChannelArgument 接收流式消息
+func (worker *Worker) chromeCallFunction(ctx context.Context, declaration string, arguments ...any) (map[string]any, error) {
+	contextID, err := worker.ensureChromeChannel(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return worker.client.callFunction(ctx, contextID, declaration, arguments...)
 }
 
 // selectTabExpression 选中 WebDriver BiDi context 为 %q 的标签页
@@ -471,12 +610,18 @@ func (worker *Worker) openTab(ctx context.Context) (string, error) {
 
 // closeBrowser 关闭未完成启动的 Camoufox，保留账户缓存锁
 func (worker *Worker) closeBrowser() error {
+	worker.stopChromeStreamBridge()
 	if worker.connection != nil {
-		worker.client.close()
+		if worker.client != nil {
+			worker.client.close()
+		} else {
+			_ = worker.connection.Close()
+		}
 	}
 	err := worker.process.Close()
 	if err == nil {
 		worker.connection, worker.client, worker.process = nil, nil, nil
+		worker.chromeCtxID, worker.chromeSubscribed, worker.chromeBridgeReady, worker.chromeBridgeChID = "", false, false, ""
 	}
 	return err
 }
@@ -642,6 +787,15 @@ func (worker *Worker) switchTab(contextID string, loaded loadedPage) error {
 		return errors.New("Camoufox runtime 已关闭")
 	}
 	previous := worker.contextID
+	for _, tab := range worker.chats {
+		stopIdlePrepare(tab)
+		if cleanup := takeTabCountIntercept(tab); cleanup != nil {
+			go cleanup()
+		}
+		if cleanup := takeTabGenIntercept(tab); cleanup != nil {
+			go cleanup()
+		}
+	}
 	var extra []*chatTab
 	if len(worker.chats) > 1 {
 		extra = worker.chats[1:]
@@ -649,7 +803,7 @@ func (worker *Worker) switchTab(contextID string, loaded loadedPage) error {
 	worker.reloads++
 	worker.contextID, worker.page, worker.state, worker.pageCatalog = contextID, loaded.page, loaded.state, loaded.catalog
 	worker.driveToken, worker.driveTokenAt, worker.driveDenied = loaded.driveToken, loaded.driveTokenAt, loaded.driveDenied
-	worker.chats = []*chatTab{{contextID: contextID, page: loaded.page}}
+	worker.chats = []*chatTab{{contextID: contextID, page: loaded.page, model: fullModelName(worker.options.Model)}}
 	worker.syncReadyPages()
 	if previous != contextID || worker.selected == "" {
 		worker.selected = contextID
@@ -832,7 +986,7 @@ func (worker *Worker) Close() error {
 	return worker.close(true)
 }
 
-func (worker *Worker) close(graceful bool) error {
+func (worker *Worker) close(unload bool) error {
 	if worker == nil {
 		return nil
 	}
@@ -858,6 +1012,24 @@ func (worker *Worker) close(graceful bool) error {
 		worker.mu.Unlock()
 	}()
 	worker.closed = true
+	contexts := make([]string, 0, len(worker.chats)+len(worker.tabs))
+	seen := make(map[string]struct{}, len(worker.chats)+len(worker.tabs))
+	for _, tab := range worker.chats {
+		stopIdlePrepare(tab)
+		if cleanup := takeTabCountIntercept(tab); cleanup != nil {
+			go cleanup()
+		}
+		if cleanup := takeTabGenIntercept(tab); cleanup != nil {
+			go cleanup()
+		}
+		contexts = append(contexts, tab.contextID)
+		seen[tab.contextID] = struct{}{}
+	}
+	for contextID := range worker.tabs {
+		if _, ok := seen[contextID]; !ok {
+			contexts = append(contexts, contextID)
+		}
+	}
 	worker.syncReadyPages()
 	if worker.cancel != nil {
 		worker.cancel()
@@ -865,31 +1037,43 @@ func (worker *Worker) close(graceful bool) error {
 	worker.notifyChats()
 	client := worker.client
 	connection := worker.connection
+	worker.connection = nil // A retry only owns the remaining OS resources.
 	process := worker.process
-	contexts := make([]string, 0, len(worker.tabs))
-	for contextID := range worker.tabs {
-		contexts = append(contexts, contextID)
-	}
+	graceful := unload && !worker.retiring
 	worker.mu.Unlock()
-	worker.frameMu.Lock()
-	if worker.idle != nil {
-		worker.idle.Stop()
-		worker.idle = nil
-	}
-	if worker.settle != nil {
-		worker.settle.Stop()
-		worker.settle = nil
-	}
-	worker.frameMu.Unlock()
-	if graceful && client != nil && connection != nil {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	worker.stopFrameTimers()
+	worker.stopChromeStreamBridge()
+	exitedCleanly := false
+	if unload && client != nil && connection != nil {
+		limit := 3 * time.Second
+		if graceful {
+			limit = 6 * time.Second
+		}
+		closeCtx, cancel := context.WithTimeout(context.Background(), limit)
+		if graceful && worker.options.CacheDirectory != "" && len(contexts) > 0 {
+			worker.captureLocalStorage(closeCtx, contexts[0])
+		}
 		for _, contextID := range contexts {
 			_, _ = client.command(closeCtx, "browsingContext.navigate", map[string]any{"context": contextID, "url": "about:blank", "wait": "complete"})
 		}
 		if len(contexts) > 0 {
 			_ = waitContext(closeCtx, pageUnloadDelay)
 		}
-		_, _ = client.command(closeCtx, "session.end", map[string]any{})
+		// A session without an owned process can only be ended, not shut down as a browser.
+		if graceful && process != nil {
+			// 通过 BiDi browser.close 正常关闭浏览器，促使 Firefox 落盘 SiteSecurityServiceState.bin 与 SQLite 站点存储
+			graceCtx, cancelGrace := context.WithTimeout(closeCtx, 2500*time.Millisecond)
+			_, _ = client.command(graceCtx, "browser.close", map[string]any{})
+			select {
+			case <-process.done:
+				exitedCleanly = true
+			case <-graceCtx.Done():
+			}
+			cancelGrace()
+		}
+		if !exitedCleanly {
+			_, _ = client.command(closeCtx, "session.end", map[string]any{})
+		}
 		cancel()
 	}
 	if connection != nil {
@@ -900,27 +1084,41 @@ func (worker *Worker) close(graceful bool) error {
 		}
 	}
 	worker.pending.Wait()
-	if err := process.Close(); err != nil {
-		return err
+	if exitedCleanly {
+		process.markCleanShutdown()
 	}
-	if err := releaseAccountCache(worker.cacheLock); err != nil {
-		return err
-	}
+	closeErr := process.Close()
 	worker.mu.Lock()
+	defer worker.mu.Unlock()
+	if process.terminated() {
+		cacheErr := releaseAccountCache(worker.cacheLock)
+		closeErr = errors.Join(closeErr, cacheErr)
+		if cacheErr == nil {
+			worker.cacheLock = nil
+			retiringCaches.CompareAndDelete(worker.options.CacheDirectory, worker)
+		}
+	}
+	if closeErr != nil {
+		retiringCaches.Store(worker.retirementKey(), worker)
+		return closeErr
+	}
 	worker.released = true
 	worker.page, worker.pageCatalog = "", PageCatalog{}
 	worker.chats = nil
 	clear(worker.tabs)
-	worker.mu.Unlock()
-	var key any = worker
-	if worker.options.CacheDirectory != "" {
-		key = worker.options.CacheDirectory
-	}
-	retiringCaches.CompareAndDelete(key, worker)
+	retiringCaches.Delete(worker)
 	return nil
 }
 
 var retiring sync.WaitGroup
+
+// After cache handoff only the worker, not the shared directory, identifies a retry.
+func (worker *Worker) retirementKey() any {
+	if worker.options.CacheDirectory != "" && worker.cacheLock != nil && worker.cacheLock.Locked() {
+		return worker.options.CacheDirectory
+	}
+	return worker
+}
 
 // Retire 在后台退出服务并关闭 Worker；后续 Close 仍等待完整收尾，失败时保留缓存所有权供重试。
 func (worker *Worker) Retire() {
@@ -933,16 +1131,21 @@ func (worker *Worker) Retire() {
 		return
 	}
 	worker.retiring, worker.closed = true, true
+	for _, tab := range worker.chats {
+		stopIdlePrepare(tab)
+		if cleanup := takeTabCountIntercept(tab); cleanup != nil {
+			go cleanup()
+		}
+		if cleanup := takeTabGenIntercept(tab); cleanup != nil {
+			go cleanup()
+		}
+	}
 	worker.syncReadyPages()
 	if worker.cancel != nil {
 		worker.cancel()
 	}
 	worker.notifyChats()
-	var key any = worker
-	if directory := worker.options.CacheDirectory; directory != "" {
-		key = directory
-	}
-	retiringCaches.Store(key, worker)
+	retiringCaches.Store(worker.retirementKey(), worker)
 	retiring.Add(1)
 	worker.mu.Unlock()
 	go func() {
@@ -956,7 +1159,7 @@ func (worker *Worker) Retire() {
 	}()
 }
 
-// WaitRetired 等后台收尾结束，重试失败且仍占用缓存的 Worker，并返回未完成的关闭错误。
+// WaitRetired 等后台收尾结束，重试未完成的进程树与临时目录清理。
 func WaitRetired() error {
 	retiring.Wait()
 	var err error
@@ -979,6 +1182,31 @@ func (worker *Worker) operationContext(ctx context.Context) (context.Context, co
 		cancel()
 	}
 	return ctx, func() { stop(); cancel() }
+}
+
+// captureLocalStorage 在退出导航离开前采集当前页面的运行期 localStorage 并并入账户持久状态快照
+func (worker *Worker) captureLocalStorage(ctx context.Context, contextID string) {
+	readCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	raw, err := worker.client.evaluateString(readCtx, contextID, `(() => {
+  if (!location.origin || !location.origin.startsWith('http')) return '';
+  const items = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const name = localStorage.key(i);
+    if (name !== null) items.push({name, value: localStorage.getItem(name) ?? ''});
+  }
+  return items.length ? JSON.stringify({origin: location.origin, localStorage: items}) : '';
+})()`)
+	if err != nil || raw == "" {
+		return
+	}
+	var current storageOrigin
+	if json.Unmarshal([]byte(raw), &current) != nil || current.Origin == "" || len(current.LocalStorage) == 0 {
+		return
+	}
+	existing := loadAccountLocalStorage(worker.options.CacheDirectory)
+	merged := mergeStorageOrigins(existing, []storageOrigin{current})
+	saveAccountLocalStorage(worker.options.CacheDirectory, merged)
 }
 
 // parallel 同时执行各函数并合并它们的错误
@@ -1018,8 +1246,12 @@ func (worker *Worker) bootstrap(ctx context.Context, options Options, storage st
 	}
 	worker.contextID = contextID
 	worker.tabs[contextID] = &tabUse{}
+	origins := storage.Origins
+	if options.deferProfileState && options.CacheDirectory != "" {
+		origins = mergeStorageOrigins(loadAccountLocalStorage(options.CacheDirectory), origins)
+	}
 	if err := parallel(
-		func() error { return client.installLocalStorage(ctx, contextID, storage.Origins) },
+		func() error { return client.installLocalStorage(ctx, contextID, origins) },
 		func() error { return worker.restoreCookies(ctx, storage.Cookies) },
 	); err != nil {
 		return err
@@ -1030,7 +1262,7 @@ func (worker *Worker) bootstrap(ctx context.Context, options Options, storage st
 	}
 	worker.page, worker.state, worker.pageCatalog = loaded.page, loaded.state, loaded.catalog
 	worker.driveToken, worker.driveTokenAt, worker.driveDenied = loaded.driveToken, loaded.driveTokenAt, loaded.driveDenied
-	worker.chats, worker.selected = []*chatTab{{contextID: contextID, page: loaded.page}}, contextID
+	worker.chats, worker.selected = []*chatTab{{contextID: contextID, page: loaded.page, model: fullModelName(options.Model)}}, contextID
 	worker.syncReadyPages()
 	return nil
 }

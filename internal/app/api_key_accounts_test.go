@@ -43,7 +43,7 @@ func TestAPIKeyAccountsLiveSaveUpdatesAuthentication(t *testing.T) {
 		activeManagement: cfg, current: configTestGeneration(t, t.Context(), path, cfg), logs: &logOutput{},
 	}
 	manager.settings.Store(requestSettingsOf(cfg))
-	handler := api.NewHandler(nil, api.Config{APIKey: cfg.ProxyAPIKey, APIKeys: manager.apiKeys})
+	handler := api.NewHandler(nil, api.Config{APIKey: cfg.ProxyAPIKey, APIKeyState: manager.currentAPIKeyState})
 	check := func(key, origin string, want int) {
 		t.Helper()
 		request := httptest.NewRequest(http.MethodGet, "/v1/unknown", nil)

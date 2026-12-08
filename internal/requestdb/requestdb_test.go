@@ -97,11 +97,15 @@ func TestAccountUsageSeedFromReopenedLedger(t *testing.T) {
 	start := now.Add(-30 * time.Hour).Truncate(time.Hour).Add(17 * time.Minute)
 	for _, row := range []Row{
 		{ID: "old", Account: "a", Model: "models/m", Channel: "build", Time: start.Add(-time.Millisecond)},
-		{ID: "boundary", Account: "a", Model: "models/m", Channel: "build", Time: start},
+		{ID: "boundary", Account: "a", Model: "models/m", Channel: "build", Time: start, TotalTokens: 17, UpstreamCalls: []api.UpstreamCall{
+			{Account: "a", Channel: "playground", State: "failed", RateLimited: true}, {Account: "a", Channel: "build", State: "completed"},
+		}},
 		{ID: "latest", Account: "a", Model: "models/m", Channel: "build", Time: now, State: "completed"},
 		{ID: "latest", Account: "a", Model: "models/m", Channel: "build", Time: now, State: "completed"},
 		{ID: "other-channel", Account: "a", Model: "m", Channel: "playground", Time: start.Add(time.Hour)},
 		{ID: "other-account", Account: "b", Model: "n", Channel: "build", Time: start.Add(2 * time.Hour), State: "failed"},
+		{ID: "unsent", Account: "b", Model: "n", Channel: "build", Time: start, UpstreamCalls: []api.UpstreamCall{}},
+		{ID: "count", Account: "b", Model: "n", Channel: "build", Time: start, Path: "/v1/messages/count_tokens"},
 		{ID: "unassigned", Model: "n", Channel: "build", Time: now},
 	} {
 		store.Record(row)
@@ -123,8 +127,13 @@ func TestAccountUsageSeedFromReopenedLedger(t *testing.T) {
 		{Account: "a", Model: "m", Channel: "playground", LastUsed: start.Add(time.Hour)},
 		{Account: "b", Model: "n", Channel: "build", LastUsed: start.Add(2 * time.Hour)},
 	}
-	if !seed.QuotaDayStart.Equal(start) || !maps.Equal(seed.QuotaDayRequests, map[string]int64{"a": 3, "b": 1}) || len(seed.Entries) != len(want) {
+	if !seed.QuotaDayStart.Equal(start) || !maps.Equal(seed.QuotaDayRequests, map[string]int64{"a": 4, "b": 1}) || len(seed.Entries) != len(want) {
 		t.Fatalf("unexpected seed: %+v", seed)
+	}
+	pairs, err := store.UsagePairs(t.Context(), api.UsageQuery{From: start, To: now.Add(time.Millisecond), Attempts: true,
+		Filters: api.UsageFilters{"model": {"models/m"}, "channel": {"playground"}}})
+	if err != nil || len(pairs) != 1 || pairs[0].Requests != 1 || pairs[0].Failed != 1 || pairs[0].RateLimited != 1 || pairs[0].TotalTokens != 0 {
+		t.Fatalf("observed failed call or final-account token attribution lost: %+v, %v", pairs, err)
 	}
 	for _, entry := range want {
 		if !slices.Contains(seed.Entries, entry) {
@@ -162,7 +171,7 @@ func TestLedgerModelFieldsMigration(t *testing.T) {
 		cached        bool
 	}{
 		{"legacy", "", false}, {"requested_only", "requested_model", false}, {"response_only", "response_model", false},
-		{"fork", "requested_model,response_model", true}, {"base", "", true}, {"upstream", "api_key", true},
+		{"fork", "requested_model,response_model", true}, {"base", "", true}, {"upstream", "api_key,upstream_calls", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "requests.db")
@@ -212,16 +221,21 @@ func TestLedgerModelFieldsMigration(t *testing.T) {
 				t.Fatal(err)
 			}
 			var oldKey, oldRequested, oldResponse string
+			oldRate, oldCallCount := 400.0, int64(1)
 			switch tc.name {
 			case "upstream":
 				oldKey = "\u2022\u2022\u2022\u2022prev"
+				oldCallCount = 2
 				if _, err := db.Exec(`ALTER TABLE requests ADD COLUMN reply_tool INTEGER NOT NULL DEFAULT 0;
- UPDATE requests SET api_key = ?, reply_tool = 1`, oldKey); err != nil {
+ UPDATE requests SET api_key = ?, reply_tool = 1, upstream_calls = ?`, oldKey,
+					`[{"account":"account","channel":"build","state":"failed","rate_limited":true},{"account":"account","channel":"build","state":"completed"}]`); err != nil {
 					t.Fatal(err)
 				}
 			case "fork":
 				oldRequested, oldResponse = "old-alias", "old-response"
-				if _, err := db.Exec(`UPDATE requests SET requested_model = ?, response_model = ?`, oldRequested, oldResponse); err != nil {
+				oldRate = 399.125
+				if _, err := db.Exec(`ALTER TABLE requests ADD COLUMN average_tokens_per_second REAL NOT NULL DEFAULT 0;
+ UPDATE requests SET requested_model = ?, response_model = ?, average_tokens_per_second = ?`, oldRequested, oldResponse, oldRate); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -245,7 +259,7 @@ func TestLedgerModelFieldsMigration(t *testing.T) {
 				RequestedModel: "requested-alias", ResponseModel: "response-json-model", InputTokens: 5, CachedTokens: 3,
 				Proof: api.ProofTiming{Total: 15 * time.Millisecond, Lock: time.Millisecond, Interaction: 2 * time.Millisecond,
 					Refresh: 4 * time.Millisecond, Compute: 8 * time.Millisecond},
-				Duration: latency, ReplyTokens: 15, ReasoningTokens: 5, TotalTokens: 20, AverageTokensPerSecond: average})
+				Duration: latency, ReplyTokens: 15, ReasoningTokens: 5, TotalTokens: 20, AverageTokensPerSecond: average, UpstreamCalls: []api.UpstreamCall{}})
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -270,11 +284,15 @@ func TestLedgerModelFieldsMigration(t *testing.T) {
 			if record := page.Items[1]; record.ID != "old" || record.Model != model || record.RequestedModel != oldRequested || record.ResponseModel != oldResponse || record.APIKey != oldKey || record.CachedTokens != 0 {
 				t.Fatalf("old record=%+v", record)
 			}
-			if record := page.Items[1]; record.AverageTokensPerSecond != 400 {
-				t.Fatalf("legacy average did not use the existing log calculation: %+v", record)
+			if record := page.Items[1]; record.AverageTokensPerSecond != oldRate {
+				t.Fatalf("migrated output rate=%v, want %v", record.AverageTokensPerSecond, oldRate)
 			}
 			if record := page.Items[1]; record.ProofMS != 0 || record.ProofPhases != (api.ProofPhasesMS{}) {
 				t.Fatalf("legacy record gained invented proof timing: %+v", record)
+			}
+			pairs, err := store.UsagePairs(t.Context(), api.UsageQuery{From: now, To: now.Add(time.Second), Attempts: true})
+			if err != nil || len(pairs) != 1 || pairs[0].Requests != oldCallCount || pairs[0].TotalTokens != 40 {
+				t.Fatalf("wrong call count or tokens after migration: %+v, %v", pairs, err)
 			}
 			for _, bucket := range []time.Duration{time.Minute, time.Hour, 24 * time.Hour} {
 				from := now.Truncate(bucket)
@@ -361,18 +379,27 @@ func TestExportRecordsModelColumns(t *testing.T) {
 	}
 	defer store.Close()
 	now := time.Now().UTC()
+	calls := []api.UpstreamCall{{Account: "first", Channel: "build", State: "failed", RateLimited: true}}
 	if err := store.write([]write{
-		{row: &Row{ID: "new", Time: now.Add(time.Millisecond), Model: "resolved-model", RequestedModel: "=requested", ResponseModel: "+response", APIKey: maskedFixtureKey}},
-		{row: &Row{ID: "old", Time: now, Model: "legacy-model"}},
+		{row: &Row{ID: "new", Time: now.Add(time.Millisecond), Model: "resolved-model", RequestedModel: "=requested", ResponseModel: "+response", APIKey: maskedFixtureKey,
+			Duration: time.Second, ReplyTokens: 3, AverageTokensPerSecond: 2.875, UpstreamCalls: calls}},
+		{row: &Row{ID: "old", Time: now, Model: "legacy-model", Duration: 500 * time.Millisecond, ReplyTokens: 3, ReasoningTokens: 2}},
+		{row: &Row{ID: "unsent", Time: now.Add(-time.Millisecond), UpstreamCalls: []api.UpstreamCall{}}},
 	}); err != nil {
 		t.Fatal(err)
 	}
+	query := api.UsageRecordQuery{From: now.Add(-time.Second), To: now.Add(time.Second), Limit: 3}
+	page, err := store.Records(t.Context(), query)
+	if err != nil || len(page.Items) != 3 || !slices.Equal(page.Items[0].UpstreamCalls, calls) || page.Items[1].UpstreamCalls != nil ||
+		page.Items[2].UpstreamCalls == nil || len(page.Items[2].UpstreamCalls) != 0 || page.Items[0].AverageTokensPerSecond != 2.875 || page.Items[1].AverageTokensPerSecond != 10 {
+		t.Fatalf("record detail lost speed or call observations: %+v, %v", page, err)
+	}
 	var output strings.Builder
-	if err := store.ExportRecords(context.Background(), api.UsageRecordQuery{From: now.Add(-time.Second), To: now.Add(time.Second)}, &output); err != nil {
+	if err := store.ExportRecords(t.Context(), query, &output); err != nil {
 		t.Fatal(err)
 	}
 	records, err := csv.NewReader(strings.NewReader(strings.TrimPrefix(output.String(), "\xef\xbb\xbf"))).ReadAll()
-	if err != nil || len(records) != 3 {
+	if err != nil || len(records) != 4 {
 		t.Fatalf("records=%v err=%v", records, err)
 	}
 	wantHeader := []string{
@@ -380,6 +407,7 @@ func TestExportRecordsModelColumns(t *testing.T) {
 		"queue_ms", "input_tokens", "cached_tokens", "reasoning_tokens", "reply_tokens", "total_tokens", "tool_calls", "error", "attempts",
 		"requested_model", "response_model",
 		"proof_ms", "proof_lock_ms", "proof_interaction_ms", "proof_refresh_ms", "proof_compute_ms",
+		"average_tokens_per_second", "upstream_calls",
 	}
 	if !slices.Equal(records[0], wantHeader) {
 		t.Fatalf("header=%v want=%v", records[0], wantHeader)
@@ -389,6 +417,19 @@ func TestExportRecordsModelColumns(t *testing.T) {
 	}
 	if record := records[2]; record[1] != "old" || record[4] != "legacy-model" || record[7] != "" || record[14] != "0" || record[20] != "[]" || record[21] != "" || record[22] != "" {
 		t.Fatalf("old record=%v", record)
+	}
+	if records[1][28] != "2.875" || records[2][28] != "10" || !strings.Contains(records[1][29], `"rate_limited":true`) || records[2][29] != "" || records[3][29] != "[]" {
+		t.Fatalf("export lost stored/fallback speed or observed calls: %v", records)
+	}
+	if _, err := store.db.Exec(`UPDATE requests SET upstream_calls = '{}' WHERE id = 'new'`); err != nil {
+		t.Fatal(err)
+	}
+	output.Reset()
+	if _, err := store.Records(t.Context(), query); err == nil {
+		t.Fatal("detail accepted invalid call data")
+	}
+	if err := store.ExportRecords(t.Context(), query, &output); err == nil || output.Len() != 0 {
+		t.Fatalf("invalid first row committed an export: %q, %v", output.String(), err)
 	}
 }
 

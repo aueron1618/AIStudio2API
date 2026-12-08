@@ -66,14 +66,14 @@ func TestAutoContinuationPolicy(t *testing.T) {
 				}
 				settings := wire[3].([]any)
 				if test.disabled {
-					if wire[10] != float64(1) || len(settings) > 45 && settings[45] != nil || len(wire) > 16 && wire[16] != nil {
+					if valueAt(wire, 10) != float64(1) || valueAt(settings, 45) != nil || valueAt(wire, 16) != nil {
 						t.Fatalf("disabled request declared continuation: %s", rpc.Body)
 					}
 					if settings[3] != float64(continuationRoundTokens) {
 						t.Fatalf("disabled request exceeded single-round limit: %v", settings[3])
 					}
 				} else {
-					if wire[10] != nil || len(settings) <= 45 || settings[45] != float64(1) {
+					if valueAt(wire, 10) != nil || valueAt(settings, 45) != float64(1) {
 						t.Fatalf("enabled request lost continuation flags: %s", rpc.Body)
 					}
 					if calls == 2 && (len(wire) <= 16 || wire[16] != "next" || settings[3] != float64(2*continuationRoundTokens)) {
@@ -154,6 +154,15 @@ func TestContinuationGuardRechecksAfterPreparation(t *testing.T) {
 }
 
 func TestContinuationDisablePreservesPriorUsage(t *testing.T) {
+	var settled [2]int
+	finishRound := func(round int) func(error) {
+		return func(err error) {
+			if err != nil {
+				t.Errorf("round %d settlement: %v", round+1, err)
+			}
+			settled[round]++
+		}
+	}
 	frame := func(usage []any) []byte {
 		candidate := make([]any, 9)
 		candidate[1], candidate[8] = 22, "next"
@@ -171,13 +180,13 @@ func TestContinuationDisablePreservesPriorUsage(t *testing.T) {
 			t.Fatal("a third round was sent after disabling continuation")
 		}
 		reader := &continuationEOFReader{Reader: bytes.NewReader(frame(nil)), atEOF: func() { client.SetAutoContinuation(false) }}
-		return &RPCResponse{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {JSONProtobufContentType}}, Body: io.NopCloser(reader)}, nil
+		return &RPCResponse{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {JSONProtobufContentType}}, Body: io.NopCloser(reader), finishCall: finishRound(1)}, nil
 	})})
 	request := GenerateRequest{Model: "test", Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "hello"}}}}}
 	defaults := GenerationDefaults{MaxOutputTokens: continuationRoundTokens, ContinuedOutputTokens: 3 * continuationRoundTokens}
 	var usage *Usage
 	finish := ""
-	err := client.decodePlaygroundRounds(t.Context(), request, defaults, RequestContext{}, bytes.NewReader(frame([]any{10, 4, 16, nil, nil, nil, nil, 0, nil, 2})), func(event Event) error {
+	err := client.decodePlaygroundRounds(t.Context(), request, defaults, RequestContext{}, bytes.NewReader(frame([]any{10, 4, 16, nil, nil, nil, nil, 0, nil, 2})), finishRound(0), func(event Event) error {
 		if event.Kind == EventUsage {
 			usage = event.Usage
 		}
@@ -186,6 +195,9 @@ func TestContinuationDisablePreservesPriorUsage(t *testing.T) {
 		}
 		return nil
 	}, nil)
+	if settled != [2]int{1, 1} {
+		t.Fatalf("round settlement counts = %v, want [1 1]", settled)
+	}
 	if err != nil || calls != 1 || finish != "continuation" || usage == nil || usage.OutputTokens != 4 || usage.ReasoningTokens != 2 || usage.TotalTokens != 16 {
 		t.Fatalf("prior usage lost: calls=%d finish=%s usage=%+v error=%v", calls, finish, usage, err)
 	}
@@ -266,7 +278,7 @@ func TestContinuationAccountSwitchResetsProofAndHonorsPolicy(t *testing.T) {
 			request := GenerateRequest{Model: "model", AccountID: "a", continuationProof: "!a", Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "hello"}}}}}
 			defaults := GenerationDefaults{MaxOutputTokens: continuationRoundTokens, ContinuedOutputTokens: 3 * continuationRoundTokens}
 			finish := ""
-			err = client.decodePlaygroundRounds(ctx, request, defaults, RequestContext{}, bytes.NewReader(frame(22, "next")), func(event Event) error {
+			err = client.decodePlaygroundRounds(ctx, request, defaults, RequestContext{}, bytes.NewReader(frame(22, "next")), (&RPCResponse{}).finish, func(event Event) error {
 				if event.Kind == EventFinish {
 					finish = event.FinishReason
 				}

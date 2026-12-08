@@ -14,6 +14,45 @@ import (
 	"testing/synctest"
 )
 
+func TestAssistantEncodedTurnsKeepsCallsAcrossAssistantText(t *testing.T) {
+	turns, err := assistantEncodedTurns([]Content{
+		{Role: RoleAssistant, Parts: []Part{
+			{FunctionCall: &FunctionCall{ID: "a", Name: "alpha"}},
+			{FunctionCall: &FunctionCall{ID: "b", Name: "beta"}},
+		}},
+		{Role: RoleTool, Parts: []Part{{FunctionResult: &FunctionResult{ID: "b"}}}},
+		{Role: RoleAssistant, Parts: []Part{{Text: "waiting"}}},
+		{Role: RoleTool, Parts: []Part{{FunctionResult: &FunctionResult{ID: "a"}}}},
+	}, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{
+		assistantResultFence + "\n" + `[{"name":"beta","response":{}}]` + "\n```",
+		"waiting",
+		assistantResultFence + "\n" + `[{"name":"alpha","response":{}}]` + "\n```",
+	} {
+		if got := turns[i+1]; len(got) != 1 || got[0].Text != want {
+			t.Errorf("turn %d = %+v, want %q", i+1, got, want)
+		}
+	}
+}
+
+func TestAssistantEncodedTurnsClearsCallsOnUserText(t *testing.T) {
+	turns, err := assistantEncodedTurns([]Content{
+		{Role: RoleAssistant, Parts: []Part{{FunctionCall: &FunctionCall{ID: "old", Name: "lookup"}}}},
+		{Role: RoleUser, Parts: []Part{{Text: "new question"}}},
+		{Role: RoleTool, Parts: []Part{{FunctionResult: &FunctionResult{ID: "unknown"}}}},
+	}, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"functionResponse":{"name":"","response":{}}}`
+	if got := turns[2]; len(got) != 1 || got[0].Text != want {
+		t.Fatalf("unmatched result = %+v, want %q", got, want)
+	}
+}
+
 func assistantCatalogForTest(t *testing.T) (modelCatalog, *Account, *AccountPool) {
 	t.Helper()
 	row := make([]any, 65)

@@ -143,10 +143,14 @@ type runtimeManager struct {
 	autoStartCancel context.CancelFunc
 	// settings 是已保存的只决定新请求行为的设置
 	settings atomic.Pointer[requestSettings]
-	ledger   *requestdb.Store
-	prompts  *promptdb.Store
-	states   api.StateStore
-	logs     *logOutput
+	// apiKey 是当前生效的本地 API 密钥与各密钥绑定的账户，保存后原子整体替换
+	apiKey atomic.Pointer[apiKeySnapshot]
+	// egressProxyVal 是管理进程访问外网使用的默认代理，为空时回退系统代理，保存 PROXY 后立即替换
+	egressProxyVal atomic.Pointer[string]
+	ledger         *requestdb.Store
+	prompts        *promptdb.Store
+	states         api.StateStore
+	logs           *logOutput
 }
 
 // newRuntimeManager 创建进程级管理器与初始生成服务
@@ -166,7 +170,10 @@ func newRuntimeManager(
 		requests.close()
 		return nil, err
 	}
-	generation.service.SetAPIKeyAccounts(apiKeyAccounts(cfg.ProxyAPIKey, cfg.APIKeyAccounts))
+	accounts := apiKeyAccounts(cfg.ProxyAPIKey, cfg.APIKeyAccounts)
+	generation.service.SetAPIKeyAccounts(accounts)
+	manager.setAPIKey(cfg.ProxyAPIKey, accounts)
+	manager.setEgressProxy(cfg.Proxy)
 	manager.settings.Store(requestSettingsOf(cfg))
 	manager.current = generation
 	manager.wireGeneration(generation)
@@ -174,6 +181,45 @@ func newRuntimeManager(
 		manager.initial = generation
 	}
 	return manager, nil
+}
+
+// apiKeySnapshot 保存同一时刻生效的本地 API 密钥与各密钥绑定的账户
+type apiKeySnapshot struct {
+	keys     string
+	accounts map[string][]string
+}
+
+// setAPIKey 原子更新当前生效的本地 API 密钥与各密钥绑定的账户
+func (manager *runtimeManager) setAPIKey(value string, accounts map[string][]string) {
+	var cloned map[string][]string
+	if len(accounts) > 0 {
+		cloned = make(map[string][]string, len(accounts))
+		for key, ids := range accounts {
+			cloned[key] = append([]string{}, ids...)
+		}
+	}
+	manager.apiKey.Store(&apiKeySnapshot{keys: value, accounts: cloned})
+}
+
+// currentAPIKeyState 原子返回当前生效的本地 API 密钥与各密钥绑定的账户
+func (manager *runtimeManager) currentAPIKeyState() (string, map[string][]string) {
+	if value := manager.apiKey.Load(); value != nil {
+		return value.keys, value.accounts
+	}
+	cfg := manager.currentConfig()
+	return cfg.ProxyAPIKey, apiKeyAccounts(cfg.ProxyAPIKey, cfg.APIKeyAccounts)
+}
+
+// currentAPIKey 返回当前生效的本地 API 密钥
+func (manager *runtimeManager) currentAPIKey() string {
+	keys, _ := manager.currentAPIKeyState()
+	return keys
+}
+
+// setEgressProxy 原子更新管理进程外联使用的代理配置
+func (manager *runtimeManager) setEgressProxy(rawProxy string) {
+	copyVal := rawProxy
+	manager.egressProxyVal.Store(&copyVal)
 }
 
 // buildRuntimeGeneration 从配置快照创建账户池、Worker 与协议运行时
@@ -896,8 +942,11 @@ func (manager *runtimeManager) publishLiveConfigLocked(generation *runtimeGenera
 	cfg.ListenAddr, cfg.PreviewListenAddr = generation.config.ListenAddr, generation.config.PreviewListenAddr
 	cfg.AuthStates, cfg.WAABackend = generation.config.AuthStates, generation.config.WAABackend
 	cfg.AutoStart = generation.config.AutoStart
-	generation.service.SetAPIKeyAccounts(apiKeyAccounts(cfg.ProxyAPIKey, cfg.APIKeyAccounts))
+	accounts := apiKeyAccounts(cfg.ProxyAPIKey, cfg.APIKeyAccounts)
+	generation.service.SetAPIKeyAccounts(accounts)
 	generation.config = cfg
+	manager.setAPIKey(cfg.ProxyAPIKey, accounts)
+	manager.setEgressProxy(cfg.Proxy)
 	manager.settings.Store(requestSettingsOf(cfg))
 }
 

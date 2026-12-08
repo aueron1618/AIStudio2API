@@ -17,9 +17,12 @@ import (
 type Config struct {
 	// PickPath selects an account directory in the desktop dialog.
 	PickPath func(start string) (string, error)
-	APIKey   string
-	// APIKeys snapshots current authentication keys and their account restrictions.
-	APIKeys          func() (string, map[string][]string)
+	// APIKey 是静态配置的逗号分隔 API key（仅在未提供 APIKeys/APIKeyState 时回退使用）
+	APIKey string
+	// APIKeys 返回当前生效的逗号分隔 API key
+	APIKeys func() string
+	// APIKeyState 在提供时原子返回同一快照下的逗号分隔 API key 与各 key 绑定的账户
+	APIKeyState      func() (string, map[string][]string)
 	Admin            AdminService
 	AdminAuthEnabled bool
 	AdminUsername    string
@@ -181,7 +184,24 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 
 	root := http.NewServeMux()
 	root.Handle("GET /health", corsMiddleware(http.HandlerFunc(s.handleHealth)))
-	publicHandler := bodyLimitMiddleware(apiKeyMiddleware(config, accountContextMiddleware(requestEncodingMiddleware(requestBodyMiddleware(config.Ledger, waitLaunchMiddleware(config.WaitLaunch, s.readyWithoutLaunch, public))))))
+	keyState := config.APIKeyState
+	if keyState == nil {
+		keyState = func() (string, map[string][]string) {
+			if config.APIKeys != nil {
+				return config.APIKeys(), nil
+			}
+			return config.APIKey, nil
+		}
+	}
+	keys := config.APIKeys
+	if keys == nil {
+		keys = func() string {
+			value, _ := keyState()
+			return value
+		}
+		s.config.APIKeys = keys
+	}
+	publicHandler := bodyLimitMiddleware(authMiddleware(keyState, accountContextMiddleware(requestEncodingMiddleware(requestBodyMiddleware(config.Ledger, waitLaunchMiddleware(config.WaitLaunch, s.readyWithoutLaunch, public))))))
 	loggedHandler := requestLoggingMiddleware(config.Admin, corsMiddleware(publicHandler))
 	root.Handle("/v1/", channelMiddleware(aistudio.ChannelPlayground, loggedHandler))
 	root.Handle("/build/v1/", channelMiddleware(aistudio.ChannelBuild,
@@ -198,6 +218,7 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 	}
 	root.HandleFunc("POST /api/pairing/accounts", s.handlePairingAccount)
 	root.HandleFunc("PUT /api/pairing/accounts/{account}/cookies", s.handlePairingRenewal)
+	root.HandleFunc("GET /api/i18n/{locale}", s.handleI18nMessages)
 	return root
 }
 

@@ -34,6 +34,7 @@ jobs:
             target: aarch64
     env:
       CGO_ENABLED: '1'
+      ZIG_GLOBAL_CACHE_DIR: /home/runner/.cache/zig
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -50,8 +51,13 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
+            ~/.cache/zig
           key: go-linux-${{ matrix.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: go-linux-${{ matrix.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+          restore-keys: |
+            go-linux-${{ matrix.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+            go-linux-${{ matrix.arch }}-${{ steps.go.outputs.go-version }}-
+            go-checks-linux-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+            go-checks-linux-${{ steps.go.outputs.go-version }}-
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
@@ -72,13 +78,14 @@ jobs:
           name="aistudio2api-${version}-linux-${GOARCH}"
           mkdir -p "dist/$name"
           GOOS=linux go build -mod=readonly -trimpath -tags netgo,osusergo -ldflags="-s -w -linkmode external -extldflags '-static -Wl,--strip-all -Wl,--gc-sections' $link" -o "dist/$name/aistudio2api" ./cmd/aistudio2api
-          tar -cf - -C dist "$name" | 7z a -tgzip -mx=9 -mfb=258 -mpass=15 -si "dist/$name.tar.gz" > /dev/null
+          tar -cf - -C dist "$name" | 7z a -tgzip -mx=9 -mfb=258 -mpass=1 -si "dist/$name.tar.gz" > /dev/null
       - uses: actions/cache/save@v5
         if: github.ref == 'refs/heads/main'
         with:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
+            ~/.cache/zig
           key: go-linux-${{ matrix.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
       - uses: actions/upload-artifact@v7
         with:
@@ -100,7 +107,7 @@ jobs:
       - uses: actions/setup-go@v7
         id: go
         with:
-          go-version: stable
+          go-version-file: go.mod
           cache: false
       - uses: actions/cache/restore@v5
         with:
@@ -108,7 +115,11 @@ jobs:
             ~/go/pkg/mod
             ~/.cache/go-build
           key: go-windows-amd64-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: go-windows-amd64-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+          restore-keys: |
+            go-windows-amd64-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+            go-windows-amd64-${{ steps.go.outputs.go-version }}-
+            go-checks-windows-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+            go-checks-windows-${{ steps.go.outputs.go-version }}-
       - name: Install Windows C Compiler
         run: |
           curl -fsSL https://github.com/mstorsjo/llvm-mingw/releases/download/20261020/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64.tar.xz | tar -xJ -C "$RUNNER_TEMP"
@@ -124,14 +135,12 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="$GITHUB_REF_NAME"; number="${version#v}"; number="${number%%[-+]*}"; fi
           link="-X $(go list -m)/internal/app.version=$version"
           mkdir -p dist
-          CGO_ENABLED=0 go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
-          jq --arg v "$number" '.fixed.file_version = $v | .info["0000"].ProductVersion = $v' build/windows/info.json > dist/info.json
-          wails3 generate syso -arch amd64 -icon build/windows/icon.ico -manifest build/windows/wails.exe.manifest -info dist/info.json -out cmd/aistudio2api/rsrc_windows_amd64.syso
+          bash build/windows/syso.sh "$number" cmd/aistudio2api/rsrc_windows_amd64.syso
           name="aistudio2api-${version}-windows-amd64"
           mkdir -p "dist/$name"
           CC=x86_64-w64-mingw32-clang CXX=x86_64-w64-mingw32-clang++ GOOS=windows GOARCH=amd64 go build -mod=readonly -trimpath -tags desktop,production -ldflags="-s -w -H windowsgui -extldflags '-Wl,--gc-sections -Wl,--icf=safe' $link" -o "dist/$name/aistudio2api.exe" ./cmd/aistudio2api
           cp start.bat "dist/$name/"
-          (cd dist && 7z a -tzip -mm=Deflate -mx=9 -mfb=258 -mpass=15 "$name.zip" "$name" > /dev/null)
+          (cd dist && 7z a -tzip -mm=Deflate -mx=9 -mfb=258 -mpass=1 "$name.zip" "$name" > /dev/null)
       - uses: actions/cache/save@v5
         if: github.ref == 'refs/heads/main'
         with:
@@ -158,7 +167,7 @@ jobs:
       - uses: actions/setup-go@v7
         id: go
         with:
-          go-version: stable
+          go-version-file: go.mod
           cache: false
       - uses: actions/cache/restore@v5
         with:
@@ -166,13 +175,12 @@ jobs:
             ~/go/pkg/mod
             ~/Library/Caches/go-build
           key: go-macos-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: go-macos-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+          restore-keys: |
+            go-macos-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+            go-macos-${{ steps.go.outputs.go-version }}-
       - uses: ./.github/actions/static-libraries
         with:
-          target: darwin-arm64
-      - uses: ./.github/actions/static-libraries
-        with:
-          target: darwin-amd64
+          target: darwin-arm64,darwin-amd64
       - name: Build App
         shell: bash
         env:
@@ -183,33 +191,42 @@ jobs:
           number=0.0.0
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="$GITHUB_REF_NAME"; number="${version#v}"; number="${number%%[-+]*}"; fi
           link="-X $(go list -m)/internal/app.version=$version"
-          mkdir -p dist
+          mkdir -p bin dist
           build() {
             export GOARCH=$1
             export CGO_CPPFLAGS="-mmacosx-version-min=13.0 -I$RUNNER_TEMP/spidermonkey/darwin-$1/include -I$RUNNER_TEMP/libwebp/darwin-$1/include"
             export CGO_LDFLAGS="-mmacosx-version-min=13.0 -L$RUNNER_TEMP/spidermonkey/darwin-$1/lib -L$RUNNER_TEMP/libwebp/darwin-$1/lib"
-            go build -mod=readonly -trimpath -tags desktop,production -ldflags="-s -w -extldflags -Wl,-dead_strip $link" -o "dist/aistudio2api-$1" ./cmd/aistudio2api
-            name="aistudio2api-${version}-darwin-$1"
-            mkdir -p "dist/$name"
-            go build -mod=readonly -trimpath -ldflags="-s -w -extldflags -Wl,-dead_strip $link" -o "dist/$name/aistudio2api" ./cmd/aistudio2api
-            tar -cf - -C dist "$name" | 7z a -tgzip -mx=9 -mfb=258 -mpass=15 -si "dist/$name.tar.gz" > /dev/null
+            go build -mod=readonly -trimpath -tags desktop,production,bundle_resources -ldflags="-s -w -extldflags -Wl,-dead_strip $link" -o "bin/desktop-$1" ./cmd/aistudio2api
+            go build -mod=readonly -trimpath -ldflags="-s -w -extldflags -Wl,-dead_strip $link" -o "bin/cli-$1" ./cmd/aistudio2api
           }
           build arm64 & arm64=$!
           build amd64 & amd64=$!
           wait "$arm64"
           wait "$amd64"
+          pack() {
+            name="aistudio2api-${version}-darwin-$1"
+            mkdir -p "dist/$name"
+            mv "bin/cli-$1" "dist/$name/aistudio2api"
+            tar -cf - -C dist "$name" | 7z a -tgzip -mx=9 -mfb=258 -mpass=1 -si "dist/$name.tar.gz" > /dev/null
+          }
+          pack arm64 & pack_arm64=$!
+          pack amd64 & pack_amd64=$!
           app=dist/AIStudio2API.app
-          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          lipo -create -output "$app/Contents/MacOS/aistudio2api" dist/aistudio2api-arm64 dist/aistudio2api-amd64
+          bundle="$app/Contents/Resources/bundle"
+          mkdir -p "$app/Contents/MacOS" "$bundle/webui" "$bundle/i18n/messages"
+          lipo -create -output "$app/Contents/MacOS/aistudio2api" bin/desktop-arm64 bin/desktop-amd64
           cp -R build/darwin/icons.icns build/darwin/*.lproj "$app/Contents/Resources/"
+          cp -R internal/webui/dist "$bundle/webui/dist"
+          cp internal/i18n/messages/*.json.gz "$bundle/i18n/messages/"
+          cp internal/aistudio/gemma3.model.zst internal/aistudio/s2t_dict.zst "$bundle/"
           cp build/darwin/Info.plist "$app/Contents/"
           plutil -replace CFBundleShortVersionString -string "$number" "$app/Contents/Info.plist"
           plutil -replace CFBundleVersion -string "$number" "$app/Contents/Info.plist"
           codesign --force --deep --sign - "$app"
           codesign --verify --deep --strict "$app"
-          ditto -c -k --keepParent "$app" "dist/aistudio2api-${version}-darwin-universal.zip"
+          ditto -c -k --keepParent "$app" "dist/aistudio2api-${version}-darwin-universal.zip" & zip_pid=$!
           mkdir dist/dmg
-          cp -R "$app" dist/dmg/
+          cp -cR "$app" dist/dmg/
           ln -s /Applications dist/dmg/Applications
           # hdiutil 在 GitHub macOS runner 上偶发 Resource busy，重试三次
           for attempt in 1 2 3; do
@@ -217,6 +234,9 @@ jobs:
             [ "$attempt" = 3 ] && exit 1
             sleep 5
           done
+          wait "$zip_pid"
+          wait "$pack_arm64"
+          wait "$pack_amd64"
       - uses: actions/cache/save@v5
         if: github.ref == 'refs/heads/main'
         with:
@@ -253,11 +273,15 @@ jobs:
             ~/go/pkg/mod
             ~/.cache/go-build
           key: go-desktop-linux-ubuntu22-gtk3-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: go-desktop-linux-ubuntu22-gtk3-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+          restore-keys: |
+            go-desktop-linux-ubuntu22-gtk3-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+            go-desktop-linux-ubuntu22-gtk3-${{ steps.go.outputs.go-version }}-
+            go-checks-linux-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+            go-checks-linux-${{ steps.go.outputs.go-version }}-
       - name: Install Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config file libgtk-3-dev libwebkit2gtk-4.1-dev glib-networking ibus-gtk3 fcitx5-frontend-gtk3
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev glib-networking ibus-gtk3 fcitx5-frontend-gtk3
       - uses: ./.github/actions/static-libraries
         with:
           target: linux-amd64-gnu
@@ -270,10 +294,10 @@ jobs:
           link="-X $(go list -m)/internal/app.version=$version"
           mkdir -p bin dist
           CGO_ENABLED=1 go build -mod=readonly -trimpath -tags desktop,production,gtk3 -ldflags="-s -w -extldflags -Wl,--gc-sections $link" -o bin/aistudio2api ./cmd/aistudio2api
-          go install -tags gtk3 github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
-          bash build/linux/appimage.sh bin/aistudio2api "dist/aistudio2api-${version}-linux-amd64.AppImage"
-          VERSION="$number" GOARCH=amd64 wails3 tool package -name aistudio2api -format deb -config build/linux/nfpm.yaml -out dist
-          mv dist/aistudio2api*.deb "dist/aistudio2api-${version}-linux-amd64.deb"
+          bash build/linux/appimage.sh bin/aistudio2api "dist/aistudio2api-${version}-linux-amd64.AppImage" & ai_pid=$!
+          bash build/linux/deb.sh bin/aistudio2api "$number" amd64 "dist/aistudio2api-${version}-linux-amd64.deb" & deb_pid=$!
+          wait "$ai_pid"
+          wait "$deb_pid"
       - uses: actions/cache/save@v5
         if: github.ref == 'refs/heads/main'
         with:
@@ -327,8 +351,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [browser, no-browser]
-        platform: [linux/amd64, linux/arm64]
         include:
           - platform: linux/amd64
             runner: ubuntu-24.04
@@ -368,86 +390,96 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
-          flavor: |
-            latest=auto
-            ${{ matrix.variant == 'no-browser' && 'suffix=-no-browser,onlatest=true' || '' }}
-          tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=sha,prefix=main-,format=short,enable=${{ github.ref == 'refs/heads/main' }}
-            type=semver,pattern={{raw}}
-            type=semver,pattern={{version}}
-      - id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: release-${{ matrix.variant }}
-          platforms: ${{ matrix.platform }}
-          labels: ${{ steps.meta.outputs.labels }}
-          outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ matrix.variant }}-${{ matrix.platform }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.variant }}-${{ matrix.platform }}
-      - name: Smoke Test Image
+          images: ${{ steps.image.outputs.name }}
+      - name: Write Bake Definition
         env:
           IMAGE: ${{ steps.image.outputs.name }}
-          DIGEST: ${{ steps.build.outputs.digest }}
-          VARIANT: ${{ matrix.variant }}
+          PLATFORM: ${{ matrix.platform }}
+          META_JSON: ${{ steps.meta.outputs.json }}
         run: |
-          docker run --rm --network none --read-only --entrypoint /bin/sh "$IMAGE@$DIGEST" -ec '
+          LABELS_JSON=$(jq -c '.labels // {}' <<< "$META_JSON")
+          cat > "$RUNNER_TEMP/docker-bake.hcl" <<EOF
+          group "default" {
+            targets = ["full", "slim"]
+          }
+          target "full" {
+            context    = "."
+            target     = "release"
+            platforms  = ["${PLATFORM}"]
+            labels     = ${LABELS_JSON}
+            output     = ["type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true"]
+            cache-from = ["type=gha,scope=${PLATFORM}"]
+            cache-to   = ["type=gha,mode=max,scope=${PLATFORM}"]
+          }
+          target "slim" {
+            context    = "."
+            target     = "release-slim"
+            platforms  = ["${PLATFORM}"]
+            labels     = ${LABELS_JSON}
+            output     = ["type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true"]
+            cache-from = ["type=gha,scope=${PLATFORM}-slim"]
+            cache-to   = ["type=gha,mode=max,scope=${PLATFORM}-slim"]
+          }
+          EOF
+      - id: bake
+        uses: docker/bake-action@v6
+        with:
+          source: .
+          files: ${{ runner.temp }}/docker-bake.hcl
+      - name: Smoke Test Images
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          BAKE_METADATA: ${{ steps.bake.outputs.metadata }}
+        run: |
+          DIGEST_FULL=$(jq -r '.full["containerimage.digest"]' <<< "$BAKE_METADATA")
+          DIGEST_SLIM=$(jq -r '.slim["containerimage.digest"]' <<< "$BAKE_METADATA")
+          docker run --rm --network none --read-only --entrypoint /bin/sh "$IMAGE@$DIGEST_FULL" -ec '
             test -x /usr/local/bin/aistudio2api
             LOG_FILE=false aistudio2api -h
             test -s /etc/ssl/certs/ca-certificates.crt
             test -d /usr/share/zoneinfo
-            case "$1" in
-              browser)
-                test -x "$CAMOUFOX_PATH"
-                test -f /opt/camoufox/fontconfig/windows/fonts.conf
-                test -f /opt/camoufox/fonts/groups.json
-                test -s /opt/camoufox/fonts.sha256
-                (cd /opt/camoufox && sha256sum --strict --check fonts.sha256)
-                for group in L LM M; do
-                  test ! -e "/opt/camoufox/fonts/$group"
-                done
-                test ! -e /opt/camoufox/fontconfig/linux
-                test ! -e /opt/camoufox/fontconfig/macos
-                du -sh /opt/camoufox
-                browser_mib=$(du -sm /opt/camoufox | cut -f1)
-                if [ "$browser_mib" -gt 800 ]; then
-                  echo "Bundled browser exceeds the 800 MiB size budget" >&2
-                  exit 1
-                fi
-                command -v Xvfb
-                ;;
-              no-browser)
-                test -z "${CAMOUFOX_PATH:-}"
-                test ! -e /opt/camoufox
-                for package in libgtk-3-0 libgtk-4-1 xvfb libgl1-mesa-dri; do
-                  if dpkg-query -s "$package" >/dev/null 2>&1; then
-                    echo "Unexpected browser dependency: $package" >&2
-                    exit 1
-                  fi
-                done
-                ;;
-              *) exit 1 ;;
-            esac
-          ' -- "$VARIANT"
+            test -x "$CAMOUFOX_PATH"
+            test -f /opt/camoufox/fontconfig/windows/fonts.conf
+            test -f /opt/camoufox/fonts/groups.json
+            test -s /opt/camoufox/fonts.sha256
+            (cd /opt/camoufox && sha256sum --strict --check fonts.sha256)
+            for group in L LM M; do
+              test ! -e "/opt/camoufox/fonts/$group"
+            done
+            test ! -e /opt/camoufox/fontconfig/linux
+            test ! -e /opt/camoufox/fontconfig/macos
+            du -sh /opt/camoufox
+            browser_mib=$(du -sm /opt/camoufox | cut -f1)
+            if [ "$browser_mib" -gt 800 ]; then
+              echo "Bundled browser exceeds the 800 MiB size budget" >&2
+              exit 1
+            fi
+            command -v Xvfb
+          '
+          docker run --rm --network none --read-only --entrypoint /bin/sh "$IMAGE@$DIGEST_SLIM" -ec '
+            test -x /usr/local/bin/aistudio2api
+            LOG_FILE=false aistudio2api -h
+            test -s /etc/ssl/certs/ca-certificates.crt
+            test -d /usr/share/zoneinfo
+            test -z "${CAMOUFOX_PATH:-}"
+            test ! -e /opt/camoufox
+          '
       - run: |
-          mkdir -p digests
-          touch "digests/${DIGEST#sha256:}"
+          mkdir -p digests/full digests/slim
+          DIGEST=$(jq -r '.full["containerimage.digest"]' <<< "$BAKE_METADATA")
+          DIGEST_SLIM=$(jq -r '.slim["containerimage.digest"]' <<< "$BAKE_METADATA")
+          touch "digests/full/${DIGEST#sha256:}"
+          touch "digests/slim/${DIGEST_SLIM#sha256:}"
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          BAKE_METADATA: ${{ steps.bake.outputs.metadata }}
       - uses: actions/upload-artifact@v7
         with:
-          name: digest-${{ matrix.variant }}-${{ matrix.runner }}
-          path: digests/*
+          name: digest-${{ matrix.runner }}
+          path: digests
           retention-days: 1
 
   docker-manifest:
     needs: docker
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [browser, no-browser]
     runs-on: ubuntu-24.04
     permissions:
       packages: write
@@ -455,7 +487,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: digests
-          pattern: digest-${{ matrix.variant }}-*
+          pattern: digest-*
           merge-multiple: true
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -468,33 +500,53 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ steps.image.outputs.name }}
           flavor: |
             latest=auto
-            ${{ matrix.variant == 'no-browser' && 'suffix=-no-browser,onlatest=true' || '' }}
           tags: |
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=sha,prefix=main-,format=short,enable=${{ github.ref == 'refs/heads/main' }}
             type=semver,pattern={{raw}}
             type=semver,pattern={{version}}
-      - name: Publish Variant Manifest
-        working-directory: digests
+      - id: meta-slim
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=slim,enable=${{ contains(fromJSON(steps.meta.outputs.json).tags, format('{0}:latest', steps.image.outputs.name)) }}
+            type=sha,prefix=main-,suffix=-slim,format=short,enable=${{ github.ref == 'refs/heads/main' }}
+            type=semver,pattern={{raw}},suffix=-slim
+            type=semver,pattern={{version}},suffix=-slim
+      - name: Create Multi-Arch Manifests
         shell: bash
-        run: |
-          shopt -s nullglob
-          digests=(*)
-          if (( ${#digests[@]} != 2 )); then
-            echo "Expected exactly two architecture digests" >&2
-            exit 1
-          fi
-          mapfile -t tags < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
-          if (( ${#tags[@]} == 0 )); then
-            echo "No image tags were generated" >&2
-            exit 1
-          fi
-          args=()
-          for tag in "${tags[@]}"; do args+=(--tag "$tag"); done
-          for digest in "${digests[@]}"; do args+=("$IMAGE@sha256:$digest"); done
-          docker buildx imagetools create "${args[@]}"
         env:
           IMAGE: ${{ steps.image.outputs.name }}
+          FULL_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
+          SLIM_METADATA_OUTPUT_JSON: ${{ steps.meta-slim.outputs.json }}
+        run: |
+          publish_manifest() {
+            local dir=$1
+            local meta_json=$2
+            shopt -s nullglob
+            local digests=("$dir"/*)
+            if (( ${#digests[@]} != 2 )); then
+              echo "Expected exactly two architecture digests in $dir" >&2
+              exit 1
+            fi
+            local tags=()
+            mapfile -t tags < <(jq -r '.tags[]' <<< "$meta_json")
+            if (( ${#tags[@]} == 0 )); then
+              echo "No image tags were generated for $dir" >&2
+              exit 1
+            fi
+            local args=()
+            for tag in "${tags[@]}"; do args+=(--tag "$tag"); done
+            for digest in "${digests[@]}"; do args+=("$IMAGE@sha256:$(basename "$digest")"); done
+            docker buildx imagetools create "${args[@]}"
+          }
+          publish_manifest digests/full "$FULL_METADATA_OUTPUT_JSON" & p1=$!
+          publish_manifest digests/slim "$SLIM_METADATA_OUTPUT_JSON" & p2=$!
+          wait "$p1"
+          wait "$p2"

@@ -1,6 +1,8 @@
 package requestdb
 
 import (
+	"bufio"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/csv"
@@ -14,11 +16,14 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 )
 
-// recordColumns 是请求记录查询读取的列，最后一列表示是否保存了正文
-const recordColumns = `r.id, r.time, r.protocol, r.path, r.model, r.account, r.channel, r.api_key, r.status, r.state,
+// exportColumns 是请求记录与 CSV 导出共用的明细列
+const exportColumns = `r.id, r.time, r.protocol, r.path, r.model, r.account, r.channel, r.api_key, r.status, r.state,
  r.duration_ms, r.first_event_ms, r.queue_ms, r.input_tokens, r.cached_tokens, r.reasoning_tokens, r.reply_tokens, r.total_tokens,
  r.tool_calls, r.error, r.attempts, r.requested_model, r.response_model, r.average_tokens_per_second,
- r.proof_ms, r.proof_lock_ms, r.proof_interaction_ms, r.proof_refresh_ms, r.proof_compute_ms,
+ r.proof_ms, r.proof_lock_ms, r.proof_interaction_ms, r.proof_refresh_ms, r.proof_compute_ms, r.upstream_calls`
+
+// recordColumns 是请求记录查询读取的列，最后一列表示是否保存了正文
+const recordColumns = exportColumns + `,
  EXISTS(SELECT 1 FROM request_bodies b WHERE b.id = r.id)`
 
 // recordFilter 返回请求记录的范围、维度筛选、状态码与关键字条件
@@ -38,29 +43,53 @@ func recordFilter(query api.UsageRecordQuery) (string, []any) {
 	return clause, args
 }
 
+// exportScanTargets shares the detail column order with CSV; reserve one slot for HasBody.
+func exportScanTargets(record *api.UsageRecord, at *int64, attempts, calls *string) []any {
+	return append(make([]any, 0, 31),
+		&record.ID, at, &record.Protocol, &record.Path, &record.Model, &record.Account, &record.Channel, &record.APIKey,
+		&record.Status, &record.State, &record.DurationMS, &record.FirstEventMS, &record.QueueMS, &record.InputTokens, &record.CachedTokens,
+		&record.ReasoningTokens, &record.ReplyTokens, &record.TotalTokens, &record.ToolCalls, &record.Error, attempts,
+		&record.RequestedModel, &record.ResponseModel, &record.AverageTokensPerSecond,
+		&record.ProofMS, &record.ProofPhases.LockMS, &record.ProofPhases.InteractionMS, &record.ProofPhases.RefreshMS, &record.ProofPhases.ComputeMS, calls,
+	)
+}
+
+func recordOutputRate(record *api.UsageRecord) float64 {
+	if record.AverageTokensPerSecond != 0 {
+		return record.AverageTokensPerSecond
+	}
+	return api.AverageTokensPerSecond(record.ReplyTokens+record.ReasoningTokens, time.Duration(record.DurationMS)*time.Millisecond)
+}
+
+func decodeRecordLists(record *api.UsageRecord, attempts, calls string) error {
+	if attempts == "" || attempts == "[]" {
+		record.Attempts = []api.RequestAttempt{}
+	} else if err := json.Unmarshal([]byte(attempts), &record.Attempts); err != nil {
+		return err
+	}
+	switch calls {
+	case "":
+		record.UpstreamCalls = nil
+	case "[]":
+		record.UpstreamCalls = []api.UpstreamCall{}
+	default:
+		return json.Unmarshal([]byte(calls), &record.UpstreamCalls)
+	}
+	return nil
+}
+
 // scanRecord 读取一条请求记录
 func scanRecord(rows *sql.Rows) (api.UsageRecord, error) {
 	var record api.UsageRecord
 	var at int64
-	var attempts string
-	err := rows.Scan(&record.ID, &at, &record.Protocol, &record.Path, &record.Model, &record.Account, &record.Channel, &record.APIKey,
-		&record.Status, &record.State, &record.DurationMS, &record.FirstEventMS, &record.QueueMS, &record.InputTokens, &record.CachedTokens,
-		&record.ReasoningTokens, &record.ReplyTokens, &record.TotalTokens, &record.ToolCalls, &record.Error, &attempts,
-		&record.RequestedModel, &record.ResponseModel, &record.AverageTokensPerSecond,
-		&record.ProofMS, &record.ProofPhases.LockMS, &record.ProofPhases.InteractionMS, &record.ProofPhases.RefreshMS, &record.ProofPhases.ComputeMS,
-		&record.HasBody)
-	if err != nil {
+	var attempts, calls string
+	if err := rows.Scan(append(exportScanTargets(&record, &at, &attempts, &calls), &record.HasBody)...); err != nil {
 		return record, err
 	}
 	record.Time = time.UnixMilli(at).UTC()
-	if record.AverageTokensPerSecond == 0 {
-		record.AverageTokensPerSecond = api.AverageTokensPerSecond(record.ReplyTokens+record.ReasoningTokens,
-			time.Duration(record.DurationMS)*time.Millisecond)
-	}
-	if err := json.Unmarshal([]byte(attempts), &record.Attempts); err != nil {
-		return record, err
-	}
-	return record, nil
+	record.AverageTokensPerSecond = recordOutputRate(&record)
+	err := decodeRecordLists(&record, attempts, calls)
+	return record, err
 }
 
 // Records 按完成时间倒序返回一页请求记录
@@ -100,6 +129,7 @@ var csvHeader = []string{
 	"queue_ms", "input_tokens", "cached_tokens", "reasoning_tokens", "reply_tokens", "total_tokens", "tool_calls", "error", "attempts",
 	"requested_model", "response_model",
 	"proof_ms", "proof_lock_ms", "proof_interaction_ms", "proof_refresh_ms", "proof_compute_ms",
+	"average_tokens_per_second", "upstream_calls",
 }
 
 // milliseconds 以整数写出毫秒数
@@ -118,39 +148,67 @@ func csvText(value string) string {
 // ExportRecords 以带 BOM 的 UTF-8 CSV 按完成时间倒序写出范围内全部符合条件的请求记录
 func (store *Store) ExportRecords(ctx context.Context, query api.UsageRecordQuery, output io.Writer) error {
 	clause, args := recordFilter(query)
-	rows, err := store.db.QueryContext(ctx, `SELECT `+recordColumns+` FROM requests r`+clause+` ORDER BY r.time DESC, r.id DESC`, args...)
+	rows, err := store.db.QueryContext(ctx, `SELECT `+exportColumns+` FROM requests r`+clause+` ORDER BY r.time DESC, r.id DESC`, args...)
 	if err != nil {
 		return err
 	}
-	if _, err := io.WriteString(output, "\xef\xbb\xbf"); err != nil {
+	buffer := bufio.NewWriter(output)
+	if _, err := buffer.WriteString("\xef\xbb\xbf"); err != nil {
 		return errors.Join(err, rows.Close())
 	}
-	writer := csv.NewWriter(output)
+	writer := csv.NewWriter(buffer)
 	if err := writer.Write(csvHeader); err != nil {
 		return errors.Join(err, rows.Close())
 	}
+	line := make([]string, len(csvHeader))
+	var record api.UsageRecord
+	var at int64
+	var attempts, calls string
+	dest := exportScanTargets(&record, &at, &attempts, &calls)
 	for rows.Next() {
-		record, err := scanRecord(rows)
-		if err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return errors.Join(err, rows.Close())
 		}
-		attempts, err := json.Marshal(record.Attempts)
-		if err != nil {
+		if err := decodeRecordLists(&record, attempts, calls); err != nil {
 			return errors.Join(err, rows.Close())
 		}
-		integer := func(value int64) string { return strconv.FormatInt(value, 10) }
-		if err := writer.Write([]string{
-			record.Time.Format(time.RFC3339Nano), record.ID, record.Protocol, csvText(record.Path), csvText(record.Model),
-			csvText(record.Account), record.Channel, record.APIKey, strconv.Itoa(record.Status), record.State, integer(record.DurationMS),
-			integer(record.FirstEventMS), integer(record.QueueMS), integer(record.InputTokens), integer(record.CachedTokens), integer(record.ReasoningTokens),
-			integer(record.ReplyTokens), integer(record.TotalTokens), strconv.Itoa(record.ToolCalls), csvText(record.Error), string(attempts),
-			csvText(record.RequestedModel), csvText(record.ResponseModel),
-			integer(record.ProofMS), milliseconds(record.ProofPhases.LockMS), milliseconds(record.ProofPhases.InteractionMS),
-			milliseconds(record.ProofPhases.RefreshMS), milliseconds(record.ProofPhases.ComputeMS),
-		}); err != nil {
+		line[0] = time.UnixMilli(at).UTC().Format(time.RFC3339Nano)
+		line[1] = record.ID
+		line[2] = record.Protocol
+		line[3] = csvText(record.Path)
+		line[4] = csvText(record.Model)
+		line[5] = csvText(record.Account)
+		line[6] = record.Channel
+		line[7] = record.APIKey
+		line[8] = strconv.Itoa(record.Status)
+		line[9] = record.State
+		line[10] = strconv.FormatInt(record.DurationMS, 10)
+		line[11] = strconv.FormatInt(record.FirstEventMS, 10)
+		line[12] = strconv.FormatInt(record.QueueMS, 10)
+		line[13] = strconv.FormatInt(record.InputTokens, 10)
+		line[14] = strconv.FormatInt(record.CachedTokens, 10)
+		line[15] = strconv.FormatInt(record.ReasoningTokens, 10)
+		line[16] = strconv.FormatInt(record.ReplyTokens, 10)
+		line[17] = strconv.FormatInt(record.TotalTokens, 10)
+		line[18] = strconv.Itoa(record.ToolCalls)
+		line[19] = csvText(record.Error)
+		line[20] = cmp.Or(attempts, "[]")
+		line[21] = csvText(record.RequestedModel)
+		line[22] = csvText(record.ResponseModel)
+		line[23] = strconv.FormatInt(record.ProofMS, 10)
+		line[24] = milliseconds(record.ProofPhases.LockMS)
+		line[25] = milliseconds(record.ProofPhases.InteractionMS)
+		line[26] = milliseconds(record.ProofPhases.RefreshMS)
+		line[27] = milliseconds(record.ProofPhases.ComputeMS)
+		line[28] = strconv.FormatFloat(recordOutputRate(&record), 'f', -1, 64)
+		line[29] = calls
+		if err := writer.Write(line); err != nil {
 			return errors.Join(err, rows.Close())
 		}
 	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
 	writer.Flush()
-	return errors.Join(rows.Err(), rows.Close(), writer.Error())
+	return errors.Join(writer.Error(), buffer.Flush())
 }

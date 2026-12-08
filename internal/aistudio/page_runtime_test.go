@@ -178,21 +178,38 @@ func TestGoPageOwnsTelemetryLifetime(t *testing.T) {
 }
 
 func TestStreamzCloseCancelsAndJoinsMetricRead(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		started := make(chan struct{})
-		reporter := newStreamzReporter("en-US", time.UTC, func([]byte) { t.Error("closed reporter sent metrics") }, func(ctx context.Context) ([]waa.BotGuardMetric, error) {
-			close(started)
-			<-ctx.Done()
-			return nil, ctx.Err()
+	for _, origin := range []string{"ticker", "caller"} {
+		t.Run(origin, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				started := make(chan struct{})
+				var reads atomic.Int32
+				reporter := newStreamzReporter("en-US", time.UTC, func([]byte) { t.Error("closed reporter sent metrics") }, func(ctx context.Context) ([]waa.BotGuardMetric, error) {
+					if reads.Add(1) == 1 {
+						close(started)
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				})
+				if origin == "caller" {
+					go reporter.flush(t.Context())
+				}
+				<-started
+				at := time.Now()
+				reporter.close()
+				reporter.close()
+				if got := time.Since(at); got > time.Second {
+					t.Fatalf("close waited %v beyond the final read budget", got)
+				}
+				if got := reads.Load(); got != 2 {
+					t.Fatalf("metric reads = %d, want one active read and one bounded final read", got)
+				}
+				reporter.record(streamzRecord{metric: "ec"})
+				if len(reporter.pending) != 0 {
+					t.Fatal("closed reporter retained new records")
+				}
+			})
 		})
-		<-started
-		reporter.close()
-		reporter.close()
-		reporter.record(streamzRecord{metric: "ec"})
-		if len(reporter.pending) != 0 {
-			t.Fatal("closed reporter retained new records")
-		}
-	})
+	}
 }
 
 func TestGoPageColdStartCatalogAndReloadCache(t *testing.T) {

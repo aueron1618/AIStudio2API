@@ -64,7 +64,7 @@ func TestAnthropicSearchUsesAdmittedKeySnapshot(t *testing.T) {
 				return testEventStream(aistudio.Event{Kind: aistudio.EventGrounding, Grounding: &aistudio.GroundingMetadata{
 					WebSearchQueries: []string{"test"}, Chunks: []aistudio.GroundingChunk{source},
 				}}, aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "stop"}), nil
-			}}, Config{APIKey: "unused", APIKeys: func() (string, map[string][]string) {
+			}}, Config{APIKey: "unused", APIKeyState: func() (string, map[string][]string) {
 				reads++
 				return current, nil
 			}})

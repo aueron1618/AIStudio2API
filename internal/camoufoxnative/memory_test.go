@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/mozjs"
 )
@@ -305,18 +307,36 @@ func TestProtectedXHRPreservesSplitSurrogate(t *testing.T) {
 	}
 }
 
-func armGeneratedTestXHR(t *testing.T, vm *protectedTestVM, pending bool) {
-	t.Helper()
-	runProtectedJS(t, vm, "("+protectedCancel+")(page, 'test')")
-	runProtectedJS(t, vm, `
-var window = globalThis, finishProof;
-var default_MakerSuite = {proof(service, digest) { page.digest = digest; return `+map[bool]string{true: `new Promise(resolve => finishProof = resolve)`, false: `Promise.resolve('!fresh')`}[pending]+`; }};
-page = {key: 'proof', original: default_MakerSuite.proof};
-messages = [];
-var originalOpen = XMLHttpRequest.prototype.open;
-`)
-	runProtectedJS(t, vm, "("+generateArmFunction+")(page, 'test', 'binding', '[', ']', value => messages.push(value))")
-	runProtectedJS(t, vm, `request = page.requests.get('test'); default_MakerSuite.proof({}, 'wrong').catch(() => {})`)
+func TestGenerateResponseBodyReleasesReadBuffers(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	body := &generateResponseBody{ctx: ctx, cancel: cancel, done: true, buffer: []byte("abc")}
+	defer body.Close()
+	if n, err := body.Read(nil); n != 0 || err != nil || len(body.buffer) != 3 {
+		t.Fatal("empty read consumed buffered data")
+	}
+	got, err := io.ReadAll(body)
+	if err != nil || string(got) != "abc" || body.buffer != nil {
+		t.Fatalf("read = %q, %v; buffer = %v", got, err, body.buffer)
+	}
+	body.buffer, body.tail = []byte("unread"), []byte("suffix")
+	if err := body.Close(); err != nil || body.buffer != nil || body.tail != nil || ctx.Err() == nil {
+		t.Fatal("close did not cancel the read and discard its buffers")
+	}
+}
+
+func TestGenerateCancelCallsRegisteredHandler(t *testing.T) {
+	vm := mockProtectedXHR(t)
+	got := runProtectedJS(t, vm, `(() => {
+  let calls = 0;
+  const view = {requests: new Map([['active', {cancel() { calls++; }}]])};
+  const cancel = `+generateCancelFunction+`;
+  cancel(view, 'missing');
+  cancel(view, 'active');
+  return calls;
+})()`)
+	if got.Number != 1 {
+		t.Fatalf("cancel called the active handler %v times", got.Number)
+	}
 }
 
 func TestGeneratePromptHeadPreservesCharacterBoundaries(t *testing.T) {
@@ -332,81 +352,89 @@ func TestGeneratePromptHeadPreservesCharacterBoundaries(t *testing.T) {
 	}
 }
 
-func TestGeneratePumpSharesByteBoundsAndReleasesCallbacks(t *testing.T) {
-	vm := mockProtectedXHR(t)
-	armGeneratedTestXHR(t, vm, false)
-	runProtectedJS(t, vm, `xhr = new XMLHttpRequest(); xhr.open('POST', '`+aiStudioOrigin+generateContentPath+`'); xhr.send('old-body')`)
-	if !runProtectedJS(t, vm, `request.started && xhr.body === '["!fresh"]' && page.digest === 'binding' && JSON.parse(messages[0]).sent`).Bool {
-		t.Fatal("Run did not use the page proof or replace the wire proof field")
-	}
-	input := strings.Repeat("a\u4e2d\U00020000", 10*protectedChunkBytes/8)
-	if err := vm.cx.Set(vm.global, "input", mozjs.String(input)); err != nil {
-		t.Fatal(err)
-	}
-	runProtectedJS(t, vm, `advance(input, true)`)
-	if n := runProtectedJS(t, vm, `messages.filter(value => !value.startsWith('{')).length`).Number; n != 8 {
-		t.Fatalf("Generate queued %g chunks before credit", n)
-	}
-	runProtectedJS(t, vm, "("+protectedGrant+")(page, 'test', '4')")
-	var messages []string
-	if err := json.Unmarshal([]byte(runProtectedJS(t, vm, `JSON.stringify(messages)`).String), &messages); err != nil {
-		t.Fatal(err)
-	}
-	var output []byte
-	done := false
-	for _, value := range messages {
-		if strings.HasPrefix(value, "{") {
-			var message protectedMessage
-			if err := json.Unmarshal([]byte(value), &message); err != nil || message.Error != "" {
-				t.Fatalf("Generate control %s: %v", value, err)
-			}
-			done = done || message.Done
-			continue
+func newTestGenerateBody(t *testing.T) *generateResponseBody {
+	t.Helper()
+	worker := &Worker{}
+	ctx, cancel := context.WithCancel(t.Context())
+	body := &generateResponseBody{ctx: ctx, cancel: cancel, session: &generateSession{
+		worker: worker, streamChannelID: "test", streamChannel: worker.openBridgeStream("test"),
+	}}
+	t.Cleanup(func() {
+		if err := body.Close(); err != nil {
+			t.Error(err)
 		}
-		data, err := decodeProtectedData(value)
-		if err != nil {
-			t.Fatal(err)
-		}
-		output = append(output, data...)
+	})
+	return body
+}
+
+func TestGenerateResponseBodyReadsQueuedChunks(t *testing.T) {
+	body := newTestGenerateBody(t)
+	stream := body.session.streamChannel
+	want := []byte("a\u4e2d\U00020000z")
+	// Split inside both multibyte characters, then read after the producer has finished.
+	for _, chunk := range [][]byte{want[:2], want[2:5], want[5:]} {
+		stream.push(base64.StdEncoding.EncodeToString(chunk))
 	}
-	if !done || string(output) != input {
-		t.Fatal("Generate stream was truncated or crossed UTF-8 byte boundaries")
+	stream.push(`{"done":true}`)
+	got, err := io.ReadAll(body)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("read = %q, %v; want %q", got, err, want)
 	}
-	if !runProtectedJS(t, vm, `request.xhr === null && request.cancel === null && page.requests.size === 0 && xhr.responseText === '' && [...xhr.listeners.values()].every(value => value.size === 0) && XMLHttpRequest.prototype.open === originalOpen`).Bool {
-		t.Fatal("Generate completion retained callbacks, request roots, or hooks")
+	if !body.completed || len(body.session.worker.bridgeStreams) != 0 {
+		t.Fatal("end of stream did not finish and unregister the response")
 	}
 }
 
-func TestGenerateCancelDoesNotRearmLateProof(t *testing.T) {
-	vm := mockProtectedXHR(t)
-	armGeneratedTestXHR(t, vm, true)
-	if !runProtectedJS(t, vm, `request.started === true && request.xhr === null`).Bool {
-		t.Fatal("Run must be marked as started while its page proof is still pending")
-	}
-	runProtectedJS(t, vm, "("+protectedCancel+")(page, 'test')")
-	runProtectedJS(t, vm, `finishProof('!late')`)
-	if !runProtectedJS(t, vm, `default_MakerSuite.proof === page.original && XMLHttpRequest.prototype.open === originalOpen && request.xhr === null && page.requests.size === 0 && messages.length === 1 && JSON.parse(messages[0]).error.includes('AbortError')`).Bool {
-		t.Fatal("late proof reinstalled a canceled Run hook")
-	}
-}
-
-func TestGenerateFailureWakesBackpressureAndDetachesListeners(t *testing.T) {
-	for _, failure := range []string{"error", "abort", "send"} {
-		t.Run(failure, func(t *testing.T) {
-			vm := mockProtectedXHR(t)
-			armGeneratedTestXHR(t, vm, false)
-			if failure == "send" {
-				runProtectedJS(t, vm, `sendError = true`)
+func TestGenerateResponseBodyReportsStreamFailure(t *testing.T) {
+	for _, name := range []string{"error frame", "disconnect"} {
+		t.Run(name, func(t *testing.T) {
+			body := newTestGenerateBody(t)
+			stream := body.session.streamChannel
+			stream.push(base64.StdEncoding.EncodeToString([]byte("partial")))
+			wantErr := "interrupted"
+			if name == "disconnect" {
+				stream.finish(io.ErrUnexpectedEOF, false)
+				wantErr = io.ErrUnexpectedEOF.Error()
+			} else {
+				stream.push(`{"error":"interrupted"}`)
 			}
-			runProtectedJS(t, vm, `xhr = new XMLHttpRequest(); xhr.open('POST', '`+aiStudioOrigin+generateContentPath+`'); try { xhr.send('body') } catch (_) {}`)
-			if failure != "send" {
-				runProtectedJS(t, vm, `advance('x'.repeat(9 * 65536), false); messages = []; xhr.fire('`+failure+`')`)
+			got, err := io.ReadAll(body)
+			if string(got) != "partial" || err == nil || err.Error() != wantErr {
+				t.Fatalf("read = %q, %v; want partial data and error %q", got, err, wantErr)
 			}
-			if !runProtectedJS(t, vm, `request.xhr === null && request.resume === null && page.requests.size === 0 && xhr.responseText === '' && [...xhr.listeners.values()].every(value => value.size === 0) && messages.some(value => value.startsWith('{') && JSON.parse(value).error)`).Bool {
-				t.Fatal("failed Generate retained an XHR or its callback closures")
+			if body.completed || len(body.session.worker.bridgeStreams) != 0 {
+				t.Fatal("failed response was marked complete or remained registered")
 			}
 		})
 	}
+}
+
+func TestGenerateResponseBodyCloseUnblocksRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		body := newTestGenerateBody(t)
+		released := 0
+		body.release = func(completed, call bool) {
+			released++
+			if completed || call {
+				t.Error("unread response released as complete or containing a call")
+			}
+		}
+		read := make(chan error, 1)
+		go func() {
+			_, err := body.Read(make([]byte, 1))
+			read <- err
+		}()
+		synctest.Wait()
+		if err := body.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-read; !errors.Is(err, context.Canceled) {
+			t.Fatalf("blocked read returned %v, want cancellation", err)
+		}
+		if err := body.Close(); err != nil || released != 1 || len(body.session.worker.bridgeStreams) != 0 {
+			t.Fatalf("close = %v; releases = %d, registered streams = %d", err, released, len(body.session.worker.bridgeStreams))
+		}
+	})
 }
 
 func BenchmarkDecodeProtectedData(b *testing.B) {
