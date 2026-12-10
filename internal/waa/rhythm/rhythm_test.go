@@ -18,7 +18,7 @@ func TestNewRhythmsDistinct(t *testing.T) {
 		for name, pair := range map[string]struct {
 			got  float64
 			from []float64
-		}{"press": {value.Press, official.press}, "hold": {value.Hold, official.hold}, "proof": {value.Proof, official.proof}, "control": {value.Control, official.control}, "key": {value.Key, official.key}, "release": {value.Release, official.release}} {
+		}{"press": {value.Press, official.press}, "hold": {value.Hold, official.hold}, "proof": {value.Proof, official.proof}, "control": {value.Control, []float64{official.controlDist.low, official.controlDist.high}}, "key": {value.Key, []float64{official.keyDist.low, official.keyDist.high}}, "release": {value.Release, []float64{official.relDist.low, official.relDist.high}}, "pasteLead": {value.PasteLead, official.pasteLeadRange[:]}, "rerunHover": {value.RerunHover, official.rerunHoverRange[:]}} {
 			if pair.got < slices.Min(pair.from) || pair.got > slices.Max(pair.from) {
 				t.Fatalf("%s=%.2f 超出官网现场 %v", name, pair.got, pair.from)
 			}

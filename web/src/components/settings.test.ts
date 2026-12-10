@@ -137,6 +137,7 @@ const config: ServiceConfig = {
   media_base_url: '',
   build_chat_models: true,
   build_chat_protocol: 'auto',
+  build_chat_accounts: '',
   hide_models: '',
   generate_content_accounts: '',
   sillytavern_api_keys: '',

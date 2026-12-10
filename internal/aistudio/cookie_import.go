@@ -104,7 +104,10 @@ func ParseCookieImport(raw string) (StorageState, error) {
 	if _, err := NewSigner().Authorization(state); err != nil {
 		return StorageState{}, fmt.Errorf("%w: 不完整或已过期，需要 SAPISID、__Secure-1PAPISID 和 __Secure-3PAPISID", ErrLoginCookieMissing)
 	}
-	return state, nil
+	if state.HasBoundSessionCookie() {
+		state.MarkDeviceBound()
+	}
+	return state, state.Validate()
 }
 
 func parseImportCookieJSON(text string) ([]StateCookie, error) {
@@ -122,22 +125,44 @@ func parseImportCookieJSON(text string) ([]StateCookie, error) {
 		StateCookie
 		Expires        *float64 `json:"expires"`
 		ExpirationDate *float64 `json:"expirationDate"`
+		Session        bool     `json:"session"`
+		PartitionKey   any      `json:"partitionKey"`
 	}
 	if json.Unmarshal(raw, &items) != nil {
 		return nil, fmt.Errorf("Cookie JSON 必须是 Cookie 对象数组或包含 cookies 数组的对象")
 	}
+	if len(items) > maxImportCookies {
+		return nil, fmt.Errorf("一次最多导入 %d 条 Cookie", maxImportCookies)
+	}
 	cookies := make([]StateCookie, 0, len(items))
 	for _, item := range items {
+		if hasPartitionKey(item.PartitionKey) {
+			continue
+		}
 		cookie := item.StateCookie
 		cookie.Expires = -1
-		if item.Expires != nil {
+		if !item.Session && item.Expires != nil {
 			cookie.Expires = *item.Expires
-		} else if item.ExpirationDate != nil {
+		} else if !item.Session && item.ExpirationDate != nil {
 			cookie.Expires = *item.ExpirationDate
 		}
 		cookies = append(cookies, cookie)
 	}
 	return cookies, nil
+}
+
+// hasPartitionKey 报告导出的 Cookie 是否带有非空分区键，带分区键的 Cookie 不覆盖未分区登录 Cookie
+func hasPartitionKey(raw any) bool {
+	switch value := raw.(type) {
+	case nil:
+		return false
+	case string:
+		return strings.TrimSpace(value) != ""
+	case map[string]any:
+		return len(value) > 0
+	default:
+		return true
+	}
 }
 
 func parseImportCookieText(text string) ([]StateCookie, error) {

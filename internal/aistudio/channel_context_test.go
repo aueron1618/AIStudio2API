@@ -127,6 +127,62 @@ func TestSelectionScopePreservesAdmittedAccountsAndChannel(t *testing.T) {
 	}
 }
 
+func TestBuildChatAccountsPreservesKeyAndChannelScopes(t *testing.T) {
+	models := []Model{
+		{ID: "shared", Methods: []string{"generateContent"}},
+		{ID: "shared-build", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"assistant_route": true}},
+	}
+	accounts := []*Account{
+		{ID: "ordinary", Config: AccountConfig{Enabled: true}, State: AccountReady, Models: models},
+		{ID: "dedicated", Config: AccountConfig{Enabled: true}, State: AccountReady, Models: models},
+	}
+	pool := NewAccountPool(accounts, 1)
+	pool.SetUpstreamChannels([]Channel{ChannelPlayground, ChannelBuild})
+	pool.SetBuildChatAccounts([]string{"dedicated"})
+	pool.SetAPIKeyAccounts(map[string][]string{"ordinary-key": {"ordinary"}, "build-key": {"dedicated"}})
+	for _, account := range accounts {
+		if err := pool.SetBuildCatalog(account.ID, models[:1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []struct {
+		model, key  string
+		channel     Channel
+		wantAccount string
+	}{
+		{"shared", "", ChannelPlayground, "ordinary"},
+		{"shared", "", ChannelBuild, "ordinary"},
+		{"shared-build", "", ChannelBuild, "dedicated"},
+		{"shared", "build-key", ChannelBuild, ""},
+		{"shared-build", "ordinary-key", ChannelBuild, ""},
+		{"shared-build", "build-key", ChannelPlayground, ""},
+	} {
+		ctx := ContextWithAPIKey(ContextWithChannel(t.Context(), test.channel), test.key)
+		lease, waitable, err := pool.TryAcquireFor(ctx, AccountSelection{ModelID: test.model, Method: "generateContent"})
+		if test.wantAccount == "" {
+			if lease != nil || waitable || err != nil && !errors.Is(err, ErrNoEligibleAccount) {
+				t.Fatalf("model=%s key=%s channel=%s escaped scope: lease=%v err=%v", test.model, test.key, test.channel, lease, err)
+			}
+			continue
+		}
+		if err != nil || lease == nil || lease.Account().ID != test.wantAccount {
+			t.Fatalf("model=%s key=%s channel=%s lease=%v err=%v", test.model, test.key, test.channel, lease, err)
+		}
+		if err := lease.Release(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := pool.ScopedSelectionSnapshot()
+	pool.SetBuildChatAccounts([]string{"ordinary"})
+	selection := AccountSelection{ModelID: "shared-build", Method: "generateContent"}
+	if got := snapshot(t.Context(), selection); !slices.Equal(got.AllowedAccountIDs, []string{"dedicated"}) {
+		t.Fatalf("hot update changed the old scope snapshot: %+v", got)
+	}
+	if got := pool.ScopedSelection(t.Context(), selection); !slices.Equal(got.AllowedAccountIDs, []string{"ordinary"}) {
+		t.Fatalf("new scope snapshot did not use the hot update: %+v", got)
+	}
+}
+
 func TestModelRestrictionDoesNotOverrideURLChannel(t *testing.T) {
 	model := Model{ID: "shared", Methods: []string{"generateContent"}}
 	account := &Account{ID: "account", Config: AccountConfig{Enabled: true}, State: AccountReady, Models: []Model{model}, modelAccessGeneration: 1}

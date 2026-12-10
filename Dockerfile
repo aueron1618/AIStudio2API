@@ -9,7 +9,7 @@ FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS build
 ARG TARGETARCH
 ARG VERSION=dev
 ARG ZIG=0.16.0
-ARG SPIDERMONKEY=v159.0-aistudio2api.3
+ARG SPIDERMONKEY=v159.0-aistudio2api.4
 ARG LIBWEBP=v1.6.0-aistudio2api.1
 RUN apt-get update && apt-get install -y --no-install-recommends xz-utils && rm -rf /var/lib/apt/lists/* \
     && mkdir /opt/spidermonkey /opt/libwebp \
@@ -31,14 +31,6 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
     go build -mod=readonly -trimpath -tags netgo,osusergo \
     -ldflags="-s -w -X $(go list -m)/internal/app.version=${VERSION} -linkmode external -extldflags '-static -Wl,--strip-all -Wl,--gc-sections'" -o /out/aistudio2api ./cmd/aistudio2api
 
-# The font pruner runs on the build platform; it never enters the runtime image.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS browser-tools
-WORKDIR /src
-COPY go.mod go.sum ./
-COPY cmd/prune-camoufox/ ./cmd/prune-camoufox/
-RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/prune-camoufox ./cmd/prune-camoufox
-
 # Download on the build platform; select the browser archive for the target platform.
 FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS browser-download
 ARG TARGETARCH
@@ -46,31 +38,38 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && rm -rf /var/lib/apt/lists/*
 # Keep the bundled browser aligned with the version used by the Go downloader.
 COPY internal/camoufoxnative/download.go /tmp/camoufox-download.go
-COPY internal/camoufoxnative/windows_profile.json internal/camoufoxnative/windows_fonts.json /tmp/
-COPY --from=browser-tools /out/prune-camoufox /usr/local/bin/prune-camoufox
-# Keep all fingerprint fonts, aliases and locale fallbacks without altering any glyphs.
+# Install the published browser and Windows font archives without pruning either.
 RUN set -eux; \
-    version="$(sed -n 's/^const camoufoxRelease = "\([^"]*\)"$/\1/p' /tmp/camoufox-download.go)"; \
-    test -n "$version"; \
     case "$TARGETARCH" in \
         amd64) arch=x86_64 ;; \
         arm64) arch=arm64 ;; \
         *) echo "Unsupported Camoufox architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
-    curl --fail --location --retry 3 --connect-timeout 30 --max-time 1800 \
-        "https://github.com/Mag1cFall/camoufox/releases/download/v${version}/camoufox-${version}-lin.${arch}.tar.zst" \
-        --output /tmp/camoufox.tar.zst; \
-    mkdir -p /opt/camoufox; \
+    release_value() { sed -nE 's/^[[:blank:]]*((const|var)[[:blank:]]+)?'"$1"'[[:blank:]]*=[[:blank:]]*"([^"]+)"$/\3/p' /tmp/camoufox-download.go; }; \
+    base_url="$(release_value camoufoxDownloadBaseURL)"; \
+    version="$(release_value camoufoxRelease)"; \
+    fonts_release="$(release_value camoufoxWinFontsRelease)"; \
+    fonts_asset="$(release_value camoufoxWinFontsAsset)"; \
+    fonts_sha256="$(release_value camoufoxWinFontsSHA256)"; \
+    browser_sha256="$(sed -nE 's/^[[:blank:]]*"lin\.'"$arch"'":[[:blank:]]*"([0-9a-f]{64})",$/\1/p' /tmp/camoufox-download.go)"; \
+    if [ -z "$base_url" ] || [ -z "$version" ] || [ -z "$fonts_release" ] || [ -z "$fonts_asset" ] || [ -z "$fonts_sha256" ] || [ -z "$browser_sha256" ]; then \
+        echo "Missing Camoufox release metadata for $TARGETARCH" >&2; exit 1; \
+    fi; \
+    download() { curl --fail --location --retry 3 --connect-timeout 30 --max-time 1800 --output "$1" "$2"; }; \
+    download /tmp/camoufox.tar.zst "$base_url/v$version/camoufox-$version-lin.$arch.tar.zst"; \
+    download /tmp/camoufox-fonts.tar.zst "$base_url/$fonts_release/$fonts_asset"; \
+    printf '%s  %s\n' "$browser_sha256" /tmp/camoufox.tar.zst "$fonts_sha256" /tmp/camoufox-fonts.tar.zst | sha256sum --strict --check -; \
+    mkdir -p /opt/camoufox/fonts; \
     tar --zstd -xf /tmp/camoufox.tar.zst -C /opt/camoufox; \
+    tar --zstd --skip-old-files -xf /tmp/camoufox-fonts.tar.zst -C /opt/camoufox/fonts; \
     test -f /opt/camoufox/camoufox-bin; \
-    test -f /opt/camoufox/application.ini; \
-    test -f /opt/camoufox/fontconfig/windows/fonts.conf; \
-    test -f /opt/camoufox/fonts/groups.json; \
-    prune-camoufox -root /opt/camoufox -profile /tmp/windows_profile.json -font-data /tmp/windows_fonts.json; \
-    test -s /opt/camoufox/fonts.sha256; \
-    du -sh /opt/camoufox; \
+    test -s /opt/camoufox/application.ini; \
+    test -s /opt/camoufox/fontconfig/windows/fonts.conf; \
+    test -s /opt/camoufox/fonts/groups.json; \
+    test -s /opt/camoufox/fonts/TwemojiMozilla.ttf; \
+    (cd /opt/camoufox && find fonts fontconfig/windows -type f -exec sha256sum -- {} + > fonts.sha256); \
     chmod 755 /opt/camoufox/camoufox-bin; \
-    rm /tmp/camoufox.tar.zst /tmp/camoufox-download.go /tmp/windows_profile.json /tmp/windows_fonts.json
+    rm /tmp/camoufox.tar.zst /tmp/camoufox-fonts.tar.zst /tmp/camoufox-download.go
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \

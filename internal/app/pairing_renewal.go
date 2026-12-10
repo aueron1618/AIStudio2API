@@ -67,6 +67,14 @@ func writePairingRenewal(directory string, renewal pairingRenewal) error {
 	return os.Rename(file.Name(), filepath.Join(directory, pairingRenewalName))
 }
 
+// removePairingRenewal 删除账户目录中的配对续签记录，非配对重新导入或浏览器登录后不再保留旧配对标记
+func removePairingRenewal(directory string) error {
+	if err := os.Remove(filepath.Join(directory, pairingRenewalName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // hasPairingRenewal 表示账户目录保存了远程配对的续签凭据
 func hasPairingRenewal(directory string) bool {
 	renewal, err := readPairingRenewal(directory)

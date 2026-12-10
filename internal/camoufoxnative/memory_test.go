@@ -357,7 +357,7 @@ func newTestGenerateBody(t *testing.T) *generateResponseBody {
 	worker := &Worker{}
 	ctx, cancel := context.WithCancel(t.Context())
 	body := &generateResponseBody{ctx: ctx, cancel: cancel, session: &generateSession{
-		worker: worker, streamChannelID: "test", streamChannel: worker.openBridgeStream("test"),
+		worker: worker, streamChannelID: "test", streamChannel: worker.openBridgeStream("test").channel,
 	}}
 	t.Cleanup(func() {
 		if err := body.Close(); err != nil {

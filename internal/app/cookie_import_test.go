@@ -226,17 +226,20 @@ func TestCookieDiscoveryKeepsImportedAndRestrictedAccountsDistinct(t *testing.T)
 
 func TestAdminCookieImportPublishAndRollback(t *testing.T) {
 	for _, test := range []struct {
-		name       string
-		method     string
-		failWorker bool
-		closeError string
+		name        string
+		method      string
+		failWorker  bool
+		closeError  string
+		deviceBound bool
 	}{
-		{"publish", "", false, ""},
-		{"explicit-browser", "browser", false, ""},
-		{"rollback", "", true, ""},
-		{"cleanup-warning", "", false, "cookie-secret cleanup failed"},
-		{"http-publish", "http", false, ""},
-		{"http-rollback", "http", true, ""},
+		{"publish", "", false, "", false},
+		{"explicit-browser", "browser", false, "", false},
+		{"rollback", "", true, "", false},
+		{"cleanup-warning", "", false, "cookie-secret cleanup failed", false},
+		{"http-publish", "http", false, "", false},
+		{"http-rollback", "http", true, "", false},
+		{"browser-device-bound", "browser", false, "", true},
+		{"http-device-bound", "http", false, "", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -245,6 +248,10 @@ func TestAdminCookieImportPublishAndRollback(t *testing.T) {
 			state, err := aistudio.ParseCookieImport(header)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if test.deviceBound {
+				// Verification may remove the marker cookie without unbinding the session.
+				state.SetAuthExtension(aistudio.AuthExtension{DeviceBound: true})
 			}
 			driver := &cookieLoginStub{
 				result:      aistudio.IsolatedLoginResult{Email: "New@Example.com", StorageState: state, CloseError: test.closeError},
@@ -348,6 +355,9 @@ func TestAdminCookieImportPublishAndRollback(t *testing.T) {
 			extension, exists, err := stored.AuthExtension()
 			if err != nil || !exists || extension.Source.Email != account.ID || extension.Source.Browser != "cookie" || extension.OAuth != nil {
 				t.Fatal("incorrect imported identity")
+			}
+			if extension.DeviceBound != test.deviceBound {
+				t.Fatal("import lost the verified device-bound session marker")
 			}
 			loaded, err := admin.store.Load()
 			if err != nil || len(loaded) != 1 || loaded[0].ID != account.ID || loaded[0].Config.AuthUser != 2 {

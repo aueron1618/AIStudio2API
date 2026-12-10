@@ -111,7 +111,7 @@ func TestSignBoundRefresh(t *testing.T) {
 // TestBoundRefreshStatusError 验证按 Chromium RegistrationFetcher 把 3xx 与 4xx（429 除外）归为会话被拒绝
 func TestBoundRefreshStatusError(t *testing.T) {
 	for status, rejected := range map[int]bool{302: true, 400: true, 401: true, 403: true, 429: false, 500: false, 503: false} {
-		if got := errors.Is(boundRefreshStatusError(status), ErrBoundSessionRejected); got != rejected {
+		if got := errors.Is(boundRefreshStatusError(status, ""), ErrBoundSessionRejected); got != rejected {
 			t.Fatalf("HTTP %d 被拒绝=%t，期望 %t", status, got, rejected)
 		}
 	}

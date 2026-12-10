@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 )
 
 const (
@@ -53,7 +54,10 @@ func (worker *Worker) acquireFunctionChat(contents []json.RawMessage) (*chatTab,
 	if tab == nil {
 		return nil, ErrFunctionTabUnavailable
 	}
+	stopIdlePrepare(tab)
+	stopExtraTabTimer(tab)
 	tab.busy = true
+	tab.awaitingFunctionUntil = time.Time{}
 	worker.useTab(tab.contextID)
 	return tab, nil
 }

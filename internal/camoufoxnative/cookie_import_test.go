@@ -74,7 +74,7 @@ func TestBrowserCloseAlwaysTerminatesTreeBeforeProfileRemoval(t *testing.T) {
 
 func TestBrowserCloseFailureRetainsProfileForRetry(t *testing.T) {
 	profile := t.TempDir()
-	lock := flock.New(filepath.Join(profile, ".lock"))
+	lock := flock.New(filepath.Join(profile, profileLockName))
 	if err := lock.Lock(); err != nil {
 		t.Fatal(err)
 	}

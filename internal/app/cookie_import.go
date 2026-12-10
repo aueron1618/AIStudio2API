@@ -116,7 +116,8 @@ func (admin *runtimeAdmin) ImportCookieAccount(ctx context.Context, input api.Co
 	}
 	// 仅记录实际识别的身份，不保留导入文本可能伪造的扩展信息。
 	result.StorageState.SetAuthExtension(aistudio.AuthExtension{
-		Source: aistudio.AuthSource{Browser: "cookie", Email: accountConfig.Label},
+		Source:      aistudio.AuthSource{Browser: "cookie", Email: accountConfig.Label},
+		DeviceBound: result.StorageState.DeviceBoundSession(),
 	})
 	if err := admin.rejectRestrictedAccount(accountConfig.Label); err != nil {
 		return api.AdminAccount{}, err

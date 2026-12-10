@@ -157,7 +157,7 @@ npm.cmd --prefix web run build
 
 浏览器登录与重新登录的显示方式由服务端按请求决定：
 
-- Linux 上 `DISPLAY` 与 `WAYLAND_DISPLAY` 都为空，或管理请求来自非回环地址、带 `Forwarded` 或 `X-Forwarded-For` 头时，使用管理页面登录窗口
+- Linux 上 `DISPLAY` 与 `WAYLAND_DISPLAY` 都为空，或管理请求来自非回环地址、带 `Forwarded`、`X-Forwarded-For` 或 `X-Real-IP` 头时，使用管理页面登录窗口
 - 其余情况在本机打开可见 Camoufox 窗口
 
 管理页面为每次登录生成随机 ID，在 `POST /api/accounts` 或 `POST /api/accounts/{id}/login` 的 body 中以 `view` 带上该 ID，同时连接 `GET /api/login-view/{ID}` 的 WebSocket，两者在服务端取得同一个登录窗口。使用登录窗口时：
@@ -223,6 +223,7 @@ Chrome 导入先验证真实邮箱，再对同邮箱账户原地更新认证材�
 
 - `--proxy` 会同时固定到新账户的初始化、WAA 与业务请求，接受 HTTP、HTTPS 或 SOCKS5 URL，代理认证写在 URL 的 `user:password@` 部分；未指定时导入与登录使用 `PROXY` 中的第一个代理，新账户不设账户代理
 - `--locale` 和 `--timezone` 设置账户环境；未指定的项按 setup 出口（`--proxy`，未指定时为 `PROXY` 中的第一个代理或直连）的地理位置填写，命令输出出口 IP、国家与采用的语言和时区；`--remote` 上传的账户由远程实例按它的出口填写
+- `--timezone` 不是有效的 IANA 时区名时命令报错退出；`account.json` 中的时区无效或为 `Local` 时，服务记录告警并按 `UTC` 运行，不改写文件
 
 Camoufox 按以下顺序定位，只使用发行目录 `application.ini` 中 `Version` 与程序固定版本相同的 Camoufox：
 
@@ -234,12 +235,14 @@ Camoufox 按以下顺序定位，只使用发行目录 `application.ini` 中 `Ve
 版本不符的候选被跳过。都没有时自动下载当前平台的固定版本：
 
 - 连接中断、停滞（连续 30 秒没有收到数据）或服务端返回 5xx 时，依次等 1、2、4、8 秒后从断点续传，共尝试 5 次
-- 下载失败时，错误给出发行包地址与 `runtime/camoufox/` 的绝对路径；手动下载并解压到该目录后，之后的启动直接使用它
+- 下载完成后校验 SHA-256，流式解压期间并行将 `omni.ja` 与 `browser/omni.ja` 重压为 DEFLATE
+- 下载失败时，错误给出发行包地址与 `runtime/camoufox/` 的绝对路径（Linux 与 macOS 同时给出 Windows 字体分包地址与 `runtime/camoufox-win-fonts/fonts-win-v1/` 的绝对路径）；手动下载并解压到对应目录后，之后的启动直接使用它
+- Linux 与 macOS 经 `CAMOUFOX_PATH` 或 `runtime/camoufox/` 定位到已有浏览器时，如字体目录缺少 Windows 字体分组或 `TwemojiMozilla.ttf`，自动复用或下载 `runtime/camoufox-win-fonts/fonts-win-v1/` 硬链接补齐，已齐时只做存在性检查
 
 各平台发行包的字体：
 
 - Windows 发行包的 `fonts` 目录只带 Firefox 自带的 Twemoji，页面使用系统字体
-- Linux 与 macOS 发行包带 Windows 指纹读取的字体分组，Linux 上服务按其中的 `groups.json` 生成 fontconfig
+- Linux 与 macOS 首次安装时另下载独立的 Windows 指纹字体分包到 `runtime/camoufox-win-fonts/` 并跨版本复用，安装 Camoufox 时硬链接到 `runtime/camoufox/`（Linux 保留分组目录与 `groups.json` 供生成 fontconfig，macOS 扁平放入 `Contents/Resources/fonts/`）
 
 Camoufox 启动失败时的错误：
 
@@ -293,7 +296,8 @@ web/                     Vue 3、TypeScript、Vite+ 和 Tailwind CSS 源码
 docs/                    开发流程与私有协议说明
 build/                   应用图标、Windows 资源、macOS Info.plist 与 Linux 打包配置
 auth/                    每账户配置、认证状态和可恢复运行状态
-runtime/camoufox/        Release 使用的 Camoufox 运行时
+runtime/camoufox/           Release 使用的 Camoufox 运行时
+runtime/camoufox-win-fonts/ Linux 与 macOS 跨版本复用的 Windows 指纹字体分包
 runtime/requests.db      请求用量账本与可选正文
 runtime/states.db        Responses、Interactions 与 Chat 音频回复的续接节点
 runtime/prompts.db       Playground 对话
@@ -387,6 +391,8 @@ profile、缓存与进程：
 
 - 每个 runtime 使用关闭时删除的临时 profile；创建临时 profile 的进程在 profile 内持有锁文件，运行时装配时删除锁已释放的遗留 profile
 - HTTP 磁盘缓存写入账户目录的 `camoufox-cache/`，同一账户重启时复用官网静态资源；同一账户同时存在的第二个 runtime 使用临时 profile 内的缓存；账户缓存由后台关闭中的旧 Worker 占用时，新 runtime 在载入页面前等它释放
+- Firefox 启动缓存（`startupCache` 与 `compatibility.ini`）按 Camoufox 的版本、BuildID 与界面语言保存在 `auth/.camoufox-startup-cache/<版本>-<BuildID>-<语言>/`，新 profile 从中硬链接（跨卷时复制），浏览器干净退出后写回，Camoufox 升级后删除旧版本的目录；账户目录下旧版留下的 `cloak-profile/` 在启动时删除
+- Windows 上服务启动时在后台删除精确指向本产品 Camoufox（通过版本校验的 `CAMOUFOX_PATH` 与 `runtime/camoufox/` 中已安装的各版本）的跳转列表与通知中心注册项、目标为其中 `private_browsing.exe` 的开始菜单快捷方式，以及系统临时目录中无人占用的旧版 `aistudio2api-account-login-*` 登录目录；解析不到本产品的 Camoufox 时不清理
 - Windows 上每个 Camoufox 进程树加入服务进程持有的 Job，服务进程退出时由系统一并结束
 
 每个 runtime 以临时对话打开官网新对话页 `/prompts/new_chat?model=<模型>&temporary=true`：
@@ -490,6 +496,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `BUILD_NATIVE_NONSTREAM` | 自动路由的非流式请求优先 Build 原生单次调用；固定 URL 优先 | `true` |
 | `BUILD_CHAT_MODELS` | 关闭时公开 API 不列出或接受 `-build` 对话模型，不改变固定 Build 入口的通道路由；保存后立即生效 | `true` |
 | `BUILD_CHAT_PROTOCOL` | `-build` 对话模型使用的上游协议；保存后下一次请求生效 | `auto` |
+| `BUILD_CHAT_ACCOUNTS` | 专用于 `-build` 对话模型的账户，逗号分隔；自动选号与模型/API key 绑定取交集，指定账户、绑定文件和无模型操作不受限；保存后立即生效 | 空 |
 | `NONSTREAM_KEEPALIVE` | 非流式请求等待结果期间每 10 秒写出一个换行 | `true` |
 | `FAKE_STREAM` | 流式请求按非流式取得完整结果后再以流式输出 | `false` |
 | `YOUTUBE_LINKS` | 用户消息文本中的 YouTube 链接作为视频外部媒体发送 | `false` |
@@ -515,6 +522,8 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 
 `BUILD_CHAT_PROTOCOL` 取值 `auto`（默认，按账户页面启动数据 `TSDtV` 标志 `45831005` 自适应选择，缺省走 `legacy` 并告警一次）、`agency`（固定走 `AppletGenerationService/StreamRunAgentTask`）或 `legacy`（固定走 `MakerSuiteService/CodeAssistantOffline`）；无效值提示并按 `auto` 运行，出错不回退到另一套协议；保存后下一次请求生效。
 
+`BUILD_CHAT_ACCOUNTS` 包含号池现有账户且 `BUILD_CHAT_MODELS` 开启时，`-build` 模型的自动选号只在这些账户中进行，其余模型的自动选号排除这些账户，再与 `MODEL_ACCOUNTS`、`API_KEY_ACCOUNTS` 取交集；指定账户、绑定文件和没有模型的操作（文件上传、目录读取）不受此限制。留空时全部账户共用。
+
 `GET /api/config` 与 `PUT /api/config` 同时暴露保存值和当前生效值：
 
 | 字段 | 语义 |
@@ -526,7 +535,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `max_account_switches`、`account_switch_interval`、`max_quota_switches` | 换号判断使用保存后的非额度错误换号上限、最短间隔与额度换号上限 |
 | `routing_strategy`、`account_order`、`model_channels`、`model_accounts` | 保存后立即应用的路由策略、账户顺序、模型通道与账户约束；固定 URL 仍优先 |
 | `upstream_channels`、`build_native_nonstream` | 新请求使用保存后的通道启用范围及自动路由非流式偏好，固定 URL 不跨通道回退 |
-| `build_chat_models`、`build_chat_protocol` | 新请求使用保存后的 Build 对话模型开关与上游协议选择，不改变固定 URL 的通道约束 |
+| `build_chat_models`、`build_chat_protocol`、`build_chat_accounts` | 新请求使用保存后的 Build 对话模型开关、上游协议选择与专用账户约束，不改变固定 URL 的通道约束 |
 | `nonstream_keepalive`、`fake_stream` | 保存后立即作用于新请求的非流式保活与假流式设置 |
 | `youtube_links`、`strip_thought_signatures` | 新请求使用保存后的 YouTube 链接识别与历史思考签名剥离设置 |
 | `search_model_aliases` | 保存后立即作用于新请求与模型列表的搜索后缀型号开关 |
@@ -580,7 +589,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 - 登录有效期为 12 小时；登录时勾选“30 天内保持登录”的会话有效期为 30 天，保存在 `runtime/admin-sessions.json`，管理进程重启后仍有效
 - 退出登录撤销会话并结束它的管理 SSE 订阅
 
-登录关闭时，管理 API 使用回环来源与回环 Host 校验。远程管理通过 HTTPS 反向代理，代理保留 `Host` 并设置 `X-Forwarded-Proto: https`。生成 API 的访问密钥独立配置。
+登录关闭时，管理 API 使用回环来源与回环 Host 校验，带 `Forwarded`、`X-Forwarded-For` 或 `X-Real-IP` 头的请求按远程访问拒绝。不加转发头并把 `Host` 改写为回环地址的反向代理（nginx `proxy_pass http://127.0.0.1:2048;` 的默认配置）与本机访问无法区分，这样部署时开启管理登录。远程管理通过 HTTPS 反向代理，代理保留 `Host` 并设置 `X-Forwarded-Proto: https`。生成 API 的访问密钥独立配置。
 
 生成服务启动顺序如下。源码中的 `generation` 表示一次 Stop/Start 创建的生成服务实例：
 
@@ -628,7 +637,7 @@ POST /api/control/start
 | `camoufox-fingerprint.json` | 账户固定的浏览器指纹、语言、时区与点击和粘贴的事件节奏 | 首次运行生成，空值、窗口几何与字体按 Camoufox 官方启动器规则规范化，语音、WebGL 与媒体设备按真实 Windows 用户的分布生成，事件节奏按官网页面上可信点击与粘贴的事件间隔分布生成；重新登录和 WAA runtime 继续复用 |
 | `runtime-state.json` | 权益等级、模型资格、冷却与资源账户绑定 | 权益同步、首次模型结果或资源变化后原子写回 |
 | `catalog.json` | 最近一次同步的 ListModels 响应、Build 模型目录、官网隐藏模型与同步时刻 | 每次目录刷新成功后原子写回 |
-| `camoufox-cache/` | 该账户 Camoufox 的 HTTP 磁盘缓存（上限 32 MB，JS 字节码以 zlib 压缩存放）与 Firefox 启动缓存 | WAA runtime 运行期间独占写入，随账户目录删除 |
+| `camoufox-cache/` | 该账户 Camoufox 的 HTTP 磁盘缓存（上限 32 MB，JS 字节码以 zlib 压缩存放） | WAA runtime 运行期间独占写入，随账户目录删除 |
 
 `runtime-state.json` 的 `model_access` value 为 `{state,checked_at,reason?}`，成功状态为 `verified`；`cooldowns` value 为 `{until,reason?,level?}`，`level` 记录套餐限额的递增档位，旧状态省略时按未递增处理；`resources` value 保存 kind、name、mime、size、purpose、created_at 与可选 video 元数据。Drive file、视频任务、视频产物和 Bidi 恢复 token 保持创建账户粘性。视频任务保存公开 video object 的 model、seconds、size 与 UTC 创建时间，重启后可恢复这些字段及已绑定产物，不恢复未完成的生成。Veo 专用实现已移除，旧未完 Veo 任务不能继续轮询上游执行；已绑定文件仍按原账户读取。
 
@@ -793,7 +802,27 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。
 
 模型目录通过 `PageCatalogProvider.PageCatalog(ctx, accountID, reload)` 读取账户页面载入的 `GetLoggingContext`、`GetAiStudioBenefitTier` 与 `ListModels` 响应。有可复用 Worker 时读取当前目录，显式刷新可重载页面；新建临时页、冷启动与重载共用 `MAX_ACTIVE_WORKERS` 和 `WARM_STARTUP_CONCURRENCY`，满载时等待、重试或安全回收，不另开预算外页面。HTTP Cookie 导入只提交认证，不触发这条目录路径。
 
-启动期同步对 enabled 且处于 ready、busy 或 cooldown 的账户执行，缺少目录的账户可并发排队，已有目录的按权益从高到低、同权益按账户 ID 逐个读取，每项占用普通账户槽位并受上述页面预算约束。错误或空目录加入 generation 的 pending 集合；非空结果立即更新公共目录与账户状态，正数热池在 RUNNING 时继续预热。启动期结束后以单个 30 秒 ticker 重试 pending 账户，并从该轮开始每 24 小时按同样的顺序逐个刷新全部可用账户；没有空闲槽位或正在冷却的账户在本轮最后等到槽位空闲再读，不能绕过页面预算。请求模型不在目录且距上轮开始超过 10 分钟时可触发一轮刷新，请求等待首个账户结果，其余在后台继续。冷却项到期再试，需要登录、停用、不可用或已删除的账户退出重试；失败记录原因，成功记录模型数量。`modelRevision` 确保服务接收请求前已应用当前账户和配置版本。
+启动期同步：
+
+- 对全部 enabled 且处于 ready、busy 或 cooldown 的账户执行；还没有目录的账户可并发排队读取，已有目录的账户按权益从高到低、同权益按账户 ID 逐个读取；每个账户占用一个普通并发槽位，并受 `MAX_ACTIVE_WORKERS` 与 `WARM_STARTUP_CONCURRENCY` 的页面预算约束
+- 同步报错或返回空目录的账户进入 generation 内的 pending ID 集合
+- 每个非空结果立即更新公共目录、账户状态，正数热池在 RUNNING 期间继续预热 Worker
+
+运行期刷新：
+
+- 启动期同步结束后，单个 30 秒 ticker（定时器）重新载入可用的 pending 账户的页面
+- 同一循环从启动期同步开始时起每 24 小时按同样的顺序逐个重新载入全部 enabled 且处于 ready、busy 或 cooldown 的账户的页面；没有空闲槽位或正在冷却的账户在本轮最后等到槽位空闲再读，不能绕过页面预算；权益或目录变化时写回并发布账户与模型快照
+- 冷却中的任务保留到期再试；需要登录、停用、不可用或已删除的账户退出重试，重新登录或启用后由账户更新流程重新同步
+- 失败日志记录账户与原因，恢复成功记录模型数量
+
+请求的模型不在任何账户的目录中时：
+
+- 目录读取正在进行（启动期同步或巡检的一轮）时，请求等到该模型出现在某个账户的目录中或这一轮读完
+- 没有进行中的一轮且距上一轮开始已超过 10 分钟时，巡检立即开始一轮，请求同样等到该模型出现或这一轮读完再查找模型
+- 没有进行中的一轮且距上一轮开始不到 10 分钟时，重新载入权益最高的一个可调度账户的页面读取目录，读到该模型即继续请求并让巡检为其余账户读一轮；同一模型名 10 分钟内只这样读取一次
+- 等待最长为 `REQUEST_TIMEOUT`
+
+`modelRevision` 跟踪账户和配置变化，生成服务开始接收请求前会确认已应用当前 revision。
 
 认证状态包含长期凭证和设备绑定材料，保存在本机受控目录。提交、Issue、CI 和普通日志使用脱敏材料，保留字段形状并替换 Cookie、token、proof、邮箱、账户 ID、提示词、响应正文和完整原始帧。
 
@@ -1080,9 +1109,9 @@ Linux 命令行版与 Docker 镜像中的程序由 `zig cc` 以 musl 静态链�
 
 - 推送 `v*` 版本标签后自动创建 Release 并附上这些发布包；含 `-` 的标签发布为预发布版本
 - 推送 `main` 或 `v*` 标签时，linux/amd64 与 linux/arm64 各用一个原生 runner。每个 runner 下载同次 `build-linux` 的对应架构发行包，再用 Bake 一次构建 `full` 和 `slim`，分别对应 Dockerfile 的 `release` 和 `release-slim`，不重复编译前端或 Go。本地从源码构建完整版时不指定 `--target`，精简版用 `--target slim`；两者都支持 `--build-arg VERSION=...`
-- 两种镜像分别在 Debian 和 Alpine 中安装证书与时区数据；无浏览器目标跳过 Camoufox 下载和 GUI 依赖，内置浏览器目标保留 Windows 字体、fontconfig、Xvfb 与软件 GL，删除 macOS 字体和 fontconfig。Compose 不固定 `TZ`，默认 UTC，保留管理登录及缺少 `ADMIN_PASSWORD` / `PROXY_API_KEY` 拒绝启动的校验
+- 两种镜像分别在 Debian 和 Alpine 中安装证书与时区数据；无浏览器目标跳过 Camoufox 下载和 GUI 依赖，内置浏览器目标按程序下载器的版本和 SHA-256 校验值预装上游 Linux 主包及独立 Windows 字体分包，不自行裁剪或重打包，并安装 fontconfig、Xvfb 与软件 GL。Compose 不固定 `TZ`，默认 UTC，保留管理登录及缺少 `ADMIN_PASSWORD` / `PROXY_API_KEY` 拒绝启动的校验
 - 层缓存按架构与变体隔离。每个 runner 上传一个 digest artifact，内含 `full/` 和 `slim/` 两个目录；同一个 `docker-manifest` 任务按目录分别发布到本仓库 GHCR（本 fork 为 `ghcr.io/aueron1618/aistudio2api`）。`main` push 发布 `latest` / `main-<6位SHA>` 与 `slim` / `main-<6位SHA>-slim`；正式 tag 发布 `vX.Y.Z` / `X.Y.Z` 与 `vX.Y.Z-slim` / `X.Y.Z-slim` 并更新 `latest` / `slim`。预发布也保留各自的版本标签，但不覆盖滚动标签
-- 每个架构在发布 digest artifact 前以 `--network none --read-only` 容器运行 CLI 帮助和镜像内容检查；两种镜像都检查证书与时区，内置版校验 Windows 字体与 Xvfb、确认 Linux/macOS 字体配置已删除，精简版（Alpine `slim`）确认未设置 `CAMOUFOX_PATH` 且没有 `/opt/camoufox`。每种 manifest 必须恰好收集本变体的两个架构 digest 才发布，避免混入另一种版本
+- 每个架构在发布 digest artifact 前以 `--network none --read-only` 容器运行 CLI 帮助和镜像内容检查；两种镜像都检查证书与时区，内置版校验 Windows 字体、fontconfig 配置及 Xvfb，精简版（Alpine `slim`）确认未设置 `CAMOUFOX_PATH` 且没有 `/opt/camoufox`。每种 manifest 必须恰好收集本变体的两个架构 digest 才发布，避免混入另一种版本
 - 普通构建产物在 Actions 中保留七天，Release 附件长期保留
 
 Docker 下载的 artifact 名为 `packages-linux-<arch>`，内容为该架构的 `.tar.gz`；解包时只去掉一层目录，程序落在 `release/linux-<arch>/aistudio2api`，与 `release` / `release-slim` 目标的 COPY 路径一致。发布程序内的版本为 tag 或 7 位 SHA；镜像 `main-<6位SHA>` 是独立的镜像标签格式。

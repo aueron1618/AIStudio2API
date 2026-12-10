@@ -439,15 +439,12 @@ jobs:
             test -s /etc/ssl/certs/ca-certificates.crt
             test -d /usr/share/zoneinfo
             test -x "$CAMOUFOX_PATH"
-            test -f /opt/camoufox/fontconfig/windows/fonts.conf
-            test -f /opt/camoufox/fonts/groups.json
+            test -s /opt/camoufox/application.ini
+            test -s /opt/camoufox/fontconfig/windows/fonts.conf
+            test -s /opt/camoufox/fonts/groups.json
+            test -s /opt/camoufox/fonts/TwemojiMozilla.ttf
             test -s /opt/camoufox/fonts.sha256
             (cd /opt/camoufox && sha256sum --strict --check fonts.sha256)
-            for group in L LM M; do
-              test ! -e "/opt/camoufox/fonts/$group"
-            done
-            test ! -e /opt/camoufox/fontconfig/linux
-            test ! -e /opt/camoufox/fontconfig/macos
             du -sh /opt/camoufox
             browser_mib=$(du -sm /opt/camoufox | cut -f1)
             if [ "$browser_mib" -gt 800 ]; then

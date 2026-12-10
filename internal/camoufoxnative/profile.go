@@ -19,29 +19,40 @@ import (
 const (
 	// profileStateDirectoryName 为账户缓存目录下保存跨会话精简持久状态的子目录
 	profileStateDirectoryName = "profile-state"
-	// profileStateLocalStorageName 为账户持久状态目录中保存运行期 localStorage 快照的文件名
+	// profileStateLocalStorageName preserves the runtime localStorage snapshot.
 	profileStateLocalStorageName = "local-storage.json"
 	// profileStateMaxFileBytes 为持久化单个站点存储文件的体积上限，防止缓存型大文件无界增长
 	profileStateMaxFileBytes = 16 << 20
 )
 
-// profileStateEntries 为跨会话保留的精简 Firefox 状态条目：HSTS/Alt-Svc 与站点 IndexedDB/localStorage，不含 cookies.sqlite、prefs.js 与历史记录
+// profileStateEntries 为跨会话保留的精简 Firefox 状态条目：HSTS/Alt-Svc、站点交互权限与站点 IndexedDB/localStorage，不含 cookies.sqlite、prefs.js 与历史记录
 var profileStateEntries = []string{
 	"SiteSecurityServiceState.bin",
 	"SiteSecurityServiceState.txt",
 	"AlternateServices.bin",
+	"permissions.sqlite",
 	"storage.sqlite",
 	"storage/ls-archive.sqlite",
 	"storage/default",
 }
 
-// cleanStaleProfileStaging 删除上次异常退出在账户缓存目录中遗留的临时暂存目录
+// cleanStaleProfileStaging 恢复中断替换留下的 .old 备份并删除异常退出遗留的临时暂存目录
 func cleanStaleProfileStaging(cacheDirectory string) {
 	if cacheDirectory == "" {
 		return
 	}
-	for _, name := range []string{profileStateDirectoryName + ".new", profileStartupDirectoryName + ".new"} {
-		_ = os.RemoveAll(filepath.Join(cacheDirectory, name))
+	for _, base := range []string{profileStateDirectoryName, profileStartupDirectoryName} {
+		target := filepath.Join(cacheDirectory, base)
+		backup := target + ".old"
+		if _, err := os.Stat(target); errors.Is(err, fs.ErrNotExist) {
+			if _, oldErr := os.Stat(backup); oldErr == nil {
+				if err := os.Rename(backup, target); err != nil {
+					continue
+				}
+			}
+		}
+		_ = os.RemoveAll(target + ".new")
+		_ = os.RemoveAll(backup)
 	}
 }
 
@@ -50,11 +61,12 @@ func restoreAccountProfileState(cacheDirectory, profile string) {
 	if cacheDirectory == "" {
 		return
 	}
+	cleanStaleProfileStaging(cacheDirectory)
 	source := filepath.Join(cacheDirectory, profileStateDirectoryName)
 	_, _ = copyProfileState(source, profile)
 }
 
-// saveAccountProfileState 在浏览器干净退出后，把临时 profile 中的精简站点状态原子替换到账户缓存目录
+// saveAccountProfileState 在浏览器干净退出后，把临时 profile 中的精简站点状态通过备份替换到账户缓存目录，替换失败时保留原有状态
 func saveAccountProfileState(profile, cacheDirectory string) {
 	if cacheDirectory == "" {
 		return
@@ -64,7 +76,9 @@ func saveAccountProfileState(profile, cacheDirectory string) {
 	}
 	target := filepath.Join(cacheDirectory, profileStateDirectoryName)
 	staging := target + ".new"
+	backup := target + ".old"
 	_ = os.RemoveAll(staging)
+	_ = os.RemoveAll(backup)
 	copied, err := copyProfileState(profile, staging)
 	if err != nil || copied == 0 {
 		_ = os.RemoveAll(staging)
@@ -73,14 +87,33 @@ func saveAccountProfileState(profile, cacheDirectory string) {
 	// 保留退出前写入的运行期 localStorage 快照
 	savedLS := filepath.Join(target, profileStateLocalStorageName)
 	if _, statErr := os.Stat(savedLS); statErr == nil {
-		if root, err := os.OpenRoot(staging); err == nil {
-			_ = copyStartupFile(savedLS, root, profileStateLocalStorageName)
-			_ = root.Close()
+		root, err := os.OpenRoot(staging)
+		if err != nil {
+			_ = os.RemoveAll(staging)
+			return
+		}
+		if err := errors.Join(copyStartupFile(savedLS, root, profileStateLocalStorageName), root.Close()); err != nil {
+			_ = os.RemoveAll(staging)
+			return
 		}
 	}
-	_ = os.RemoveAll(target)
+	hasBackup := false
+	if _, statErr := os.Stat(target); statErr == nil {
+		if err := os.Rename(target, backup); err != nil {
+			_ = os.RemoveAll(staging)
+			return
+		}
+		hasBackup = true
+	}
 	if err := os.Rename(staging, target); err != nil {
 		_ = os.RemoveAll(staging)
+		if hasBackup {
+			_ = os.Rename(backup, target)
+		}
+		return
+	}
+	if hasBackup {
+		_ = os.RemoveAll(backup)
 	}
 }
 
@@ -153,7 +186,7 @@ func shouldSkipProfileStateFile(rel string, size int64) bool {
 	return base == "parent.lock" || base == "lock" || strings.HasSuffix(base, "-wal") || strings.HasSuffix(base, "-shm")
 }
 
-// loadAccountLocalStorage 读取账户缓存目录中保存的运行期 localStorage 快照，不存在或损坏时返回 nil
+// loadAccountLocalStorage reads the snapshot saved before a clean shutdown.
 func loadAccountLocalStorage(cacheDirectory string) []storageOrigin {
 	if cacheDirectory == "" {
 		return nil
@@ -169,31 +202,34 @@ func loadAccountLocalStorage(cacheDirectory string) []storageOrigin {
 	return origins
 }
 
-// saveAccountLocalStorage 原子保存运行期 localStorage 快照到账户持久状态目录
 func saveAccountLocalStorage(cacheDirectory string, origins []storageOrigin) {
 	if cacheDirectory == "" || len(origins) == 0 {
 		return
 	}
-	dir := filepath.Join(cacheDirectory, profileStateDirectoryName)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	cache, err := os.OpenRoot(cacheDirectory)
+	if err != nil {
+		return
+	}
+	defer cache.Close()
+	if err := cache.MkdirAll(profileStateDirectoryName, 0o700); err != nil {
 		return
 	}
 	data, err := json.Marshal(origins)
 	if err != nil {
 		return
 	}
-	target := filepath.Join(dir, profileStateLocalStorageName)
+	target := filepath.Join(profileStateDirectoryName, profileStateLocalStorageName)
 	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		_ = os.Remove(tmp)
+	if err := cache.WriteFile(tmp, data, 0o600); err != nil {
+		_ = cache.Remove(tmp)
 		return
 	}
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
+	if err := cache.Rename(tmp, target); err != nil {
+		_ = cache.Remove(tmp)
 	}
 }
 
-// mergeStorageOrigins 把运行期保存的 localStorage 与 storage-state.json 的 origins 合并，同源同键以 configured 为准
+// mergeStorageOrigins gives configured values precedence over saved values.
 func mergeStorageOrigins(saved, configured []storageOrigin) []storageOrigin {
 	if len(saved) == 0 {
 		return configured
@@ -236,8 +272,31 @@ func mergeStorageOrigins(saved, configured []storageOrigin) []storageOrigin {
 // profilePrefix 为本服务创建的 Camoufox 临时 profile 目录名前缀
 const profilePrefix = "aistudio-camoufox-"
 
+// loginTempDirPrefix 为隔离登录流程创建的临时账户目录名前缀
+const loginTempDirPrefix = "aistudio2api-account-login-"
+
+// legacyLoginTempDirStaleAge 为无锁旧版登录临时目录被视为遗留的最短闲置时长
+const legacyLoginTempDirStaleAge = time.Hour
+
 // profileLockName 为 profile 内由创建进程持有的锁文件
 const profileLockName = ".aistudio2api-profile.lock"
+
+// CreateLoginTempDir 创建带进程锁的隔离登录临时目录，返回目录路径与清理函数；异常退出后由 RemoveStaleProfiles 清理
+func CreateLoginTempDir() (string, func() error, error) {
+	dir, err := os.MkdirTemp("", loginTempDirPrefix+"*")
+	if err != nil {
+		return "", nil, fmt.Errorf("创建隔离登录目录: %w", err)
+	}
+	lock := flock.New(filepath.Join(dir, profileLockName))
+	locked, err := lock.TryLock()
+	if err != nil || !locked {
+		_ = os.RemoveAll(dir)
+		return "", nil, errors.Join(fmt.Errorf("锁定隔离登录目录"), err)
+	}
+	return dir, func() error {
+		return removeProfile(dir, lock)
+	}, nil
+}
 
 // createProfile 创建临时 profile 并在浏览器生命周期内持有其锁文件
 func createProfile() (string, *flock.Flock, error) {
@@ -254,17 +313,51 @@ func createProfile() (string, *flock.Flock, error) {
 	return profile, lock, nil
 }
 
-// removeProfile 释放 profile 锁后删除目录，文件仍被占用时在 2 秒内重试
+// removeProfile 先删除目录内除锁文件外的全部内容，确认清理成功后再释放并删除锁文件与目录，防止 Windows 文件占用报错时先删锁文件造成遗留僵尸目录
 func removeProfile(profile string, lock *flock.Flock) error {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		entries, err := os.ReadDir(profile)
+		if errors.Is(err, fs.ErrNotExist) {
+			if lock != nil {
+				_ = lock.Unlock()
+			}
+			return nil
+		}
+		if err != nil {
+			if lock != nil {
+				_ = lock.Unlock()
+			}
+			return err
+		}
+		var removeErr error
+		for _, entry := range entries {
+			if entry.Name() == profileLockName {
+				continue
+			}
+			if err := os.RemoveAll(filepath.Join(profile, entry.Name())); err != nil {
+				removeErr = err
+			}
+		}
+		if removeErr == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			if lock != nil {
+				_ = lock.Unlock()
+			}
+			return removeErr
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	if lock != nil {
 		if err := lock.Unlock(); err != nil {
 			return fmt.Errorf("释放 Camoufox profile 锁: %w", err)
 		}
 	}
-	deadline := time.Now().Add(2 * time.Second)
 	for {
 		err := os.RemoveAll(profile)
-		if err == nil {
+		if err == nil || errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		if time.Now().After(deadline) {
@@ -274,7 +367,7 @@ func removeProfile(profile string, lock *flock.Flock) error {
 	}
 }
 
-// RemoveStaleProfiles 结束仍在使用创建进程已退出的临时 profile 的进程树，再删除这些 profile 并返回删除数量
+// RemoveStaleProfiles 结束仍在使用创建进程已退出的临时 profile 的进程树，再删除这些 profile 与遗留的隔离登录临时目录并返回删除数量
 func RemoveStaleProfiles() (int, error) {
 	root := os.TempDir()
 	entries, err := os.ReadDir(root)
@@ -282,13 +375,24 @@ func RemoveStaleProfiles() (int, error) {
 		return 0, fmt.Errorf("读取临时目录: %w", err)
 	}
 	stale := map[string]*flock.Flock{}
+	var legacyLoginDirs []string
+	now := time.Now()
 	for _, entry := range entries {
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), profilePrefix) {
+		if !entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 {
 			continue
 		}
-		profile := filepath.Join(root, entry.Name())
+		name := entry.Name()
+		isProfile := strings.HasPrefix(name, profilePrefix)
+		isLoginDir := strings.HasPrefix(name, loginTempDirPrefix)
+		if !isProfile && !isLoginDir {
+			continue
+		}
+		profile := filepath.Join(root, name)
 		lockPath := filepath.Join(profile, profileLockName)
 		if _, err := os.Stat(lockPath); err != nil {
+			if isLoginDir && errors.Is(err, fs.ErrNotExist) && isLegacyStaleLoginTempDir(profile, name, entry, now) {
+				legacyLoginDirs = append(legacyLoginDirs, profile)
+			}
 			continue
 		}
 		lock := flock.New(lockPath)
@@ -296,10 +400,12 @@ func RemoveStaleProfiles() (int, error) {
 			stale[profile] = lock
 		}
 	}
-	if len(stale) == 0 {
+	if len(stale) == 0 && len(legacyLoginDirs) == 0 {
 		return 0, nil
 	}
-	err = endProfileProcesses(stale)
+	if len(stale) > 0 {
+		err = endProfileProcesses(stale)
+	}
 	removed := 0
 	for profile, lock := range stale {
 		if removeErr := removeProfile(profile, lock); removeErr != nil {
@@ -308,7 +414,47 @@ func RemoveStaleProfiles() (int, error) {
 		}
 		removed++
 	}
+	for _, dir := range legacyLoginDirs {
+		if removeErr := os.RemoveAll(dir); removeErr != nil {
+			err = errors.Join(err, fmt.Errorf("删除遗留隔离登录目录 %s: %w", dir, removeErr))
+			continue
+		}
+		removed++
+	}
 	return removed, err
+}
+
+// isLegacyStaleLoginTempDir 判断无锁目录是否为旧版 os.MkdirTemp("", "aistudio2api-account-login-*") 遗留的隔离登录目录：纯数字后缀、闲置超过一小时且目录为空或仅含指纹文件
+func isLegacyStaleLoginTempDir(dir, name string, entry fs.DirEntry, now time.Time) bool {
+	suffix := strings.TrimPrefix(name, loginTempDirPrefix)
+	if suffix == "" {
+		return false
+	}
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return false
+		}
+	}
+	info, err := entry.Info()
+	if err != nil || now.Sub(info.ModTime()) < legacyLoginTempDirStaleAge {
+		return false
+	}
+	children, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, child := range children {
+		if child.IsDir() || child.Type()&fs.ModeSymlink != 0 {
+			return false
+		}
+		childName := child.Name()
+		isFingerprint := childName == "camoufox-fingerprint.json"
+		isFingerprintTmp := strings.HasPrefix(childName, ".camoufox-fingerprint.json-") && strings.HasSuffix(childName, ".tmp")
+		if !isFingerprint && !isFingerprintTmp {
+			return false
+		}
+	}
+	return true
 }
 
 // endProfileProcesses 结束命令行以 -profile 指向 profiles 中目录的进程及其全部子孙进程

@@ -26,14 +26,15 @@ func (reader *continuationEOFReader) Read(data []byte) (int, error) {
 
 func TestAutoContinuationPolicy(t *testing.T) {
 	for _, test := range []struct {
-		name       string
-		disabled   bool
-		finish     int
-		token      string
-		change     string
-		wantCalls  int
-		wantFinish string
-		wantError  bool
+		name            string
+		disabled        bool
+		noMaxCapability bool
+		finish          int
+		token           string
+		change          string
+		wantCalls       int
+		wantFinish      string
+		wantError       bool
 	}{
 		{name: "default-enabled-explicit", finish: 22, token: "next", wantCalls: 2, wantFinish: "stop"},
 		{name: "default-enabled-max-tokens", finish: 2, token: "next", wantCalls: 2, wantFinish: "stop"},
@@ -48,6 +49,9 @@ func TestAutoContinuationPolicy(t *testing.T) {
 		{name: "disable-before-missing-token-check", finish: 22, change: "disable", wantCalls: 1, wantFinish: "continuation"},
 		{name: "disable-in-continuation-observer", finish: 22, token: "next", change: "observer", wantCalls: 1, wantFinish: "continuation"},
 		{name: "enabling-does-not-upgrade-single-round", disabled: true, finish: 22, token: "next", change: "enable", wantCalls: 1, wantFinish: "continuation"},
+		{name: "no-max-capability-explicit", noMaxCapability: true, finish: 22, token: "next", wantCalls: 2, wantFinish: "stop"},
+		{name: "no-max-capability-max-tokens", noMaxCapability: true, finish: 2, token: "next", wantCalls: 1, wantFinish: "max_tokens"},
+		{name: "no-max-capability-disabled", noMaxCapability: true, disabled: true, finish: 22, token: "next", wantCalls: 1, wantFinish: "continuation"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			calls := 0
@@ -65,18 +69,21 @@ func TestAutoContinuationPolicy(t *testing.T) {
 					t.Fatal(err)
 				}
 				settings := wire[3].([]any)
+				if test.noMaxCapability && valueAt(settings, 3) != nil {
+					t.Fatalf("request sent max output tokens without capability 64: %s", rpc.Body)
+				}
 				if test.disabled {
 					if valueAt(wire, 10) != float64(1) || valueAt(settings, 45) != nil || valueAt(wire, 16) != nil {
 						t.Fatalf("disabled request declared continuation: %s", rpc.Body)
 					}
-					if settings[3] != float64(continuationRoundTokens) {
-						t.Fatalf("disabled request exceeded single-round limit: %v", settings[3])
+					if !test.noMaxCapability && valueAt(settings, 3) != float64(continuationRoundTokens) {
+						t.Fatalf("disabled request exceeded single-round limit: %v", valueAt(settings, 3))
 					}
 				} else {
 					if valueAt(wire, 10) != nil || valueAt(settings, 45) != float64(1) {
 						t.Fatalf("enabled request lost continuation flags: %s", rpc.Body)
 					}
-					if calls == 2 && (len(wire) <= 16 || wire[16] != "next" || settings[3] != float64(2*continuationRoundTokens)) {
+					if calls == 2 && (valueAt(wire, 16) != "next" || !test.noMaxCapability && valueAt(settings, 3) != float64(2*continuationRoundTokens)) {
 						t.Fatalf("next round lost token or cumulative limit: %s", rpc.Body)
 					}
 				}
@@ -104,7 +111,7 @@ func TestAutoContinuationPolicy(t *testing.T) {
 				Model: "test", Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "hello"}}}},
 				Config: GenerationConfig{MaxOutputTokens: &limit},
 			}
-			entry := modelEntry{defaults: GenerationDefaults{MaxOutputTokens: continuationRoundTokens, ContinuedOutputTokens: limit}}
+			entry := modelEntry{defaults: GenerationDefaults{MaxOutputTokens: continuationRoundTokens, MaxOutputTokensSupported: !test.noMaxCapability, ContinuedOutputTokens: limit}}
 			ctx := t.Context()
 			if test.change == "observer" {
 				ctx = ContextWithContinuationObserver(ctx, func() { client.SetAutoContinuation(false) })
@@ -131,6 +138,73 @@ func TestAutoContinuationPolicy(t *testing.T) {
 			}
 			if calls != test.wantCalls {
 				t.Fatalf("upstream calls=%d, want %d", calls, test.wantCalls)
+			}
+		})
+	}
+}
+
+func TestMaxOutputTokensCapability(t *testing.T) {
+	for _, supported := range []bool{false, true} {
+		t.Run(map[bool]string{false: "without-code-64", true: "with-code-64"}[supported], func(t *testing.T) {
+			row := make([]json.RawMessage, 7)
+			row[6] = json.RawMessage("1024")
+			capabilities := map[string]bool{}
+			if supported {
+				capabilities["capability_code_64"] = true
+			}
+			defaults, err := decodeGenerationDefaults(row, "model", nil, capabilities, InteractionRouting{})
+			if err != nil || defaults.MaxOutputTokens != 1024 || defaults.MaxOutputTokensSupported != supported {
+				t.Fatalf("decoded defaults=%+v error=%v", defaults, err)
+			}
+			for _, test := range []struct {
+				name     string
+				explicit bool
+				max      int64
+				want     int64
+				invalid  bool
+			}{
+				{name: "default", want: 1024},
+				{name: "explicit", explicit: true, max: 512, want: 512},
+				{name: "above-model-limit", explicit: true, max: 2048, want: 1024},
+				{name: "zero", explicit: true, invalid: true},
+				{name: "negative", explicit: true, max: -1, invalid: true},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					request := GenerateRequest{Model: "test", Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "hello"}}}}}
+					if test.explicit {
+						request.Config.MaxOutputTokens = &test.max
+					}
+					body, _, playgroundErr := EncodeGenerateContentRequest(request, defaults, RequestContext{})
+					_, buildBody, buildErr := EncodeBuildGenerateRequest(request, defaults, false, false)
+					validationErr := validateGenerateEntry(request, modelEntry{model: Model{ID: "test"}, defaults: defaults})
+					if test.invalid {
+						if playgroundErr == nil || buildErr == nil || !errors.Is(validationErr, ErrInvalidArgument) {
+							t.Fatalf("invalid max accepted: playground=%v build=%v validation=%v", playgroundErr, buildErr, validationErr)
+						}
+						return
+					}
+					if playgroundErr != nil || buildErr != nil || validationErr != nil {
+						t.Fatalf("valid max rejected: playground=%v build=%v validation=%v", playgroundErr, buildErr, validationErr)
+					}
+					var wire []any
+					if err := json.Unmarshal(body, &wire); err != nil {
+						t.Fatal(err)
+					}
+					var build struct {
+						Config map[string]any `json:"generationConfig"`
+					}
+					if err := json.Unmarshal(buildBody, &build); err != nil {
+						t.Fatal(err)
+					}
+					var want any
+					if supported {
+						want = float64(test.want)
+					}
+					value, present := build.Config["maxOutputTokens"]
+					if got := valueAt(wire[3].([]any), 3); got != want || value != want || present != supported {
+						t.Fatalf("max output tokens: playground=%v build=%v present=%v, want %v supported=%v", got, value, present, want, supported)
+					}
+				})
 			}
 		})
 	}
@@ -183,7 +257,7 @@ func TestContinuationDisablePreservesPriorUsage(t *testing.T) {
 		return &RPCResponse{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {JSONProtobufContentType}}, Body: io.NopCloser(reader), finishCall: finishRound(1)}, nil
 	})})
 	request := GenerateRequest{Model: "test", Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "hello"}}}}}
-	defaults := GenerationDefaults{MaxOutputTokens: continuationRoundTokens, ContinuedOutputTokens: 3 * continuationRoundTokens}
+	defaults := GenerationDefaults{MaxOutputTokens: continuationRoundTokens, MaxOutputTokensSupported: true, ContinuedOutputTokens: 3 * continuationRoundTokens}
 	var usage *Usage
 	finish := ""
 	err := client.decodePlaygroundRounds(t.Context(), request, defaults, RequestContext{}, bytes.NewReader(frame([]any{10, 4, 16, nil, nil, nil, nil, 0, nil, 2})), finishRound(0), func(event Event) error {
@@ -208,7 +282,7 @@ func TestSingleRoundEncodingDropsContinuationToken(t *testing.T) {
 		Model: "test", Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "hello"}}}},
 		continuationRound: 5, continuationToken: "must-not-be-sent",
 	}
-	body, proofAt, err := EncodeGenerateContentRequest(request, GenerationDefaults{MaxOutputTokens: continuationRoundTokens}, RequestContext{})
+	body, proofAt, err := EncodeGenerateContentRequest(request, GenerationDefaults{MaxOutputTokens: continuationRoundTokens, MaxOutputTokensSupported: true}, RequestContext{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +350,7 @@ func TestContinuationAccountSwitchResetsProofAndHonorsPolicy(t *testing.T) {
 				return ContextWithAccountLease(ctx, lease), nil
 			})
 			request := GenerateRequest{Model: "model", AccountID: "a", continuationProof: "!a", Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "hello"}}}}}
-			defaults := GenerationDefaults{MaxOutputTokens: continuationRoundTokens, ContinuedOutputTokens: 3 * continuationRoundTokens}
+			defaults := GenerationDefaults{MaxOutputTokens: continuationRoundTokens, MaxOutputTokensSupported: true, ContinuedOutputTokens: 3 * continuationRoundTokens}
 			finish := ""
 			err = client.decodePlaygroundRounds(ctx, request, defaults, RequestContext{}, bytes.NewReader(frame(22, "next")), (&RPCResponse{}).finish, func(event Event) error {
 				if event.Kind == EventFinish {

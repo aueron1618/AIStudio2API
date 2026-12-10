@@ -17,7 +17,7 @@ import (
 func TestSetCookiesDeletesOnlyExpiredTargets(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, peer, commands := newBiDiTestClient(t)
-		worker := &Worker{client: client}
+		worker := &Worker{client: client, chromeCtxID: "test-chrome"}
 		cookies := []storageCookie{
 			{Name: "sid", Domain: ".google.com", Path: "/", Expires: 0},
 			{Name: "partitioned", Domain: ".google.com", Path: "/session", Expires: 1, PartitionKey: "https://aistudio.google.com"},
@@ -50,6 +50,13 @@ func TestSetCookiesDeletesOnlyExpiredTargets(t *testing.T) {
 			}
 			writeBiDiTestMessage(t, peer, map[string]any{"type": "success", "id": command.ID, "result": map[string]any{}})
 		}
+		command := requireBiDiTestCommand(t, commands)
+		expression, _ := command.Params["expression"].(string)
+		target, _ := command.Params["target"].(map[string]any)
+		if command.Method != "script.evaluate" || target["context"] != "test-chrome" || !strings.Contains(expression, "storageAccessAPI") || !strings.Contains(expression, "https://aistudio.google.com") {
+			t.Fatalf("cookie update did not restore site interaction permissions: %+v", command)
+		}
+		writeBiDiTestMessage(t, peer, map[string]any{"type": "success", "id": command.ID, "result": map[string]any{"type": "success", "result": map[string]any{"type": "undefined"}}})
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}

@@ -36,6 +36,7 @@
   - 支持函数调用、工具结果续接与 Google 搜索，用量计入 Build 对话额度（免费请求或 Google AI 订阅额度）
   - 每个账户使用一个 Build 应用，同一段对话在应用中续接，服务重启后照常续接
   - ⚠️ 这类模型的每次请求都带有 Build 写代码助手自带的系统提示词注入，回答风格、格式与身份会受其影响；用过 `-build` 模型的账户曾被谷歌批量风控
+  - 在设置“运行与通道”的“Build 对话专用账户”中选出几个账户后，`-build` 模型只用这些账户，其余模型不再使用它们，日常使用的账户与 `-build` 分开
 - **多账户高并发**: 识别 Free、Pro、Ultra 与 Plus 权益，按实时模型目录在账户间轮询或优先复用
 - **低内存与两种 WAA 后端**: 默认由进程内 SpiderMonkey 生成官方 proof，不常驻浏览器；零热池按需启动，空闲 30 秒后释放 Worker。仍可选择 Camoufox 后端，旧配置 `WAA_BACKEND=go` 仍按 `spidermonkey` 运行
 - **四套 API 协议**: OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Gemini GenerateContent；Responses 支持 `/v1/responses/compact` 与 `compaction`、`compaction_trigger` 输入项的上下文压缩，Anthropic Messages 支持 `context_management` 的工具结果与思考清理和阈值压缩
@@ -79,7 +80,7 @@
 - **内存**: 默认进程内 SpiderMonkey、零常驻 Worker；首次请求和大上下文仍需要额外内存。原生 JS 堆不由 Go 的 `GOMEMLIMIT` 直接约束，需观察进程 RSS。配置取舍见 [运行时内存](docs/memory.md)
 - **网络**: 稳定的互联网连接访问 Google AI Studio
 
-前端版本范围以 `web/package.json` 的 `engines.node` 为准，`npm run dev/build/test` 使用本地 Vite+ `vp` runner。原生依赖必须匹配：SpiderMonkey 使用 `v159.0-aistudio2api.3`，libwebp 仍为 `v1.6.0-aistudio2api.1`。可选浏览器为 [Mag1cFall/camoufox](https://github.com/Mag1cFall/camoufox/releases) 的 `159.0-beta.43-stealth.1`，不是应用自身的 fork 发行源。
+前端版本范围以 `web/package.json` 的 `engines.node` 为准，`npm run dev/build/test` 使用本地 Vite+ `vp` runner。原生依赖必须匹配：SpiderMonkey 使用 `v159.0-aistudio2api.4`，libwebp 仍为 `v1.6.0-aistudio2api.1`。可选浏览器为 [Mag1cFall/camoufox](https://github.com/Mag1cFall/camoufox/releases) 的 `159.0-beta.43-stealth.1`，不是应用自身的 fork 发行源。
 
 ## 安装步骤
 
@@ -102,7 +103,7 @@ npm ci
 npm run build
 cd ..
 mkdir spidermonkey
-curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.3/spidermonkey-v159.0-aistudio2api.3-windows-amd64.tar.gz
+curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.4/spidermonkey-v159.0-aistudio2api.4-windows-amd64.tar.gz
 tar -xzf spidermonkey\windows.tar.gz -C spidermonkey
 mkdir libwebp
 curl.exe -L -o libwebp\libwebp.tar.gz https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-windows-amd64.tar.gz
@@ -124,7 +125,7 @@ go build -tags desktop,production -ldflags="-H windowsgui" -o aistudio2api.exe .
 
 - 下载经 `PROXY` 的第一个代理发出，未设置时使用系统代理
 - 下载中断或连续 30 秒收不到数据时，管理页面显示原因并可重试，重试从已下载的部分继续
-- 环境变量 `CAMOUFOX_PATH` 可以指定已有的同版本可执行文件，版本不符时管理页面给出所需版本
+- 环境变量 `CAMOUFOX_PATH` 可以指定已有的同版本可执行文件，版本不符时管理页面给出所需版本；Linux 与 macOS 上若对应目录缺少 Windows 指纹字体，程序在启动准备阶段自动下载或复用 `runtime/camoufox-win-fonts/` 补齐
 
 ### 方式二：macOS 与 Linux 桌面版
 
@@ -177,7 +178,7 @@ cd ..
 arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 platform=$([ "$(uname -s)" = Darwin ] && echo darwin || echo linux)
 mkdir -p spidermonkey
-curl -L https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.3/spidermonkey-v159.0-aistudio2api.3-$platform-$arch.tar.gz | tar -xz -C spidermonkey
+curl -L https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.4/spidermonkey-v159.0-aistudio2api.4-$platform-$arch.tar.gz | tar -xz -C spidermonkey
 mkdir -p libwebp
 curl -L https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-$platform-$arch.tar.gz | tar -xz -C libwebp
 export CGO_ENABLED=1 CGO_CPPFLAGS="-I$PWD/spidermonkey/include -I$PWD/libwebp/include" CGO_LDFLAGS="-L$PWD/spidermonkey/lib -L$PWD/libwebp/lib"
@@ -217,7 +218,7 @@ docker compose up -d
 | 内置浏览器（默认） | `latest` | `main-<6位SHA>` | `vX.Y.Z`、`X.Y.Z` |
 | 精简无浏览器（Alpine） | `slim` | `main-<6位SHA>-slim` | `vX.Y.Z-slim`、`X.Y.Z-slim` |
 
-内置浏览器版在构建时打包对应架构、版本匹配的 Camoufox，以及 Windows 字体、fontconfig、Xvfb 和软件 GL 运行库。构建工具按完整 Windows 指纹字体清单、字体族别名、替换表及语言回退配置筛选字体，保留命中的整份字体文件（含 TTC 全部字重与字形）和共享 emoji，不改写字体内容；移除未被托管 Windows 指纹使用的字体及 Linux/macOS 字体配置。语言包、音频与图形库保持不变，裁剪工具本身不进入最终镜像。CI 在断网只读环境校验保留字体的 SHA256，并限制浏览器目录不超过 800 MiB。路径为 `/opt/camoufox/camoufox-bin`，通过镜像内 `CAMOUFOX_PATH` 指定；浏览器 Cookie 验证、登录及 Camoufox 后端无需运行时再下载，也不会因预装浏览器而常驻浏览器进程。该版本构建需要访问 GitHub Releases。
+内置浏览器版直接预装上游发布的对应架构 Camoufox 主包与独立 Windows 字体分包，使用与程序下载器相同的版本和 SHA-256 校验值，不再自行裁剪或重打包。镜像包含 fontconfig、Xvfb 和软件 GL 运行库，CI 在断网只读环境校验已安装字体的完整性。镜像内 `CAMOUFOX_PATH` 指向 `/opt/camoufox/camoufox-bin`；浏览器 Cookie 验证、登录及 Camoufox 后端无需运行时再下载，预装也不会启动浏览器。该版本构建需要访问 GitHub Releases。
 
 比较镜像大小时需统一口径：registry 下载层是压缩大小，展开后的镜像文件更大；containerd 镜像存储还可能同时保留压缩层与展开快照，Docker 显示的磁盘占用不等于下载大小。
 
@@ -331,7 +332,7 @@ Windows 桌面版在命令行中运行以下命令时写作 `cmd /c start /wait 
 `aistudio2api setup`：导入账户。
 
 - 不带参数时扫描本机 Chrome 账户，`--email` 或 `--profile` 选择明确的 Chrome 账户
-- `--locale`、`--timezone` 指定账户的语言与时区，省略时按出口 IP 的地理位置填写
+- `--locale`、`--timezone` 指定账户的语言与时区，省略时按出口 IP 的地理位置填写；时区写 IANA 名称（如 `Asia/Shanghai`），无效时直接报错
 - 隔离登录：`aistudio2api setup --login`，需要图形界面；没有图形界面时启动服务，在管理页面的“浏览器登录”中登录
 - 文件导入：`aistudio2api setup --storage-state <file>`
 - Cookie 导入：`aistudio2api setup --cookie-file <file>`、`aistudio2api setup --cookie "<Cookie 请求头>"` 或 `aistudio2api setup --cdp <调试地址>`
@@ -557,9 +558,10 @@ curl http://127.0.0.1:2048/v1/images/generations \
 ```
 
 - `size` 为输出图片的宽高，例如 `2560x1440`：服务按最接近的宽高比与能覆盖该尺寸的分辨率生成后缩放为该尺寸
-- `size` 为 `auto` 或省略时，`quality` 的 `low`、`medium`、`high` 分别按 1K、2K、4K 生成
+- `size` 为 `auto` 或省略时，`quality` 的 `low`、`medium`、`high` 分别按 1K、2K、4K 生成；两者都省略时按模型的默认分辨率生成（Nano Banana 3 为 2K）
+- `background` 取 `auto`、`opaque` 或 `transparent`，用于 Nano Banana 3 这类支持指定背景的模型；透明背景配合 `png` 或 `webp` 输出
 - `output_format` 取 `png`（默认）、`jpeg` 或 `webp`
-- `/v1/images/edits` 与 Responses 的 `image_generation` 工具使用同样的字段，Gemini 原生接口使用 `imageConfig.aspectRatio` 与 `imageConfig.imageSize`
+- `/v1/images/edits` 与 Responses 的 `image_generation` 工具使用同样的字段，Gemini 原生接口使用 `imageConfig.aspectRatio`、`imageConfig.imageSize`（`512` 至 `8K`，`auto` 由模型决定）与 `imageConfig.background`
 
 ### 视频生成
 
@@ -740,6 +742,7 @@ cp .env.example .env
 | `BUILD_NATIVE_NONSTREAM` | `true` | 自动路由的非流式请求优先使用 Build 原生调用；URL 固定通道优先 |
 | `BUILD_CHAT_MODELS` | `true` | 提供 `-build` 对话模型；关闭后公开目录不列出、请求返回 404，不影响普通 Build 代理；保存后立即生效 |
 | `BUILD_CHAT_PROTOCOL` | `auto` | `-build` 对话模型使用的上游协议：`auto` 按账户页面启动数据标志 `45831005` 自适应选择，`agency` 固定走新版 `StreamRunAgentTask`，`legacy` 固定走旧版 `CodeAssistantOffline`；保存后下一次请求生效 |
+| `BUILD_CHAT_ACCOUNTS` | 空 | 专用于 `-build` 对话模型的账户，账户 ID 逗号分隔；配置包含号池现有账户且 Build 对话模型开启时，自动选号将这些账户留给 `-build` 模型，其余模型排除它们，并与模型/API key 账户绑定取交集；指定账户、绑定文件和无模型操作不受此限制；保存后立即生效 |
 | `NONSTREAM_KEEPALIVE` | `true` | 非流式请求等待结果超过 10 秒时先返回 200，之后每 10 秒写出一个换行直到写出 JSON 正文，经 Cloudflare 等反向代理时连接不会因长时间无数据断开；此后才出现的错误以协议错误正文返回 |
 | `FAKE_STREAM` | `false` | 流式请求先按非流式取得完整结果再按流式格式输出，中途失败时换号重发，等待期间照常发送心跳 |
 | `YOUTUBE_LINKS` | `false` | 用户消息文本中的 YouTube 链接作为视频发送给模型，并从文本中移除 |
@@ -785,7 +788,7 @@ cp .env.example .env
 
 公开 API 使用独立的 `PROXY_API_KEY`。
 
-反向代理使用 HTTPS，并保留原始 `Host`、设置 `X-Forwarded-Proto: https`。管理页“服务配置”可调整登录开关及凭据，保存后立即生效（关闭登录仅限本机访问操作）。
+反向代理使用 HTTPS，并保留原始 `Host`、设置 `X-Forwarded-Proto: https`。管理页“服务配置”可调整登录开关及凭据，保存后立即生效（关闭登录仅限本机访问操作）。管理登录关闭时管理页面只接受本机直接访问，带 `X-Forwarded-For`、`X-Real-IP` 或 `Forwarded` 头的转发请求会被拒绝；不加这些头并把 `Host` 改写为本机地址的反向代理（nginx `proxy_pass` 的默认配置）与本机访问无法区分，这样部署时开启管理登录。
 
 API 试用页的 HTML 预览运行在 `PREVIEW_LISTEN_ADDR` 提供的独立来源，页面以当前访问的主机名加该端口打开预览：
 
@@ -855,6 +858,7 @@ API 试用页的 HTML 预览运行在 `PREVIEW_LISTEN_ADDR` 提供的独立来�
 - “刷新全部”立即读取全部启用账户的权益与模型目录，在服务端运行，关闭或刷新管理页后继续，重新打开时显示进度与排队的账户；后台每 24 小时也会读取一次；请求的模型不在目录中且距上次读取超过 10 分钟时，服务先读取一次再处理该请求
 - 从未读取成功的账户权益显示为未知，并显示最近一次失败原因；已有目录的账户读取失败时照常使用，账户行显示“目录同步失败”与原因
 - 读取报告 AI Studio 不支持当前出口地区时，已有目录的账户同样显示该原因
+- 生成请求报告出口地区不受支持时，该账户进入“地区不支持”冷却，请求换到其他账户
 
 服务受限（`restricted`）：
 
@@ -873,7 +877,8 @@ API 试用页的 HTML 预览运行在 `PREVIEW_LISTEN_ADDR` 提供的独立来�
 | `auth/<Google 邮箱>/storage-state.json` | Google Cookie 与认证续签材料 |
 | `auth/<Google 邮箱>/runtime-state.json` | 权益等级、模型资格、冷却状态与资源所属账户 |
 | `auth/<Google 邮箱>/pairing-renewal.json` | 服务端续签 token 的 SHA-256 摘要与最近续签时间 |
-| `auth/<Google 邮箱>/camoufox-cache/` | 该账户浏览器的网页缓存与启动缓存，服务停止时可删除 |
+| `auth/<Google 邮箱>/camoufox-cache/` | 该账户浏览器的网页缓存，服务停止时可删除 |
+| `auth/.camoufox-startup-cache/` | 各账户按 Camoufox 版本与语言共用的浏览器启动缓存，服务停止时可删除 |
 | `auth/.leases/<Google 邮箱>.lock` | 同一账户目录的跨进程占用锁 |
 | `[用户缓存]/AIStudio2API/runtime-leases/<Google 邮箱>.lock` | 当前电脑上该邮箱的 WAA Worker 占用锁 |
 
@@ -904,6 +909,7 @@ Go 负责编码、调度、流式解码与公开协议；选择 `WAA_BACKEND=cam
 - **AI Studio 历史**: Playground 页面使用临时对话；现有 `-build` 写代码助手会创建和复用账户的 Build 应用，并在 trajectory 中保存和续接对话。删除本地账户不会删除官网应用，清理应用应在 AI Studio 官网进行；这与已停生成的普通 Build 代理不同
 - **续接与恢复**: 已保存的终态 Responses / Interactions 节点写入 `runtime/states.db`，保留范围内的 `previous_response_id` / `previous_interaction_id` 重启后可查询和续接；未保存、已删除或淘汰的节点不可恢复。进行中的生成任务和账户任务不恢复，不能把终态持久化当作断点续跑
 - **认证有效期**: 本机 Chrome 导入保留 OAuth 续签材料，需原 Windows 电脑执行续签。远程实例使用 `setup --remote` 的前台定时续签，重启原电脑后用 `--renew` 恢复；没有可用续签来源时重新导入或登录。普通 Cookie 导入不取得 Chrome OAuth 或设备密钥
+- **Cookie 会话恢复**: 带 `__Secure-1PSIDTS` 而不带设备绑定的 Cookie 导入账户，在 SpiderMonkey 后端下由服务定时轮换会话；浏览器登录与非设备绑定的 Cookie 导入账户失效时自动尝试恢复。带设备绑定的 Cookie 副本约 2 小时内失效，无法恢复时在账户页重新登录；这不替代远程 Chrome 来源的续签流程
 
 升级旧数据库前必须停止写入并制作一致性备份，在临时副本中验证 `states(seq,id,data)` 到 `nodes(seq,id,parent,data)` 的事务迁移、续接链与删除/淘汰语义，以及请求账本的联合 schema、显式列名写入和汇总重建。状态迁移保留 seq、ID 与 Data 原始字节并提取 ParentID，无效数据或冲突回滚；相关测试仍待原生库就绪后执行。旧 `bodies` 表删除是原有行为，不迁移其正文，不能宣称全部历史正文无损迁移；当前 `request_bodies` 按既有保留策略处理。不要通过启动正式实例来做“只读”验证，也不要只复制仍在写入的 SQLite 主文件而遗漏 WAL 中的数据；迁移与回滚门禁见 [开发文档](docs/development.md)。
 

@@ -82,22 +82,23 @@ func thinkingLevelCode(name string) int64 {
 // modelGenerationDefaults 从 Model 还原 Interaction 编码所需的生成默认值
 func modelGenerationDefaults(model Model) GenerationDefaults {
 	defaults := GenerationDefaults{
-		MaxOutputTokens:      model.OutputTokenLimit,
-		Temperature:          model.Temperature,
-		TopP:                 model.TopP,
-		TopK:                 model.TopK,
-		Thinking:             model.Capabilities["thinking"],
-		ThinkingBudget:       model.Capabilities["thinking_budget"],
-		ThinkingLevel:        model.Capabilities["thinking_level"],
-		DefaultThinkingLevel: 2,
-		ImageRoute:           model.Capabilities["image_route"],
-		OutputResolution:     model.Capabilities["output_resolution"],
-		EnhancedCivicAnswers: model.Capabilities["capability_code_18"],
-		InteractionStream:    model.Capabilities["interaction_stream"],
-		InteractionTask:      model.Capabilities["interaction_task"],
-		InteractionAgent:     model.Capabilities["interaction_agent"],
-		InteractionModel:     model.Capabilities["interaction_model"],
-		VideoOutput:          model.Capabilities["secondary_capability_code_14"] && model.Capabilities["chat_model"],
+		MaxOutputTokens:          model.OutputTokenLimit,
+		MaxOutputTokensSupported: model.Capabilities["capability_code_64"],
+		Temperature:              model.Temperature,
+		TopP:                     model.TopP,
+		TopK:                     model.TopK,
+		Thinking:                 model.Capabilities["thinking"],
+		ThinkingBudget:           model.Capabilities["thinking_budget"],
+		ThinkingLevel:            model.Capabilities["thinking_level"],
+		DefaultThinkingLevel:     2,
+		ImageRoute:               model.Capabilities["image_route"],
+		OutputResolution:         model.Capabilities["output_resolution"],
+		EnhancedCivicAnswers:     model.Capabilities["capability_code_18"],
+		InteractionStream:        model.Capabilities["interaction_stream"],
+		InteractionTask:          model.Capabilities["interaction_task"],
+		InteractionAgent:         model.Capabilities["interaction_agent"],
+		InteractionModel:         model.Capabilities["interaction_model"],
+		VideoOutput:              model.Capabilities["secondary_capability_code_14"] && model.Capabilities["chat_model"],
 	}
 	if code := thinkingLevelCode(model.DefaultThinkingLevel); code > 0 {
 		defaults.DefaultThinkingLevel = code
@@ -203,17 +204,17 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 	if err != nil {
 		return nil, nil, err
 	}
+	if requested := request.Config.MaxOutputTokens; requested != nil && *requested <= 0 {
+		return nil, nil, fmt.Errorf("max output tokens %d 超出模型范围 1-%d", *requested, defaults.MaxOutputTokens)
+	}
 	var maxOutput int64
-	if defaults.MaxOutputTokens > 0 || request.Config.MaxOutputTokens != nil {
+	if defaults.MaxOutputTokensSupported && (defaults.MaxOutputTokens > 0 || request.Config.MaxOutputTokens != nil) {
 		maxOutput = defaults.MaxOutputTokens
 		if request.Config.MaxOutputTokens != nil {
 			maxOutput = *request.Config.MaxOutputTokens
 		}
 		if defaults.MaxOutputTokens > 0 && maxOutput > defaults.MaxOutputTokens {
 			maxOutput = defaults.MaxOutputTokens
-		}
-		if maxOutput <= 0 {
-			return nil, nil, fmt.Errorf("max output tokens %d 超出模型范围 1-%d", maxOutput, defaults.MaxOutputTokens)
 		}
 	}
 	isVideo := defaults.VideoOutput || defaults.VideoResolution != "" || (model.Capabilities["secondary_capability_code_14"] && model.Capabilities["chat_model"])
@@ -255,18 +256,30 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 	if maxOutput > 0 {
 		config[7] = maxOutput
 	}
-	if image := request.Config.ImageConfig; image != nil {
-		aspect := ""
-		if model.Capabilities["aspect_ratio"] && !isVideo {
-			aspect = strings.TrimSpace(image.AspectRatio)
+	var image ImageConfig
+	if request.Config.ImageConfig != nil {
+		image = *request.Config.ImageConfig
+	}
+	aspect := ""
+	if model.Capabilities["aspect_ratio"] && !isVideo {
+		aspect = strings.TrimSpace(image.AspectRatio)
+	}
+	resolution := ""
+	if model.Capabilities["output_resolution"] {
+		switch resolution = strings.TrimSpace(image.ImageSize); {
+		case strings.EqualFold(resolution, "auto"):
+			resolution = ""
+		case resolution == "" && !isVideo:
+			resolution = defaults.DefaultImageSize
 		}
-		resolution := ""
-		if model.Capabilities["output_resolution"] {
-			resolution = strings.TrimSpace(image.ImageSize)
-		}
-		if aspect != "" || resolution != "" {
-			config[12] = trimWireNil([]any{emptyNil(aspect), emptyNil(resolution)})
-		}
+	}
+	// ImageConfig：宽高比、分辨率与任务（放大为 1，官网 Tbi）
+	imageConfig := []any{emptyNil(aspect), emptyNil(resolution), nil, nil, nil}
+	if image.Task == "upscale" {
+		imageConfig[4] = int64(1)
+	}
+	if imageConfig = trimWireNil(imageConfig); len(imageConfig) > 0 {
+		config[12] = imageConfig
 	}
 	if isVideo && (!hasModelTurn || task != 0) {
 		config[24] = []any{}
@@ -323,7 +336,7 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 		}
 	}
 
-	interaction := make([]any, 54)
+	interaction := make([]any, 55)
 	if text := strings.TrimSpace(SystemText(system)); text != "" {
 		interaction[6] = text
 	}
@@ -350,12 +363,19 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 	if isVideo && task != interactionVideoTasks["edit"] && interactionVideoFormatNonEmpty(video) {
 		formats = append(formats, []any{nil, nil, nil, video})
 	}
+	// 图片背景按官网 fLa 写入 ImageResponseFormat field 6；只有这一种格式时为 field 55 的单个 ResponseFormat，另有其他格式时并入 field 54 的列表（官网 eLa）
+	if background, ok := imageBackgrounds[image.Background]; ok && defaults.ImageBackground && !isVideo {
+		format := []any{nil, nil, []any{nil, nil, nil, nil, nil, background}}
+		if len(formats) == 0 {
+			interaction[54] = format
+		} else {
+			formats = append(formats, format)
+		}
+	}
 	if len(formats) > 0 {
 		interaction[53] = []any{formats}
-	} else {
-		interaction = interaction[:27]
 	}
-	return interaction, binding, nil
+	return trimWireNil(interaction), binding, nil
 }
 
 // interactionTextMIMEType 把文本响应 MIME 映射为 TextResponseFormat.mimeType 枚举（1=APPLICATION_JSON、2=TEXT_PLAIN）
@@ -1846,7 +1866,7 @@ func interactionStrings(raw json.RawMessage) []string {
 	return values
 }
 
-// decodeInteractionUsage 解码 Usage：输入、输出、思考与总 token 位于索引 0、4、8、9
+// decodeInteractionUsage 解码 Usage：输入、输出、思考与总 token 位于索引 0、4、8、9，输入、缓存、输出与工具的按模态明细位于索引 1、3、5、7
 func decodeInteractionUsage(method string, raw json.RawMessage, evidence json.RawMessage) (*Usage, error) {
 	values, err := rawArray(raw, "$usage", evidence)
 	if err != nil {
@@ -1865,6 +1885,19 @@ func decodeInteractionUsage(method string, raw json.RawMessage, evidence json.Ra
 	}
 	if usage.TotalTokens == 0 {
 		return nil, errors.New(method + " usage 缺少 total tokens")
+	}
+	details := &UsageDetails{}
+	for _, field := range []struct {
+		index  int
+		target *[]ModalityTokenCount
+	}{{1, &details.PromptTokensDetails}, {3, &details.CacheTokensDetails}, {5, &details.CandidatesTokensDetails}, {7, &details.ToolUsePromptTokensDetails}} {
+		counts, err := decodeModalityTokenCounts(rawAt(values, field.index), fmt.Sprintf("$usage[%d]", field.index), evidence)
+		if err != nil {
+			return nil, withMethod(err, method)
+		}
+		if *field.target = counts; counts != nil {
+			usage.Details = details
+		}
 	}
 	return usage, nil
 }

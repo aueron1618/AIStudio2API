@@ -80,6 +80,14 @@ func (worker *budgetWorker) PageCatalog() camoufoxnative.PageCatalog {
 	return camoufoxnative.PageCatalog{Logging: []byte("[]"), Tier: []byte("[]"), Models: []byte(worker.id)}
 }
 
+func (*budgetWorker) IsSpiderMonkey() bool { return false }
+
+func (*budgetWorker) PageLoadedAt() time.Time { return time.Time{} }
+
+func (*budgetWorker) RotateSessionCookies(context.Context) (aistudio.RotateCookiesResult, error) {
+	return aistudio.RotateCookiesResult{}, errors.New("offline worker does not rotate cookies")
+}
+
 func (worker *budgetWorker) ProtocolHeaders(ctx context.Context, _ string) (http.Header, error) {
 	if worker.probe.headers != nil {
 		if err := worker.probe.headers(ctx, worker.id); err != nil {
@@ -112,6 +120,8 @@ func (worker *budgetWorker) State() aistudio.WorkerState {
 	defer worker.probe.mu.Unlock()
 	return aistudio.WorkerState{AccountID: worker.id, Phase: worker.phase}
 }
+
+func (*budgetWorker) Retire() {}
 
 func (worker *budgetWorker) Close() error {
 	if worker.probe.beforeClose != nil {

@@ -91,6 +91,7 @@ type responsesTool struct {
 	// Size、Quality、OutputFormat、OutputCompression 与 InputImageMask 是 image_generation 工具的图片尺寸、质量、输出格式、JPEG 压缩级别与编辑遮罩
 	Size              string              `json:"size,omitempty"`
 	Quality           string              `json:"quality,omitempty"`
+	Background        string              `json:"background,omitempty"`
 	OutputFormat      string              `json:"output_format,omitempty"`
 	OutputCompression *int                `json:"output_compression,omitempty"`
 	InputImageMask    *responsesImageMask `json:"input_image_mask,omitempty"`
@@ -151,8 +152,10 @@ type responseState struct {
 	ParentID           string
 	Contents           []aistudio.Content
 	InlineInstructions []string
-	Record             *responseRecord
-	Interaction        *interactionRecord
+	// ToolSteps 是本节点输入中带工具增删的 Interactions system_input 步骤
+	ToolSteps   []json.RawMessage
+	Record      *responseRecord
+	Interaction *interactionRecord
 }
 
 // responseRecord 是 Responses 接口保存的响应对象、输入项与输出项
@@ -188,7 +191,9 @@ type responseHistory struct {
 	Interaction        bool
 	Contents           []aistudio.Content
 	InlineInstructions []string
-	Items              []storedItem
+	// ToolSteps 是续接链上按先后排列的 Interactions system_input 工具增删步骤
+	ToolSteps []json.RawMessage
+	Items     []storedItem
 	// Upstream、AccountID 与 Agent 是续接起点为 agent 后台任务时的上游 interaction ID、所属账户与 agent
 	Upstream  string
 	AccountID string
@@ -445,6 +450,7 @@ func (store *responseStateStore) Load(id string) (responseHistory, bool) {
 	for index := len(chain) - 1; index >= 0; index-- {
 		history.Contents = append(history.Contents, cloneResponseContents(chain[index].Contents)...)
 		history.InlineInstructions = append(history.InlineInstructions, chain[index].InlineInstructions...)
+		history.ToolSteps = append(history.ToolSteps, chain[index].ToolSteps...)
 		if record := chain[index].Record; record != nil {
 			history.Items = append(append(history.Items, record.Input...), record.Output...)
 		}
@@ -465,6 +471,7 @@ func (store *responseStateStore) Store(id string, previous responseHistory, resu
 		state.ParentID = ""
 		state.Contents = append(cloneResponseContents(previous.Contents), state.Contents...)
 		state.InlineInstructions = append(append([]string(nil), previous.InlineInstructions...), state.InlineInstructions...)
+		state.ToolSteps = slices.Concat(previous.ToolSteps, state.ToolSteps)
 		if state.Record != nil {
 			state.Record.Input = append(append([]storedItem(nil), previous.Items...), state.Record.Input...)
 		}
@@ -531,6 +538,7 @@ func (store *responseStateStore) removeLocked(id string) ([]string, bool) {
 			child.Contents = append(cloneResponseContents(parent.Contents), child.Contents...)
 			child.InlineInstructions = append(append([]string(nil), parent.InlineInstructions...), child.InlineInstructions...)
 		}
+		child.ToolSteps = slices.Concat(parent.ToolSteps, child.ToolSteps)
 		if child.Record != nil && parent.Record != nil {
 			merged := *child.Record
 			if singleChild {
@@ -1011,7 +1019,7 @@ func (s *server) prepareResponses(ctx context.Context, request *responsesRequest
 			return responsesPreparation{}, err
 		}
 		if model, _ := LookupPublicModel(models, request.Model); model.Capabilities["image_route"] {
-			if generateRequest.Config.ImageConfig, err = openAIImageConfig(tool.Size, tool.Quality, model.CapabilityOptions); err != nil {
+			if generateRequest.Config.ImageConfig, err = openAIImageConfig(tool.Size, tool.Quality, tool.Background, model.CapabilityOptions); err != nil {
 				return responsesPreparation{}, fmt.Errorf("image_generation: %w", err)
 			}
 		}

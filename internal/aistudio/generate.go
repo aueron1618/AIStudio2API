@@ -218,16 +218,16 @@ func resolveGenerationSettings(config GenerationConfig, defaults GenerationDefau
 		}
 		thinkingBudget = nil
 	}
-	if config.SpeechConfig == nil || config.MaxOutputTokens != nil {
-		limit := max(defaults.MaxOutputTokens, defaults.ContinuedOutputTokens)
+	limit := max(defaults.MaxOutputTokens, defaults.ContinuedOutputTokens)
+	if config.MaxOutputTokens != nil && *config.MaxOutputTokens <= 0 {
+		return settings, fmt.Errorf("max output tokens %d 超出模型范围 1-%d", *config.MaxOutputTokens, limit)
+	}
+	if defaults.MaxOutputTokensSupported && (config.SpeechConfig == nil || config.MaxOutputTokens != nil) {
 		if limit <= 0 {
 			return settings, fmt.Errorf("模型目录缺少有效 output token limit")
 		}
 		maxOutput := limit
 		if config.MaxOutputTokens != nil {
-			if *config.MaxOutputTokens <= 0 {
-				return settings, fmt.Errorf("max output tokens %d 超出模型范围 1-%d", *config.MaxOutputTokens, limit)
-			}
 			maxOutput = min(*config.MaxOutputTokens, limit)
 		}
 		settings.maxOutput = &maxOutput
@@ -247,11 +247,21 @@ func resolveGenerationSettings(config GenerationConfig, defaults GenerationDefau
 	if settings.modalities, err = encodeResponseModalities(config.ResponseModalities); err != nil {
 		return settings, err
 	}
-	if image := encodeImageConfig(config.ImageConfig); image != nil {
-		settings.image = &ImageConfig{AspectRatio: strings.TrimSpace(config.ImageConfig.AspectRatio), ImageSize: strings.TrimSpace(config.ImageConfig.ImageSize)}
-	} else if defaults.OutputResolution {
-		// 可设置分辨率模型的默认输出尺寸
-		settings.image = &ImageConfig{ImageSize: "1K"}
+	var image ImageConfig
+	if config.ImageConfig != nil {
+		image = ImageConfig{AspectRatio: strings.TrimSpace(config.ImageConfig.AspectRatio), ImageSize: strings.TrimSpace(config.ImageConfig.ImageSize), Task: config.ImageConfig.Task}
+		if defaults.ImageBackground {
+			image.Background = config.ImageConfig.Background
+		}
+	}
+	switch {
+	case strings.EqualFold(image.ImageSize, "auto"):
+		image.ImageSize = ""
+	case image.ImageSize == "" && defaults.OutputResolution:
+		image.ImageSize = cmp.Or(defaults.DefaultImageSize, "1K")
+	}
+	if image != (ImageConfig{}) {
+		settings.image = &image
 	}
 	if settings.speech, err = encodeSpeechConfig(config.SpeechConfig); err != nil {
 		return settings, err
@@ -469,23 +479,25 @@ func encodeResponseModalities(modalities []ResponseModality) ([]int64, error) {
 	}
 }
 
+// imageBackgrounds 是 ImageConfig.background 的枚举值
+var imageBackgrounds = map[string]int64{"auto": 1, "transparent": 2, "opaque": 3}
+
+// encodeImageConfig 编码 GenerationConfig field 27 的 ImageConfig：宽高比、分辨率、背景与任务（放大为 1），都为空时为 nil
 func encodeImageConfig(config *ImageConfig) []any {
 	if config == nil {
 		return nil
 	}
-	aspectRatio := strings.TrimSpace(config.AspectRatio)
-	imageSize := strings.TrimSpace(config.ImageSize)
-	if aspectRatio == "" && imageSize == "" {
+	wire := []any{emptyNil(config.AspectRatio), emptyNil(config.ImageSize), nil, nil}
+	if background, ok := imageBackgrounds[config.Background]; ok {
+		wire[2] = background
+	}
+	if config.Task == "upscale" {
+		wire[3] = int64(1)
+	}
+	if wire = trimWireNil(wire); len(wire) == 0 {
 		return nil
 	}
-	if imageSize == "" {
-		return []any{aspectRatio}
-	}
-	var aspect any
-	if aspectRatio != "" {
-		aspect = aspectRatio
-	}
-	return []any{aspect, imageSize}
+	return wire
 }
 
 func encodeSpeechConfig(config *SpeechConfig) ([]any, error) {

@@ -332,25 +332,27 @@ func (t *WorkerProtectedTransport) doPrepared(
 		}
 		break
 	}
-	saving := &cookieSavingBody{ReadCloser: response.Body, done: make(chan struct{}), ctx: ctx, finish: response.finishCall}
-	releaseSaving := lease.Retain()
-	go func() {
-		defer close(saving.done)
-		defer func() {
-			if err := releaseSaving(); err != nil {
-				slog.Warn("账户租约释放失败", "account", lease.Account().ID, "error", err)
+	if response.StatusCode != http.StatusUnauthorized {
+		saving := &cookieSavingBody{ReadCloser: response.Body, done: make(chan struct{}), ctx: ctx, finish: response.finishCall}
+		releaseSaving := lease.Retain()
+		go func() {
+			defer close(saving.done)
+			defer func() {
+				if err := releaseSaving(); err != nil {
+					slog.Warn("账户租约释放失败", "account", lease.Account().ID, "error", err)
+				}
+			}()
+			browserState, err := worker.BrowserStorageState(ctx)
+			if err != nil {
+				saving.err = fmt.Errorf("导出浏览器 Cookie: %w", err)
+				return
+			}
+			if err := lease.ReplaceCookies(browserState.Cookies); err != nil {
+				saving.err = fmt.Errorf("保存浏览器 Cookie: %w", err)
 			}
 		}()
-		browserState, err := worker.BrowserStorageState(ctx)
-		if err != nil {
-			saving.err = fmt.Errorf("导出浏览器 Cookie: %w", err)
-			return
-		}
-		if err := lease.ReplaceCookies(browserState.Cookies); err != nil {
-			saving.err = fmt.Errorf("保存浏览器 Cookie: %w", err)
-		}
-	}()
-	response.Body = saving
+		response.Body = saving
+	}
 	reportRequestPhase(ctx, RequestPhaseStreaming)
 	return response, nil
 }

@@ -31,7 +31,7 @@ func TestAccountFingerprintPersistsWithoutBrowser(t *testing.T) {
 			if !windowsFonts(first["fonts"], locale) {
 				t.Fatal("fingerprint did not use Windows/locale fonts")
 			}
-			for _, key := range []string{"canvas:seed", "audio:seed", "fonts:spacing_seed", "navigator.maxTouchPoints", "screen.availTop", "screen.availLeft"} {
+			for _, key := range []string{"canvas:seed", "audio:seed", "fonts:spacing_seed", "screen.availTop", "screen.availLeft"} {
 				if _, found := first[key]; found {
 					t.Fatalf("removed Firefox 158 setting retained: %s", key)
 				}
@@ -48,9 +48,10 @@ func TestAccountFingerprintPersistsWithoutBrowser(t *testing.T) {
 
 func TestHardwareDistributionsKeepCoherentWindowsGeometry(t *testing.T) {
 	for range 100 {
-		config := map[string]any{}
-		applyWindowsDisplay(config)
-		normalizeCamoufoxConfig(config)
+		config, err := buildCamoufoxConfig(camoufoxFirefoxMajor, "en-US", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
 		width, _ := integer(config, "screen.width")
 		height, _ := integer(config, "screen.height")
 		availHeight, _ := integer(config, "screen.availHeight")
@@ -67,7 +68,8 @@ func TestHardwareDistributionsKeepCoherentWindowsGeometry(t *testing.T) {
 				t.Fatalf("incoherent %s geometry: %+v", axis, config)
 			}
 		}
-		if !slices.Contains([]int{2, 4, 6, 8, 12, 16, 20, 22, 24, 32}, firefoxHardwareConcurrency()) {
+		threads, _ := integer(config, "navigator.hardwareConcurrency")
+		if !slices.Contains([]int{2, 4, 6, 8, 12, 16, 20, 22, 24, 32}, threads) {
 			t.Fatal("CPU outside the upstream distribution")
 		}
 		if !strings.HasSuffix(config["webGl:renderer"].(string), ", or similar") {
