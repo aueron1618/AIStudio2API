@@ -23,6 +23,7 @@ func requestLogData(entry api.AccessLog) *api.RequestLog {
 		ToolCalls: entry.ToolCalls, FinishReason: entry.FinishReason, Error: entry.Error,
 		InputMessages: entry.InputMessages, InputTextChars: entry.InputTextChars,
 		InputMedia: entry.InputMedia, InputMediaBytes: entry.InputMediaBytes, InputFiles: entry.InputFiles,
+		Parameters:   entry.Parameters,
 		FirstEventMS: float64(entry.FirstEvent) / float64(time.Millisecond), UpstreamBytes: entry.UpstreamBytes,
 		QueueMS: float64(entry.QueueWait) / float64(time.Millisecond), ProofMS: float64(entry.Proof.Total) / float64(time.Millisecond),
 		Channel: entry.Channel,
@@ -32,12 +33,6 @@ func requestLogData(entry api.AccessLog) *api.RequestLog {
 			LockMS: float64(entry.Proof.Lock) / float64(time.Millisecond), InteractionMS: float64(entry.Proof.Interaction) / float64(time.Millisecond),
 			RefreshMS: float64(entry.Proof.Refresh) / float64(time.Millisecond), ComputeMS: float64(entry.Proof.Compute) / float64(time.Millisecond),
 		}, SettingsSkipped: entry.Proof.SettingsSkipped}
-	}
-	if entry.Generation {
-		data.Parameters = map[string]string{
-			"temperature": entry.Temperature, "top_p": entry.TopP,
-			"thinking": strings.ToLower(entry.Thinking), "max_output_tokens": entry.MaxOutputTokens,
-		}
 	}
 	if usage := entry.Usage; usage != nil {
 		output := usage.OutputTokens + usage.ReasoningTokens

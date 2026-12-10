@@ -305,7 +305,16 @@ interface RequestLog {
   input_media?: number
   input_media_bytes?: number
   input_files?: number
-  parameters?: Record<string, string>
+  parameters?: {
+    client: Record<string, string | number> | null
+    upstream: {
+      temperature?: number
+      top_p?: number
+      max_output_tokens?: number
+      thinking?: string
+      thinking_budget?: number
+    }
+  }
   first_event_ms?: number
   proof_ms?: number
   proof_phases?: ProofPhases & { settings_skipped?: number }

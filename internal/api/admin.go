@@ -127,13 +127,19 @@ type RequestLog struct {
 	InputMedia      int                    `json:"input_media,omitempty"`
 	InputMediaBytes int64                  `json:"input_media_bytes,omitempty"`
 	InputFiles      int                    `json:"input_files,omitempty"`
-	Parameters      map[string]string      `json:"parameters,omitempty"`
+	Parameters      *RequestLogParameters  `json:"parameters,omitempty"`
 	FirstEventMS    float64                `json:"first_event_ms,omitempty"`
 	QueueMS         float64                `json:"queue_ms,omitempty"`
 	ProofMS         float64                `json:"proof_ms,omitempty"`
 	ProofPhases     *RequestLogProofPhases `json:"proof_phases,omitempty"`
 	UpstreamBytes   int64                  `json:"upstream_bytes,omitempty"`
 	Channel         string                 `json:"channel,omitempty"`
+}
+
+// RequestLogParameters separates client input from the most recently sent upstream generation settings.
+type RequestLogParameters struct {
+	Client   map[string]any                        `json:"client"`
+	Upstream aistudio.UpstreamGenerationParameters `json:"upstream"`
 }
 
 // RequestLogProofPhases 是请求日志中生成 WAA proof 的分项，SettingsSkipped 是空闲不够而没有做的运行设置步数
@@ -178,10 +184,7 @@ type AccessLog struct {
 	InputMedia      int
 	InputMediaBytes int64
 	InputFiles      int
-	Temperature     string
-	TopP            string
-	Thinking        string
-	MaxOutputTokens string
+	Parameters      *RequestLogParameters
 	RequestID       string
 	Method          string
 	Path            string
@@ -193,7 +196,6 @@ type AccessLog struct {
 	FinishReason    string
 	Error           string
 	Canceled        bool
-	Generation      bool
 	Attempts        []RequestAttempt
 	UpstreamCalls   []UpstreamCall
 	Authorized      bool

@@ -295,7 +295,7 @@ func (t *WorkerProtectedTransport) doPrepared(
 				callMu.Unlock()
 				return
 			}
-			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, string(lease.Channel()))
+			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, string(lease.Channel()), preparedRPC)
 			callMu.Unlock()
 		}
 		if counted {
@@ -313,7 +313,7 @@ func (t *WorkerProtectedTransport) doPrepared(
 		}
 		callMu.Lock()
 		if err == nil && counted && settle == nil {
-			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, string(lease.Channel()))
+			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, string(lease.Channel()), preparedRPC)
 		}
 		sendDone = true
 		callSettle := settle

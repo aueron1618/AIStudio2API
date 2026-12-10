@@ -40,6 +40,10 @@ func buildModelDefaults(model Model) GenerationDefaults {
 
 // EncodeBuildGenerateRequest 编码 Build 代理转发的 Gemini API 路径与 JSON 请求体，unary 使用 generateContent
 func EncodeBuildGenerateRequest(request GenerateRequest, defaults GenerationDefaults, imageRoute bool, unary bool) (string, []byte, error) {
+	return encodeBuildGenerateRequest(request, defaults, imageRoute, unary, nil)
+}
+
+func encodeBuildGenerateRequest(request GenerateRequest, defaults GenerationDefaults, imageRoute, unary bool, parameters *UpstreamGenerationParameters) (string, []byte, error) {
 	model := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
 	if model == "" {
 		return "", nil, fmt.Errorf("Build 请求缺少模型")
@@ -125,10 +129,28 @@ func EncodeBuildGenerateRequest(request GenerateRequest, defaults GenerationDefa
 	if err != nil {
 		return "", nil, fmt.Errorf("编码 Build 请求: %w", err)
 	}
+	if parameters != nil {
+		*parameters = UpstreamGenerationParameters{
+			Temperature: buildParameter[float64](config["temperature"]), TopP: buildParameter[float64](config["topP"]),
+			MaxOutputTokens: buildParameter[int64](config["maxOutputTokens"]),
+		}
+		if thinking, ok := config["thinkingConfig"].(map[string]any); ok {
+			level, _ := thinking["thinkingLevel"].(string)
+			parameters.Thinking = strings.ToLower(level)
+			parameters.ThinkingBudget = buildParameter[int64](thinking["thinkingBudget"])
+		}
+	}
 	if unary {
 		return "/v1beta/models/" + model + ":generateContent", encoded, nil
 	}
 	return "/v1beta/models/" + model + ":streamGenerateContent", encoded, nil
+}
+
+func buildParameter[T any](value any) *T {
+	if typed, ok := value.(T); ok {
+		return &typed
+	}
+	return nil
 }
 
 // buildSystemInstruction 返回每段系统指令一个 Part 的 systemInstruction，没有系统指令时为 nil
@@ -1057,7 +1079,8 @@ func (c *Client) sendBuild(ctx context.Context, request GenerateRequest, entry m
 
 // sendBuildMode 按选定模式发送 Build 请求
 func (c *Client) sendBuildMode(ctx context.Context, request GenerateRequest, entry modelEntry, unary bool, reason string) (*RPCResponse, func(io.Reader, func(Event) error) error, error) {
-	path, body, err := EncodeBuildGenerateRequest(request, entry.defaults, request.ImageRoute, unary)
+	var parameters UpstreamGenerationParameters
+	path, body, err := encodeBuildGenerateRequest(request, entry.defaults, request.ImageRoute, unary, &parameters)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
@@ -1076,6 +1099,7 @@ func (c *Client) sendBuildMode(ctx context.Context, request GenerateRequest, ent
 	reportUpstreamMode(ctx, method, mode, 0, reason)
 	rpc := newRPCRequest(method, request.AccountID, request.ID, proxy, !unary)
 	rpc.ProofAt = proofAt
+	rpc.buildParameters = &parameters
 	c.applyBenefitTier(rpc.Method, request.AccountID, rpc.Header)
 	response, err := c.protected.DoProtected(ctx, request, rpc)
 	if err != nil {

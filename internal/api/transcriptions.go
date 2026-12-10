@@ -116,6 +116,7 @@ func (s *server) handleOpenAITranscription(w http.ResponseWriter, r *http.Reques
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	setAccessLogClientParameters(r.Context(), map[string]any{"temperature": temperature})
 	language := normalizeTranscriptionLanguage(r.FormValue("language"))
 	vocabulary, err := transcriptionVocabulary(r.MultipartForm.Value["custom_vocabulary"])
 	if err != nil {

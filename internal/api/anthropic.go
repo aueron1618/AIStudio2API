@@ -116,6 +116,22 @@ func (s *server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	setAccessLogRequestedModel(r.Context(), request.Model)
+	parameters := map[string]any{
+		"temperature": request.Temperature, "top_p": request.TopP, "max_tokens": request.MaxTokens,
+	}
+	if thinking := request.Thinking; thinking != nil {
+		parameters["thinking.type"] = thinking.Type
+		parameters["thinking.budget_tokens"] = thinking.BudgetTokens
+	}
+	if output := request.OutputConfig; output != nil {
+		parameters["output_config.effort"] = output.Effort
+	}
+	for _, message := range request.Messages {
+		if message.Role == "system" && message.OutputConfig != nil && message.OutputConfig.Effort != "" {
+			parameters["messages.output_config.effort"] = message.OutputConfig.Effort
+		}
+	}
+	setAccessLogClientParameters(r.Context(), parameters)
 	if request.Model == "" {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return

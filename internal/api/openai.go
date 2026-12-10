@@ -233,6 +233,16 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setAccessLogRequestedModel(r.Context(), request.Model)
+	parameters := map[string]any{
+		"temperature": request.Temperature, "top_p": request.TopP,
+		"max_tokens": request.MaxTokens, "max_completion_tokens": request.MaxCompletionTokens,
+		"reasoning_effort": request.ReasoningEffort, "reasoning.effort": logReasoningEffort(request.Reasoning),
+	}
+	if thinking := request.ExtraBody.Google.ThinkingConfig; thinking != nil {
+		parameters["thinking_level"] = thinking.ThinkingLevel
+		parameters["thinking_budget"] = thinking.ThinkingBudget
+	}
+	setAccessLogClientParameters(r.Context(), parameters)
 	if request.Model == "" {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "model is required")
 		return

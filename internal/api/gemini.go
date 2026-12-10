@@ -480,6 +480,17 @@ func (s *server) handleGeminiAction(w http.ResponseWriter, r *http.Request) {
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		return
 	}
+	if method == "generateContent" || method == "streamGenerateContent" {
+		config := request.GenerationConfig
+		parameters := map[string]any{
+			"temperature": config.Temperature, "top_p": config.TopP, "max_output_tokens": config.MaxOutputTokens,
+		}
+		if thinking := config.ThinkingConfig; thinking != nil {
+			parameters["thinking_level"] = thinking.ThinkingLevel
+			parameters["thinking_budget"] = thinking.ThinkingBudget
+		}
+		setAccessLogClientParameters(r.Context(), parameters)
+	}
 	if method == "countTokens" && request.GenerateContentRequest != nil {
 		request = *request.GenerateContentRequest
 	}

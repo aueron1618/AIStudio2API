@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -261,11 +262,11 @@ func (admin *modelLogAdmin) RecordAccessLog(entry AccessLog) {
 func TestObservedCallsAtRequestFinish(t *testing.T) {
 	metadata := &accessLogMetadata{account: "final", channel: "build", failureStatus: http.StatusTooManyRequests}
 	begin := metadata.upstreamCallObserver()
-	first := begin("first", "build")
+	first := begin("first", "build", &aistudio.UpstreamGenerationParameters{MaxOutputTokens: new(int64(1024)), Temperature: new(0.9)})
 	first("failed", false)
 	first("completed", false)
-	late := begin("final", "build")
-	begin("final", "playground")
+	late := begin("final", "build", &aistudio.UpstreamGenerationParameters{MaxOutputTokens: new(int64(2048))})
+	begin("final", "playground", nil)
 	entry := metadata.finished(http.StatusOK, false)
 	late("completed", false)
 	want := []UpstreamCall{
@@ -276,7 +277,11 @@ func TestObservedCallsAtRequestFinish(t *testing.T) {
 	if entry.Status != http.StatusTooManyRequests || !slices.Equal(entry.UpstreamCalls, want) {
 		t.Fatalf("status=%d calls=%+v, want 429 and %+v", entry.Status, entry.UpstreamCalls, want)
 	}
-	begin("final", "build")
+	if parameters := entry.Parameters; parameters == nil || parameters.Upstream.MaxOutputTokens == nil ||
+		*parameters.Upstream.MaxOutputTokens != 2048 || parameters.Upstream.Temperature != nil {
+		t.Fatalf("upstream parameters must match the latest generation call without merging earlier fields: %+v", parameters)
+	}
+	begin("final", "build", nil)
 	if calls := metadata.finished(http.StatusOK, false).UpstreamCalls; calls[1].State != "completed" || calls[3].State != "cancelled" {
 		t.Fatalf("same-target hedge inherited an already observed result: %+v", calls)
 	}
@@ -384,6 +389,41 @@ func TestAccessLogModels(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestAccessLogClientParameters(t *testing.T) {
+	for _, test := range []struct {
+		name, path, body string
+		client           map[string]any
+	}{
+		{"chat", "/v1/chat/completions", `{"model":"test","messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":32,"max_completion_tokens":64,"reasoning_effort":"high","reasoning":{"effort":"medium"},"extra_body":{"google":{"thinking_config":{"thinking_level":"LOW","thinking_budget":-1}}}}`,
+			map[string]any{"temperature": float64(0), "max_tokens": int64(32), "max_completion_tokens": int64(64), "reasoning_effort": "high", "reasoning.effort": "medium", "thinking_level": "LOW", "thinking_budget": int64(-1)}},
+		{"responses", "/v1/responses", `{"model":"test","input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"low"}}],"max_output_tokens":64,"reasoning":{"effort":"high"}}`,
+			map[string]any{"max_output_tokens": int64(64), "reasoning.effort": "high", "input.configuration_update.reasoning.effort": "low"}},
+		{"gemini", "/v1beta/models/test:generateContent", `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"topP":0.8,"thinkingConfig":{"thinkingBudget":-1}}}`,
+			map[string]any{"top_p": 0.8, "thinking_budget": int64(-1)}},
+		{"anthropic", "/v1/messages", `{"model":"test","messages":[{"role":"user","content":"hi"}],"max_tokens":16,"thinking":{"type":"disabled"}}`,
+			map[string]any{"max_tokens": int64(16), "thinking.type": "disabled"}},
+		{"interactions", "/v1beta/interactions", `{"model":"test","input":"hi","generation_config":{"thinking_level":"low"}}`,
+			map[string]any{"thinking_level": "low"}},
+		{"omitted", "/v1/chat/completions", `{"model":"test","messages":[{"role":"user","content":"hi"}]}`, map[string]any{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			admin := &modelLogAdmin{}
+			handler := NewHandler(modelLogService{}, Config{Admin: admin})
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, test.path, strings.NewReader(test.body)))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status=%d: %s", w.Code, w.Body)
+			}
+			for _, entry := range []AccessLog{admin.started, admin.entry} {
+				parameters := entry.Parameters
+				if parameters == nil || parameters.Client == nil || !maps.Equal(parameters.Client, test.client) || parameters.Upstream != (aistudio.UpstreamGenerationParameters{}) {
+					t.Fatalf("parameters = %+v, want client %v and no upstream sends", parameters, test.client)
+				}
+			}
+		})
 	}
 }
 

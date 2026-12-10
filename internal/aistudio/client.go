@@ -39,6 +39,8 @@ type RPCRequest struct {
 	// ProofAt 是受保护请求编码 Body 时给出的 WAA proof 字段占位 null 的起始字节
 	ProofAt   int
 	Streaming bool
+	// Build's generation config is captured before it is wrapped in the proxy RPC.
+	buildParameters *UpstreamGenerationParameters
 }
 
 // RPCResponse 描述认证传输层返回的响应头和实时正文，Proof 为受保护请求写入的 WAA proof

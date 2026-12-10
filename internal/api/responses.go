@@ -66,6 +66,28 @@ func (request responsesRequest) inputItems() splitInput {
 	return splitResponsesInput(request.Input)
 }
 
+func (request *responsesRequest) logClientParameters(ctx context.Context) {
+	request.split = request.inputItems()
+	var effort string
+	for i := len(request.split.heads) - 1; i >= 0; i-- {
+		if request.split.heads[i].Type != "configuration_update" {
+			continue
+		}
+		var update struct {
+			Reasoning json.RawMessage `json:"reasoning"`
+		}
+		if json.Unmarshal(request.split.items[i], &update) == nil {
+			if effort = logReasoningEffort(update.Reasoning); effort != "" {
+				break
+			}
+		}
+	}
+	setAccessLogClientParameters(ctx, map[string]any{
+		"temperature": request.Temperature, "top_p": request.TopP, "max_output_tokens": request.MaxOutputTokens,
+		"reasoning.effort": logReasoningEffort(request.Reasoning), "input.configuration_update.reasoning.effort": effort,
+	})
+}
+
 // compactThreshold 返回 context_management 中 compaction 的触发 token 数，没有时为 0
 func (request responsesRequest) compactThreshold() int64 {
 	for _, entry := range request.ContextManagement {
@@ -776,6 +798,7 @@ func (s *server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setAccessLogRequestedModel(r.Context(), request.Model)
+	request.logClientParameters(r.Context())
 	if request.Model == "" {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "model is required")
 		return
@@ -946,7 +969,7 @@ func (s *server) prepareResponses(ctx context.Context, request *responsesRequest
 	if err := s.checkPublicModel(request.Model, searchAliases); err != nil {
 		return responsesPreparation{}, err
 	}
-	input, err := s.responseStates.ResolveItems(splitResponsesInput(request.Input))
+	input, err := s.responseStates.ResolveItems(request.inputItems())
 	if err != nil {
 		return responsesPreparation{}, err
 	}

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +12,6 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,7 +30,6 @@ type accessLogMetadata struct {
 	method          string
 	path            string
 	started         bool
-	generation      bool
 	model           string
 	requestedModel  string
 	responseModel   string
@@ -52,10 +51,6 @@ type accessLogMetadata struct {
 	inputMedia      int
 	inputMediaBytes int64
 	inputFiles      int
-	temperature     string
-	topP            string
-	thinking        string
-	maxOutputTokens string
 	requestID       string
 	startedAt       time.Time
 	queueWait       time.Duration
@@ -64,6 +59,9 @@ type accessLogMetadata struct {
 	upstreamCalls   []UpstreamCall
 	authorized      bool
 	apiKey          string
+
+	clientParameters   map[string]any
+	upstreamParameters *aistudio.UpstreamGenerationParameters
 }
 
 type accessLogResponseWriter struct {
@@ -118,8 +116,7 @@ func (metadata *accessLogMetadata) start(force bool) {
 	entry := AccessLog{
 		Method: metadata.method, Path: metadata.path, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
 		RequestedModel: metadata.requestedModel, ResponseModel: metadata.responseModel,
-		Temperature: metadata.temperature, TopP: metadata.topP, Thinking: metadata.thinking,
-		MaxOutputTokens: metadata.maxOutputTokens, Generation: metadata.generation, RequestID: metadata.requestID,
+		Parameters: metadata.parameterSnapshot(), RequestID: metadata.requestID,
 		InputMessages: metadata.inputMessages, InputTextChars: metadata.inputTextChars,
 		InputMedia: metadata.inputMedia, InputMediaBytes: metadata.inputMediaBytes, InputFiles: metadata.inputFiles,
 		Authorized: metadata.authorized, APIKey: metadata.apiKey,
@@ -170,12 +167,24 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 		UpstreamBytes: metadata.upstreamBytes, Usage: metadata.usage, ToolCalls: metadata.toolCalls,
 		InputMessages: metadata.inputMessages, InputTextChars: metadata.inputTextChars,
 		InputMedia: metadata.inputMedia, InputMediaBytes: metadata.inputMediaBytes, InputFiles: metadata.inputFiles,
-		Temperature: metadata.temperature, TopP: metadata.topP, Thinking: metadata.thinking, MaxOutputTokens: metadata.maxOutputTokens,
-		RequestID: metadata.requestID, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
+		Parameters: metadata.parameterSnapshot(),
+		RequestID:  metadata.requestID, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
 		RequestedModel: metadata.requestedModel, ResponseModel: metadata.responseModel,
-		FinishReason: metadata.finishReason, Error: metadata.err, Canceled: metadata.canceled, Generation: metadata.generation,
+		FinishReason: metadata.finishReason, Error: metadata.err, Canceled: metadata.canceled,
 		Attempts: slices.Clone(metadata.attempts), UpstreamCalls: calls, Authorized: metadata.authorized, APIKey: metadata.apiKey,
 	}
+}
+
+// parameterSnapshot is called while holding mu. Client parameters are write-once.
+func (metadata *accessLogMetadata) parameterSnapshot() *RequestLogParameters {
+	if metadata.clientParameters == nil && metadata.upstreamParameters == nil {
+		return nil
+	}
+	snapshot := &RequestLogParameters{Client: metadata.clientParameters}
+	if metadata.upstreamParameters != nil {
+		snapshot.Upstream = *metadata.upstreamParameters
+	}
+	return snapshot
 }
 
 // id 返回请求日志使用的请求 ID
@@ -271,17 +280,42 @@ func SetAccessLogFirstEvent(ctx context.Context, firstEvent time.Duration, first
 	}
 }
 
-// SetAccessLogGenerationConfig 写入生成请求采用的参数
-func SetAccessLogGenerationConfig(ctx context.Context, config aistudio.GenerationConfig) {
+// setAccessLogClientParameters snapshots allowlisted scalar values before request rewrites.
+func setAccessLogClientParameters(ctx context.Context, values map[string]any) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
-		metadata.generation = true
-		metadata.temperature = formatLogFloat(config.Temperature)
-		metadata.topP = formatLogFloat(config.TopP)
-		metadata.thinking = formatLogThinking(config)
-		metadata.maxOutputTokens = formatLogInt(config.MaxOutputTokens)
-		metadata.mu.Unlock()
+		defer metadata.mu.Unlock()
+		if metadata.clientParameters != nil {
+			return
+		}
+		metadata.clientParameters = make(map[string]any, len(values))
+		for key, value := range values {
+			switch value := value.(type) {
+			case *float64:
+				if value != nil {
+					metadata.clientParameters[key] = *value
+				}
+			case *int64:
+				if value != nil {
+					metadata.clientParameters[key] = *value
+				}
+			case string:
+				if value != "" {
+					metadata.clientParameters[key] = value
+				}
+			}
+		}
 	}
+}
+
+func logReasoningEffort(raw json.RawMessage) string {
+	var reasoning struct {
+		Effort string `json:"effort"`
+	}
+	if json.Unmarshal(raw, &reasoning) != nil {
+		return ""
+	}
+	return reasoning.Effort
 }
 
 // SetAccessLogGenerationInput 写入生成请求输入摘要
@@ -333,30 +367,6 @@ func StartAccessLog(ctx context.Context) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.start(true)
 	}
-}
-
-func formatLogFloat(value *float64) string {
-	if value == nil {
-		return "默认"
-	}
-	return strconv.FormatFloat(*value, 'f', -1, 64)
-}
-
-func formatLogInt(value *int64) string {
-	if value == nil {
-		return "默认"
-	}
-	return strconv.FormatInt(*value, 10)
-}
-
-func formatLogThinking(config aistudio.GenerationConfig) string {
-	if effort := strings.TrimSpace(config.ReasoningEffort); effort != "" {
-		return effort
-	}
-	if config.ThinkingBudget != nil {
-		return "预算" + strconv.FormatInt(*config.ThinkingBudget, 10)
-	}
-	return "默认"
 }
 
 // setAccessLogRequestedModel preserves the client model before alias resolution or retries.
@@ -462,11 +472,14 @@ func SetAccessLogGenerationResult(ctx context.Context, usage *aistudio.Usage, to
 }
 
 // upstreamCallObserver 返回记录本次请求实际发往上游生成调用的观察函数
-func (metadata *accessLogMetadata) upstreamCallObserver() func(account, channel string) func(state string, rateLimited bool) {
-	return func(account, channel string) func(state string, rateLimited bool) {
+func (metadata *accessLogMetadata) upstreamCallObserver() func(account, channel string, parameters *aistudio.UpstreamGenerationParameters) func(state string, rateLimited bool) {
+	return func(account, channel string, parameters *aistudio.UpstreamGenerationParameters) func(state string, rateLimited bool) {
 		metadata.mu.Lock()
 		index := len(metadata.upstreamCalls)
 		metadata.upstreamCalls = append(metadata.upstreamCalls, UpstreamCall{Account: account, Channel: channel})
+		if parameters != nil {
+			metadata.upstreamParameters = new(*parameters)
+		}
 		metadata.mu.Unlock()
 		var once sync.Once
 		return func(state string, rateLimited bool) {

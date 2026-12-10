@@ -39,6 +39,7 @@ func (s *server) handleOpenAITranslation(w http.ResponseWriter, r *http.Request)
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	setAccessLogClientParameters(r.Context(), map[string]any{"temperature": temperature})
 	transcribeModel, translateModel, err := s.translationModels(r.Context(), r.FormValue("model"))
 	if err != nil {
 		if shouldWriteRequestError(r, err) {

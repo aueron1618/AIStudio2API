@@ -2451,7 +2451,6 @@ func (service *trackedService) Generate(ctx context.Context, request aistudio.Ge
 	model, config, suffixErr := aistudio.ApplyModelSuffix(service.mappedModel(requestedModel), request.Config)
 	request.Model, request.Config = model, config
 	api.SetAccessLogTarget(ctx, request.Model, "")
-	api.SetAccessLogGenerationConfig(ctx, request.Config)
 	api.SetAccessLogGenerationInput(ctx, request)
 	api.StartAccessLog(ctx)
 	request.Contents = aistudio.DropUnsupportedAssistantMedia(request.Contents)

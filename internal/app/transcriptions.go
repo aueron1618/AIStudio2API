@@ -17,7 +17,6 @@ func (service *trackedService) Transcribe(
 ) (aistudio.TranscriptionResult, error) {
 	mapped := service.mappedModel(request.Model)
 	api.SetAccessLogTarget(ctx, mapped, "")
-	api.SetAccessLogGenerationConfig(ctx, request.Config)
 	api.StartAccessLog(ctx)
 	model, visibilityErr := service.publicModelID(ctx, request.Model, mapped)
 	request.Model = model

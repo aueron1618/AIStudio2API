@@ -1,7 +1,9 @@
 package app
 
 import (
+	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,6 +45,23 @@ func TestRequestRowReusesAverageTokensPerSecond(t *testing.T) {
 		}
 		if row.AverageTokensPerSecond != data.Usage.AverageTokensPerSecond || row.AverageTokensPerSecond != want {
 			t.Fatalf("average changed between log and ledger: row=%v log=%v want=%v", row.AverageTokensPerSecond, data.Usage.AverageTokensPerSecond, want)
+		}
+	}
+}
+
+func TestRequestLogParametersJSON(t *testing.T) {
+	for _, test := range []struct {
+		upstream aistudio.UpstreamGenerationParameters
+		want     string
+	}{
+		{aistudio.UpstreamGenerationParameters{}, `{}`},
+		{aistudio.UpstreamGenerationParameters{MaxOutputTokens: new(int64(32768)), Temperature: new(0.9)}, `{"temperature":0.9,"max_output_tokens":32768}`},
+	} {
+		parameters := &api.RequestLogParameters{Client: map[string]any{"max_output_tokens": 90000}, Upstream: test.upstream}
+		encoded, err := json.Marshal(requestLogData(api.AccessLog{Parameters: parameters}))
+		want := `"parameters":{"client":{"max_output_tokens":90000},"upstream":` + test.want + `}`
+		if err != nil || !strings.Contains(string(encoded), want) {
+			t.Fatalf("request log = %s, want %s (err=%v)", encoded, want, err)
 		}
 	}
 }

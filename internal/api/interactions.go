@@ -24,6 +24,11 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setAccessLogRequestedModel(r.Context(), request.Model)
+	config := request.Generation
+	setAccessLogClientParameters(r.Context(), map[string]any{
+		"temperature": config.Temperature, "top_p": config.TopP, "max_output_tokens": config.MaxOutputTokens,
+		"thinking_level": config.ThinkingLevel,
+	})
 	var previous responseHistory
 	if request.PreviousID != "" {
 		var ok bool

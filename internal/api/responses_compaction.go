@@ -415,6 +415,7 @@ func (s *server) handleResponsesCompact(w http.ResponseWriter, r *http.Request) 
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	request.logClientParameters(r.Context())
 	if request.Model == "" {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "model is required")
 		return
