@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -57,7 +58,7 @@ func TestReloadFailureReleasesPageSetupAndClosesInvalidRuntime(t *testing.T) {
 			t.Fatal("page setup did not install both subscriptions, collector and preload")
 		}
 		navigate := requireBiDiTestCommand(t, commands)
-		if navigate.Method != "browsingContext.navigate" || navigate.Params["url"] != aiStudioOrigin+"/prompts/new_chat?model=&temporary=true" {
+		if navigate.Method != "browsingContext.navigate" || navigate.Params["url"] != aiStudioOrigin+"/prompts/new_chat?temporary=true" {
 			t.Fatalf("new cold-start navigation = %+v", navigate)
 		}
 		if worker.ReadyPages() != 0 {
@@ -121,6 +122,22 @@ func TestExtraChatTabIsClosedAfterResponse(t *testing.T) {
 		<-done
 		if len(worker.chats) != 1 || worker.chats[0] != main || len(worker.tabs) != 0 || extra.resetting != nil {
 			t.Fatal("completed extra tab retained an idle page or reset task")
+		}
+		requireNoBiDiTestCommand(t, commands)
+	})
+}
+
+func TestExtraChatTabRemainsOwnedDuringFunctionContinuation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, _, commands := newBiDiTestClient(t)
+		main := &chatTab{contextID: "main", page: "main-page"}
+		extra := &chatTab{contextID: "extra", page: "extra-page", busy: true, awaitingFunctionUntil: time.Now().Add(time.Minute)}
+		use := &tabUse{requests: 1}
+		worker := &Worker{client: client, contextID: "main", chats: []*chatTab{main, extra}, tabs: map[string]*tabUse{"main": {}, "extra": use}}
+		worker.releaseChat(extra, false)
+		defer stopExtraTabTimer(extra)
+		if len(worker.chats) != 2 || worker.chats[1] != extra || extra.busy || use.retired || use.requests != 0 || extra.idleCloseTimer == nil {
+			t.Fatal("retired an extra tab before its function continuation window ended")
 		}
 		requireNoBiDiTestCommand(t, commands)
 	})
@@ -714,7 +731,7 @@ func TestCloseUnloadTimeoutStillReleasesWorker(t *testing.T) {
 		if err := <-closed; err != nil || !fixture.worker.released || len(fixture.worker.tabs) != 0 {
 			t.Fatalf("timed out unload did not clean up: %v", err)
 		}
-		if elapsed := time.Since(start); elapsed > 6*time.Second || fixture.worker.process.cleanShutdown {
+		if elapsed := time.Since(start); elapsed > 5*time.Second+pageUnloadDelay+gracefulBrowserExitTimeout || fixture.worker.process.cleanShutdown {
 			t.Fatalf("stalled graceful close exceeded its budget or reported clean exit: %v", elapsed)
 		}
 	})
@@ -774,7 +791,7 @@ func TestCloseFallsBackWhenBrowserCloseDoesNotExit(t *testing.T) {
 		requireNoBiDiTestCommand(t, fixture.commands)
 		start := time.Now()
 		end := <-fixture.commands
-		if end.Method != "session.end" || time.Since(start) != 2500*time.Millisecond {
+		if end.Method != "session.end" || time.Since(start) != gracefulBrowserExitTimeout {
 			t.Fatalf("fallback after %s: %+v", time.Since(start), end)
 		}
 		fixture.reply(t, end)
@@ -858,5 +875,71 @@ func TestRetireRetriesPrivateProfileAfterCacheHandoff(t *testing.T) {
 		if _, err := os.Stat(profile); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("retry left its private profile: %v", err)
 		}
+	})
+}
+
+func TestSharedWorkerRetriesOnlyItsOwnTabsAndKeepsCacheLocked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newWorkerPageFixture(t)
+		worker := fixture.worker
+		host := &browserHost{key: sharedHostKey{accountsRoot: t.TempDir()}, refCount: 2, process: worker.process, client: worker.client, connection: worker.connection}
+		worker.host, worker.userContextID = host, firstStableUserContext
+		worker.cacheLock = flock.New(filepath.Join(t.TempDir(), ".lock"))
+		if err := worker.cacheLock.Lock(); err != nil {
+			t.Fatal(err)
+		}
+		lock := worker.cacheLock
+		t.Cleanup(func() { _ = lock.Unlock(); retiringCaches.Delete(worker) })
+		fixture.live["other-account"] = true
+		fixture.closeFailures["main"] = 1
+		closed := make(chan error, 1)
+		go func() { closed <- worker.Close() }()
+		unload := requireBiDiTestCommand(t, fixture.commands)
+		if unload.Method != "browsingContext.navigate" || unload.Params["context"] != "main" {
+			t.Fatalf("unload crossed account boundary: %+v", unload)
+		}
+		fixture.reply(t, unload)
+		time.Sleep(pageUnloadDelay)
+		firstClose := requireBiDiTestCommand(t, fixture.commands)
+		if firstClose.Method != "browsingContext.close" || firstClose.Params["context"] != "main" {
+			t.Fatalf("close crossed account boundary: %+v", firstClose)
+		}
+		fixture.reply(t, firstClose)
+		if err := <-closed; err == nil || host.refCount != 2 || !lock.Locked() || worker.released || !fixture.live["main"] {
+			t.Fatalf("failed close lost resource ownership: %v", err)
+		}
+		go func() { closed <- worker.Close() }()
+		secondClose := requireBiDiTestCommand(t, fixture.commands)
+		if secondClose.Method != "browsingContext.close" || secondClose.Params["context"] != "main" {
+			t.Fatalf("retry did not keep the same scope: %+v", secondClose)
+		}
+		fixture.reply(t, secondClose)
+		lookup := requireBiDiTestCommand(t, fixture.commands)
+		if lookup.Method != "browsingContext.getTree" || lookup.Params["moz:scope"] != "chrome" {
+			t.Fatalf("cleanup did not find a live chrome context: %+v", lookup)
+		}
+		fixture.reply(t, lookup)
+		for _, expected := range []string{"const ucid = 10", "delete(10)"} {
+			cleanup := requireBiDiTestCommand(t, fixture.commands)
+			if expr, _ := cleanup.Params["expression"].(string); cleanup.Method != "script.evaluate" || !strings.Contains(expr, expected) {
+				t.Fatalf("cleanup did not target the retiring container: %+v", cleanup)
+			}
+			fixture.reply(t, cleanup)
+		}
+		if err := <-closed; err != nil || host.refCount != 1 || lock.Locked() || !worker.released || fixture.live["main"] || !fixture.live["other-account"] || !host.alive() {
+			t.Fatalf("close released too much or too little: %v", err)
+		}
+		requireNoBiDiTestCommand(t, fixture.commands)
+	})
+}
+
+func TestSharedWorkerDoesNotUseAnotherWindowsBridge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, _, commands := newBiDiTestClient(t)
+		worker := &Worker{client: client, host: &browserHost{client: client, chromeCtxID: "other-account"}}
+		if _, err := worker.ensureChromeChannel(t.Context()); err == nil {
+			t.Fatal("unbound worker used another account's chrome context")
+		}
+		requireNoBiDiTestCommand(t, commands)
 	})
 }

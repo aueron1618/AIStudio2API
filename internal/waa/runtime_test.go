@@ -7,7 +7,15 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/waa/mozjs"
 )
+
+func useSingleShard(t *testing.T) {
+	previous := maxShards
+	maxShards = 1
+	t.Cleanup(func() { maxShards = previous })
+}
 
 func TestRuntimeCloseReleasesVM(t *testing.T) {
 	vm, err := NewRuntime(t.Context(), Options{
@@ -24,17 +32,16 @@ func TestRuntimeCloseReleasesVM(t *testing.T) {
 	}
 	vm.Close()
 	vm.Close()
-	if vm.agent != nil || vm.snapshot != 0 || vm.shutdown != 0 || vm.mouse != 0 || vm.key != 0 || vm.loop.afterTask != nil || vm.results != nil || vm.metrics != nil {
-		t.Fatal("closed runtime retained JS state")
-	}
-	vm.resetIdle()
-	if vm.idle != nil || len(vm.loop.tasks) != 0 {
-		t.Fatal("closed runtime retained or rearmed timers")
-	}
 	select {
 	case <-vm.loop.exited:
 	default:
 		t.Fatal("event loop has not exited")
+	}
+	if vm.agent != nil || vm.snapshot != 0 || vm.shutdown != 0 || vm.mouse != 0 || vm.key != 0 || vm.loop.afterTask != nil || vm.loop.activate != nil || vm.loop.cleanup != nil || vm.results != nil || vm.metrics != nil {
+		t.Fatal("closed runtime retained JS state")
+	}
+	if len(vm.loop.tasks) != 0 {
+		t.Fatal("closed runtime retained pending tasks")
 	}
 	if err := vm.perform(t.Context(), vm.fillPrompt("closed")); err == nil {
 		t.Fatal("closed runtime accepted prompt")
@@ -79,26 +86,71 @@ func TestRuntimeCanceledInitialization(t *testing.T) {
 }
 
 func TestRuntimeReadyCallbackDoesNotHideCanceledInitialization(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	vm, err := NewRuntime(ctx, Options{
+	started := make(chan struct{})
+	type initResult struct {
+		vm  *Runtime
+		err error
+	}
+	result := make(chan initResult, 1)
+	go func() {
+		vm, err := NewRuntime(ctx, Options{
+			Challenge: Challenge{Program: "test", GlobalName: "fixture"},
+			Interpreter: `var fixture = {a(program, ready) {
+  ready(callback => callback('!test'), () => {});
+  new Image().src = '/ready';
+  for (;;) {}
+}};`,
+			Profile:   Profile{Locale: "en-US", TimeZone: "UTC", PageURL: "https://aistudio.google.com/"},
+			LoadImage: func(string) bool { close(started); return true },
+		})
+		result <- initResult{vm, err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initializer did not enter the code after ready")
+	}
+	cancel()
+	select {
+	case outcome := <-result:
+		if outcome.vm != nil {
+			outcome.vm.Close()
+		}
+		if outcome.vm != nil || !errors.Is(outcome.err, context.Canceled) {
+			t.Fatalf("ready-but-busy init = %v, %v", outcome.vm, outcome.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("initializer did not stop after cancellation")
+	}
+}
+
+func TestRuntimeReadyCallbackDoesNotHideInitializationError(t *testing.T) {
+	vm, err := NewRuntime(t.Context(), Options{
 		Challenge: Challenge{Program: "test", GlobalName: "fixture"},
 		Interpreter: `var fixture = {a(program, ready) {
   ready(callback => callback('!test'), () => {});
-  for (;;) {}
+  throw new Error('after ready');
 }};`,
 		Profile: Profile{Locale: "en-US", TimeZone: "UTC"},
 	})
-	if vm != nil || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("ready-but-busy init = %v, %v", vm, err)
+	if vm != nil {
+		vm.Close()
+	}
+	if vm != nil || err == nil || !strings.Contains(err.Error(), "after ready") {
+		t.Fatalf("ready-but-failed init = %v, %v", vm, err)
 	}
 }
 
 func TestRuntimeCanceledProofStopsBusyScript(t *testing.T) {
+	useSingleShard(t)
+	sibling := testRealmHost(t, `Promise.resolve(true)`)
+	defer sibling.Close()
 	started := make(chan struct{})
 	vm, err := NewRuntime(t.Context(), Options{
 		Challenge:   Challenge{Program: "test", GlobalName: "fixture"},
-		Interpreter: `var fixture = {a(program, ready) { ready(() => { new Image().src = '/snapshot'; for (;;) {} }, () => {}); }};`,
+		Interpreter: `var fixture = {a(program, ready) { ready(() => { queueMicrotask(() => recordStaleJob()); new Image().src = '/snapshot'; for (;;) {} }, () => {}); }};`,
 		Profile:     Profile{Locale: "en-US", TimeZone: "UTC", PageURL: "https://aistudio.google.com/"},
 		LoadImage:   func(string) bool { close(started); return true },
 	})
@@ -106,6 +158,27 @@ func TestRuntimeCanceledProofStopsBusyScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer vm.Close()
+	if vm.loop.shard != sibling.loop.shard {
+		t.Fatal("the runtimes did not share a SpiderMonkey shard")
+	}
+	stale := make(chan struct{}, 1)
+	installed := make(chan error, 1)
+	vm.loop.post(func() {
+		state := vm.agent
+		// Keep the test observer registered after vm closes to detect a stale job.
+		handle, err := state.cx.NewFunction(state.top.global, "recordStaleJob", 0, func(*mozjs.Call) error {
+			stale <- struct{}{}
+			return nil
+		})
+		if err == nil {
+			err = state.cx.Set(state.top.global, "recordStaleJob", mozjs.Object(handle))
+			state.cx.Release(handle)
+		}
+		installed <- err
+	})
+	if err := <-installed; err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	finished := make(chan error, 1)
@@ -123,8 +196,16 @@ func TestRuntimeCanceledProofStopsBusyScript(t *testing.T) {
 	default:
 		t.Fatal("cancellation only stopped the Go waiter, not the JS thread")
 	}
-	if vm.agent != nil || vm.results != nil || vm.idle != nil {
+	if vm.agent != nil || vm.results != nil {
 		t.Fatal("canceled proof retained runtime roots")
+	}
+	if got := realmResult(t, sibling); got != "true" {
+		t.Fatalf("sibling runtime stopped after cancellation: %s", got)
+	}
+	select {
+	case <-stale:
+		t.Fatal("canceled VM's microtask ran in the sibling VM's checkpoint")
+	default:
 	}
 }
 
@@ -310,7 +391,7 @@ func TestRuntimeInputCancellationStopsBusyScript(t *testing.T) {
 			switch operation {
 			case "keyboard":
 				err = vm.perform(ctx, []action{{run: func() error {
-					_, err := vm.keyInput("prompt", "text", []string{"input"})
+					_, err := vm.keyInput("prompt", "text", "input")
 					return err
 				}}})
 			case "pointer":
@@ -326,7 +407,7 @@ func TestRuntimeInputCancellationStopsBusyScript(t *testing.T) {
 			default:
 				t.Fatal("input cancellation did not join the JS thread")
 			}
-			if vm.agent != nil || vm.mouse != 0 || vm.key != 0 || vm.metrics != nil || vm.idle != nil {
+			if vm.agent != nil || vm.mouse != 0 || vm.key != 0 || vm.metrics != nil {
 				t.Fatal("canceled input retained VM state")
 			}
 		})
@@ -396,7 +477,7 @@ func TestRuntimeCanceledProofWhileWaitingForOperationLock(t *testing.T) {
 	default:
 		t.Fatal("canceled lock waiter did not join the JS thread")
 	}
-	if vm.agent != nil || vm.results != nil || vm.idle != nil || len(vm.loop.tasks) != 0 {
+	if vm.agent != nil || vm.results != nil || len(vm.loop.tasks) != 0 {
 		t.Fatal("canceled lock waiter retained runtime state")
 	}
 }

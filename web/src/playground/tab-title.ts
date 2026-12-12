@@ -5,13 +5,13 @@ import type { Turn } from './types'
 import { useCompare } from './session'
 import { useVideo } from './media/video'
 
-// awaitingResponse 表示对话最后一轮是还没有函数响应的函数调用
 function awaitingResponse(turns: readonly Turn[]): boolean {
   const last = turns.at(-1)
   return last?.role === 'model' && last.parts.some((part) => part.functionCall)
 }
 
-// useTabTitle 让浏览器标签页标题显示对话标题与生成状态：生成中与等待函数响应时始终显示，浏览器标签页隐藏或离开对话页期间结束的生成显示完成或出错，回到对话页后清除；route 为当前页面路由
+// useTabTitle 将对话标题与生成状态写入浏览器标签页标题：
+// 生成中与等待函数响应时常驻显示；标签页隐藏或离开对话页期间结束的生成标为完成/出错，返回后清除
 export function useTabTitle(route: RouteLocationNormalizedLoaded): void {
   const { t } = useI18n()
   const { panes } = useCompare()
@@ -23,14 +23,12 @@ export function useTabTitle(route: RouteLocationNormalizedLoaded): void {
   document.addEventListener('visibilitychange', onVisibility)
   onScopeDispose(() => document.removeEventListener('visibilitychange', onVisibility))
 
-  // chat 表示当前页面是对话页
   const videoPage = computed(
     () => route.name === 'video' || (route.name === 'saved' && route.params.id === video.id),
   )
   const chat = computed(
     () => route.name === 'prompt' || (route.name === 'saved' && !videoPage.value),
   )
-  // viewing 表示用户正看着对话页
   const viewing = computed(() => visible.value && (chat.value || videoPage.value))
   // unseen 是用户没看着对话页时结束的生成结果，任一窗格出错即为出错
   const unseen = ref<'done' | 'error' | null>(null)
@@ -50,7 +48,6 @@ export function useTabTitle(route: RouteLocationNormalizedLoaded): void {
     if (value) unseen.value = null
   })
 
-  // status 是标题前缀，多个窗格汇总为一个状态
   const status = computed(() => {
     if (sessions.value.some((session) => session.running)) return t('pg.tabGenerating')
     if (unseen.value === 'error') return t('pg.tabError')
@@ -59,7 +56,6 @@ export function useTabTitle(route: RouteLocationNormalizedLoaded): void {
     return ''
   })
 
-  // page 是当前页面的标题：对话页为对话标题，未命名时与其他试用页一样为页面名，管理端页面为 AIStudio2API
   const page = computed(() => {
     if (!route.meta.studio) return 'AIStudio2API'
     const name =

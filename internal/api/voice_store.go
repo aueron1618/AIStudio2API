@@ -12,8 +12,8 @@ import (
 	"sync"
 )
 
-// voiceStore 是自定义声音目录：每个声音为 <id>.json 与试听音频 <id>.wav
-// 约束：mu 保护目录中文件的读取、写入与删除，避免并发删除时出现部分文件或 Windows 删除挂起错误
+// voiceStore 是自定义声音目录：每个声音由 <id>.json 与试听音频 <id>.wav 组成
+// 约束：mu 保护目录中文件的读取、写入与删除
 type voiceStore struct {
 	dir string
 	mu  sync.RWMutex
@@ -51,7 +51,6 @@ func (store *voiceStore) list() ([]storedVoice, error) {
 	return voices, nil
 }
 
-// validVoiceID 判断声音 ID 格式有效且不含路径分隔符
 func validVoiceID(id string) bool {
 	suffix, local := strings.CutPrefix(id, "voice_")
 	if !local || len(suffix) != 16 {
@@ -143,7 +142,6 @@ func (store *voiceStore) save(ctx context.Context, voice storedVoice, sample []b
 	return nil
 }
 
-// remove 删除一个自定义声音
 func (store *voiceStore) remove(id string) error {
 	if store.dir == "" || !validVoiceID(id) {
 		return errVoiceNotFound

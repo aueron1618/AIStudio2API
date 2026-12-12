@@ -1,6 +1,7 @@
 package aistudio
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 )
@@ -57,7 +58,7 @@ func TestUpstreamGenerationParameters(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		check(t, RPCRequest{Method: buildProxyUnaryMethod, Body: proxy, buildParameters: &parameters},
+		check(t, RPCRequest{Method: buildProxyUnaryMethod, Body: proxy, encodedParameters: &parameters},
 			`{"temperature":0,"top_p":0.95,"max_output_tokens":65536,"thinking":"high"}`)
 	})
 	t.Run("interaction", func(t *testing.T) {
@@ -67,6 +68,29 @@ func TestUpstreamGenerationParameters(t *testing.T) {
 			t.Fatal(err)
 		}
 		check(t, RPCRequest{Method: "CreateInteractionStream", Body: body}, `{"top_p":0.95,"max_output_tokens":65536,"thinking":"high"}`)
+	})
+	t.Run("split-media", func(t *testing.T) {
+		request := request
+		request.Contents = []Content{{Role: RoleUser, Parts: []Part{
+			{Text: "not a parameter"},
+			{InlineData: NewLazyBlob("image/png", bytes.Repeat([]byte("YWJj"), 1024))},
+		}}}
+		body, _, parts, _, meta, err := encodeGenerateContentPrepared(request, defaults, RequestContext{})
+		if err != nil || len(body) != 0 || len(parts) < 2 {
+			t.Fatalf("expected split GenerateContent, body=%d bytes, parts=%d, err=%v", len(body), len(parts), err)
+		}
+		check(t, RPCRequest{Method: "GenerateContent", BodyParts: parts, Meta: meta},
+			`{"temperature":0,"top_p":0.95,"max_output_tokens":32768,"thinking":"high"}`)
+		model := Model{ID: request.Model, Capabilities: map[string]bool{"capability_code_23": true}}
+		for _, method := range []string{"CreateInteractionStream", "CreateInteraction"} {
+			route := ResolveInteractionRouting(2, method == "CreateInteraction")
+			body, _, parts, _, _, parameters, err := encodeInteractionRequestParts(request, model, defaults, route)
+			if err != nil || len(body) != 0 || len(parts) < 2 {
+				t.Fatalf("expected split %s, body=%d bytes, parts=%d, err=%v", method, len(body), len(parts), err)
+			}
+			check(t, RPCRequest{Method: method, BodyParts: parts, encodedParameters: parameters},
+				`{"top_p":0.95,"max_output_tokens":65536,"thinking":"high"}`)
+		}
 	})
 	t.Run("assistant", func(t *testing.T) {
 		request := request

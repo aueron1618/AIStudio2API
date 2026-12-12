@@ -49,6 +49,27 @@ func TestRequestRowReusesAverageTokensPerSecond(t *testing.T) {
 	}
 }
 
+func TestRequestLogAndRowUseStreamSpeed(t *testing.T) {
+	entry := api.AccessLog{
+		Latency: 20 * time.Second, FirstEvent: 6 * time.Second, LastOutput: 16 * time.Second,
+		FirstOutput: 5, OutputChunks: 5, MaxChunkGap: 10 * time.Second,
+		Usage: &aistudio.Usage{OutputTokens: 55},
+	}
+	data := requestLogData(entry)
+	row := requestRow(entry, time.Now())
+	if data.Usage.AverageTokensPerSecond != 5 || data.Usage.SpeedWarning != api.SpeedWarningStalled || data.Usage.SpeedNote != "" ||
+		row.AverageTokensPerSecond != data.Usage.AverageTokensPerSecond || row.LastOutput != entry.LastOutput ||
+		row.FirstOutputTokens != entry.FirstOutput || row.OutputChunks != entry.OutputChunks || row.MaxChunkGap != entry.MaxChunkGap {
+		t.Fatalf("log and ledger disagree on streaming speed: usage=%+v row=%+v", data.Usage, row)
+	}
+	entry.NonStream = true
+	data, row = requestLogData(entry), requestRow(entry, time.Now())
+	if data.Usage.SpeedNote != api.SpeedNoteWholeRequest || data.Usage.SpeedWarning != "" ||
+		row.AverageTokensPerSecond != data.Usage.AverageTokensPerSecond || !row.NonStream {
+		t.Fatalf("nonstream output was not marked: usage=%+v row=%+v", data.Usage, row)
+	}
+}
+
 func TestRequestLogParametersJSON(t *testing.T) {
 	for _, test := range []struct {
 		upstream aistudio.UpstreamGenerationParameters

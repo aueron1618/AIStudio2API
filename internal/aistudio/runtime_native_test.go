@@ -164,13 +164,13 @@ func TestNativePageRPCDoesNotWaitForTabOpening(t *testing.T) {
 		worker.deferOnPage(ctx, waiting, func(context.Context, workerRuntime) { t.Error("callback ran without a page") })
 		ctx, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
-		response, err := worker.SendPageRPC(ctx, NewSigner(), RPCRequest{URL: makerSuiteRPCURL + "GetAppFolder", Body: []byte("[]")})
+		response, err := worker.SendPageRPC(ctx, NewSigner(), RPCRequest{URL: makerSuiteRPCURL + "GetAppFolder", BodyParts: [][]byte{[]byte("["), []byte("]")}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		data, err := io.ReadAll(response.Body)
-		if err != nil || string(data) != "main" {
-			t.Fatalf("page RPC did not use the main page: %q, %v", data, err)
+		if err != nil || string(data) != "main" || string(runtime.sent) != "[]" {
+			t.Fatalf("split page RPC did not reach the main page: response=%q body=%q error=%v", data, runtime.sent, err)
 		}
 		if err := worker.Close(); err != nil || worker.HasIdlePage(0) || len(worker.onPage) != 0 || worker.openingDone != nil {
 			t.Fatalf("close did not clear readiness, tab opening and deferred callbacks: %v", err)
@@ -204,6 +204,65 @@ func TestNativeDeferredPageCallbackUsesTheSamePageAsProof(t *testing.T) {
 	proof, _, _, err := worker.proofAndHeaders(ctx, "digest", "prompt", nil, true, "", false)
 	if err != nil || proof != "!fixture" || !called || !previous.run || next.run || previous.closes.Load() != 0 || worker.current() != next {
 		t.Fatalf("proof changed pages between the callback and a reload: proof = %q, error = %v", proof, err)
+	}
+}
+
+func TestNativeReloadJoinsOldOpeningAndReassignsWaiter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		account := &Account{ID: "fixture", Config: AccountConfig{Enabled: true}, State: AccountReady}
+		pool := NewAccountPool([]*Account{account}, 2)
+		holder, err := pool.AcquireFor(t.Context(), AccountSelection{AccountID: account.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer holder.Release()
+		waiting, err := pool.AcquireFor(t.Context(), AccountSelection{AccountID: account.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer waiting.Release()
+		opening := make(chan struct{})
+		late := &nativeRuntimeFixture{name: "late extra"}
+		next := &nativeTabFixture{nativeRuntimeFixture: &nativeRuntimeFixture{name: "new"}}
+		previous := &nativeTabFixture{nativeRuntimeFixture: &nativeRuntimeFixture{name: "old", next: next}, open: func(ctx context.Context) (workerRuntime, error) {
+			close(opening)
+			<-ctx.Done()
+			return late, ctx.Err()
+		}}
+		worker := &NativeWorker{runtime: previous, state: WorkerState{Phase: WorkerReady}}
+		defer worker.Close()
+		oldTab, err := worker.usePage(ContextWithAccountLease(t.Context(), holder))
+		if err != nil || worker.tabPage(oldTab) != previous {
+			t.Fatalf("old page was not assigned to its lease: %v", err)
+		}
+		assigned := make(chan workerRuntime, 1)
+		go func() {
+			tab, err := worker.usePage(ContextWithAccountLease(t.Context(), waiting))
+			if err != nil {
+				t.Errorf("reload canceled the waiting request: %v", err)
+				assigned <- nil
+				return
+			}
+			assigned <- worker.tabPage(tab)
+		}()
+		<-opening
+		if err := worker.Reload(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-assigned; got != next || late.closes.Load() != 1 || previous.closes.Load() != 0 {
+			t.Fatalf("waiter got replacement=%t, late closes=%d, old closes=%d", got == next, late.closes.Load(), previous.closes.Load())
+		}
+	})
+}
+
+func TestSharedPageRPCRejectsReplacedAccount(t *testing.T) {
+	old := &Account{ID: "reimported"}
+	newAccount := &Account{ID: old.ID, Config: AccountConfig{Enabled: true}, State: AccountReady}
+	transport := &MakerSuiteHTTPTransport{pool: NewAccountPool([]*Account{newAccount}, 1)}
+	ctx := contextWithFlightAccount(t.Context(), old)
+	_, err := transport.Do(ctx, RPCRequest{AccountID: old.ID, Method: "GetAppFolder", URL: makerSuiteRPCURL + "GetAppFolder"})
+	if !errors.Is(err, ErrAccountNotFound) {
+		t.Fatalf("old shared request picked up another account's credentials: %v", err)
 	}
 }
 
@@ -347,6 +406,50 @@ func TestNativeGenerateUsesPageRunWithoutPrecomputedProof(t *testing.T) {
 	digest := sha256.Sum256([]byte("binding"))
 	if runtime.turn.Digest != fmt.Sprintf("%x", digest) || string(runtime.turn.Body[runtime.turn.ProofStart:runtime.turn.ProofEnd]) != "null" || runtime.turn.Step == nil {
 		t.Fatalf("GenerateTurn lost binding or proof span: %+v", runtime.turn)
+	}
+}
+
+func TestNativePrepareAndSendSplitBody(t *testing.T) {
+	for _, usePage := range []bool{false, true} {
+		name := "runtime proof"
+		base := &nativeRuntimeFixture{}
+		browser := &nativeGenerateFixture{nativeRuntimeFixture: base}
+		var runtime workerRuntime = base
+		if usePage {
+			name, runtime = "page proof", browser
+		}
+		t.Run(name, func(t *testing.T) {
+			worker := &NativeWorker{runtime: runtime}
+			defer worker.Close()
+			prefix := []byte(`["models/fixture",[[[[null,"payload"]],"user"]],null,null,`)
+			request := ProtectedRequest{
+				URL: makerSuiteRPCURL + "GenerateContent", Digest: "precomputed-binding", PagePrompt: "payload",
+				BodyParts: [][]byte{prefix, []byte("null"), []byte("]")}, ProofPart: 1,
+			}
+			request.Meta = parseGenerateBodyMeta([]byte(string(prefix) + "null]"))
+			prepared, err := worker.Prepare(t.Context(), request)
+			if err != nil || len(prepared.Body) != 0 || len(prepared.BodyParts) != 3 || prepared.ProofPart != 1 {
+				t.Fatalf("Prepare lost the split body or proof position: %+v, %v", prepared, err)
+			}
+			request.Headers, request.Proof = prepared.Headers, prepared.Proof
+			response, err := worker.SendProtected(t.Context(), request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			if usePage {
+				if prepared.Proof != "" || browser.turn.Digest != request.Digest || browser.turn.ProofStart != len(prefix) ||
+					browser.turn.ProofEnd != len(prefix)+len("null") || string(browser.turn.Body) != string(prefix)+"null]" || len(browser.turn.Contents) != 1 {
+					t.Fatalf("page generation lost the split request or its metadata: %+v", browser.turn)
+				}
+			} else if base.digest != request.Digest || string(base.sent) != string(prefix)+`"!fixture"]` {
+				t.Fatalf("runtime proof=%q split request=%q", base.digest, base.sent)
+			}
+			request.ProofPart = 0
+			if _, err := worker.Prepare(t.Context(), request); err == nil {
+				t.Fatal("invalid split proof placeholder accepted")
+			}
+		})
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
@@ -424,6 +425,22 @@ func TestAccessLogClientParameters(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAccessLogStreamMetricsPreserveParameters(t *testing.T) {
+	metadata := &accessLogMetadata{}
+	ctx := context.WithValue(t.Context(), accessLogContextKey{}, metadata)
+	temperature := 0.5
+	setAccessLogClientParameters(ctx, map[string]any{"temperature": &temperature})
+	SetAccessLogNonStream(ctx)
+	SetAccessLogStreamMetrics(ctx, false, 2*time.Second, 4, 1, 500*time.Millisecond)
+	entry := metadata.finished(http.StatusOK, false)
+	if !entry.NonStream || entry.LastOutput != 2*time.Second || entry.OutputChunks != 4 || entry.ReasoningChunks != 1 || entry.MaxChunkGap != 500*time.Millisecond {
+		t.Fatalf("stream metrics = %+v", entry)
+	}
+	if entry.Parameters == nil || entry.Parameters.Client["temperature"] != temperature {
+		t.Fatalf("logged parameters = %+v", entry.Parameters)
 	}
 }
 

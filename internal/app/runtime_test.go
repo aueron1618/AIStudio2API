@@ -269,7 +269,7 @@ func TestCollectGenerateEventsCancellationDuringDrain(t *testing.T) {
 	defer close(source)
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := collectGenerateEvents(ctx, source, nil, nil)
+		_, _, err := collectGenerateEvents(ctx, source, nil, nil, nil)
 		done <- err
 	}()
 	source <- aistudio.Event{Kind: aistudio.EventError, Err: &aistudio.StreamInterruptedError{Err: io.ErrUnexpectedEOF}}
@@ -516,7 +516,7 @@ func TestForwardTerminalErrorFinishesRequestBeforeDrain(t *testing.T) {
 	var serving atomic.Pointer[aistudio.AccountLease]
 	serving.Store(lease)
 	go service.forwardEvents(ctx, ctx, cancel, request.ID,
-		aistudio.Event{Kind: aistudio.EventText, Text: "partial"}, source, destination, &serving, nil, &upstreamActivity{}, request.Model)
+		aistudio.Event{Kind: aistudio.EventText, Text: "partial"}, source, destination, &serving, nil, &upstreamActivity{}, request.Model, nil)
 	if event := <-destination; event.Kind != aistudio.EventText {
 		t.Fatalf("first event=%+v", event)
 	}

@@ -1,6 +1,5 @@
 import type { TranslationKey } from './zh-CN'
 
-// messages 是界面文案与管理接口错误码文案
 export const messages: Record<TranslationKey, string> = {
   'accounts.drainingRequests': 'Wird deaktiviert · {count} Anfragen offen',
   'accounts.draining': 'Wird deaktiviert · Abschluss',
@@ -322,6 +321,21 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.selectedCount': '{count} ausgewählt',
   'accounts.totalCount': '{count} Konten',
   'accounts.totalCountOne': '1 Konto',
+  'accounts.sort': 'Sortieren',
+  'accounts.sortName': 'Name',
+  'accounts.sortAdded': 'Hinzugefügt',
+  'accounts.sortState': 'Status',
+  'accounts.sortTier': 'Tarif',
+  'accounts.sortClickAgain': 'Erneut klicken: {direction}',
+  'accounts.sortNameAsc': 'A → Z',
+  'accounts.sortNameDesc': 'Z → A',
+  'accounts.sortAddedAsc': 'Älteste zuerst',
+  'accounts.sortAddedDesc': 'Neueste zuerst',
+  'accounts.sortStateAsc': 'Handlungsbedarf zuerst',
+  'accounts.sortStateDesc': 'Bereit zuerst',
+  'accounts.sortTierAsc': 'Ultra zuerst',
+  'accounts.sortTierDesc': 'Free zuerst',
+  'accounts.addedDate': 'Hinzugefügt {date}',
   'accounts.bulk': 'Sammelaktionen',
   'accounts.bulkEnabled': '{count} Konten aktiviert, {failed} fehlgeschlagen',
   'accounts.bulkDisabled': '{count} Konten deaktiviert, {failed} fehlgeschlagen',
@@ -415,6 +429,12 @@ export const messages: Record<TranslationKey, string> = {
   'logs.reply': 'Antwort',
   'logs.outputTotal': 'Ausgabe',
   'logs.averageSpeed': 'Ø Tempo',
+  'logs.speedWarn.buffered':
+    'Der Upstream hat den Großteil der Ausgabe vorab erzeugt und gebündelt geliefert; über die gesamte Anfragedauer berechnet und daher niedriger als das tatsächliche Ausgabetempo',
+  'logs.speedWarn.stalled':
+    'Nach dem ersten Token trat eine längere Pause auf; enthält die Pausenzeit und ist daher niedriger als das tatsächliche Ausgabetempo',
+  'logs.speedNote.whole_request':
+    'Über die gesamte Zeit vom Versand an den Upstream bis zum letzten Chunk berechnet; enthält die Verarbeitungszeit vor dem ersten Token und ist daher niedriger als das tatsächliche Ausgabetempo',
   'logs.firstToken': 'Erstes Token',
   'logs.firstTokenShort': 'TTFT',
   'logs.details': 'Details',
@@ -667,12 +687,27 @@ export const messages: Record<TranslationKey, string> = {
   'settings.waaBackendSpiderMonkey': 'SpiderMonkey',
   'settings.waaBackendHelp':
     'WAA ist das Prüfprogramm, das AI Studio vor jeder Generierung ausführt. SpiderMonkey führt es im Dienstprozess ohne Camoufox aus und braucht etwa 150 MB Arbeitsspeicher pro Konto; Camoufox führt es pro Konto in einer im Hintergrund geöffneten AI-Studio-Seite aus, braucht etwa 0,5 GB pro Konto und wird bei der ersten Nutzung heruntergeladen. Die Kontoanmeldung nutzt in beiden Fällen einen Browser',
+  'settings.section.advanced': 'Erweitert',
+  'settings.camoufoxOnlyHint':
+    'Verfügbar, wenn unter „Laufzeit & Kanäle“ das WAA-Backend Camoufox gewählt ist',
+  'settings.camoufoxHeaded': 'Sichtbares Browserfenster',
+  'settings.camoufoxHeadedHelp':
+    'Aktiviert öffnet sich für jedes verwendete Konto ein eigenes Browserfenster, um AI-Studio-Seiten und Unterhaltungen live zu verfolgen und Probleme zu untersuchen; wird ein Fenster geschlossen, bricht die laufende Anfrage dieses Kontos ab. Solange diese Option aktiv ist, nutzt der Dienst die Systemzwischenablage zum Einfügen von Prompts, wodurch kopierte Inhalte überschrieben werden können; wird ein Fenster minimiert, drosselt der Browser die Seite und Anfragen dauern einige Sekunden länger. Deaktiviert laufen die Browser headless im Hintergrund',
+  'settings.camoufoxHeadedNoDisplay':
+    'Dieses Gerät hat keine grafische Oberfläche (z. B. Linux ohne Desktop oder Docker); die Browser laufen trotzdem headless',
+  'settings.camoufoxBrowserMode': 'Browser-Instanzen',
+  'settings.camoufoxBrowserModeHelp':
+    '„Einer pro Konto“ (Standard) öffnet für jedes Konto einen eigenen Browser. „Einen Browser teilen“ führt die Konten voneinander getrennt in einem gemeinsamen Browser aus; ab 3 Konten startet das schneller und braucht weniger Arbeitsspeicher, aber wenn mehrere Anfragen gleichzeitig laufen, sind die Antworten langsamer als bei „Einer pro Konto“. Bei 1 bis 2 Konten ist „Einer pro Konto“ sparsamer',
+  'settings.camoufoxBrowserModeIsolated': 'Einer pro Konto',
+  'settings.camoufoxBrowserModeShared': 'Einen Browser teilen',
+  'settings.camoufoxBrowserModeHeadedNote':
+    'Im Headed-Modus nutzt jedes Konto einen eigenen Browser; diese Einstellung wirkt dann nicht',
   'settings.helpFor': 'Info zu {label}',
   'settings.section.runtime': 'Laufzeit & Kanäle',
   'settings.section.models': 'Modelle & Protokolle',
   'settings.workerCapacity': 'Worker-Kapazität',
   'settings.workerCapacityHelp':
-    'Die Reglerenden legen vorgewärmte Worker und das Spitzenlimit fest. Die Startparallelität begrenzt gleichzeitige Kaltstarts, die Parallelität pro Konto gleichzeitige Anfragen. Beide Backends verwenden standardmäßig 0/1/1/1 für bedarfsgerechten Start und geringeren Spitzenspeicher',
+    'Die Reglerenden legen die Anzahl vorgewärmter Worker und die Höchstzahl gleichzeitig laufender Worker fest. Bei 0 starten Konten erst bei Anfragen und werden nach Leerlauf geschlossen. Die Startparallelität begrenzt gleichzeitige Kaltstarts, die Parallelität pro Konto gleichzeitige Anfragen. Beide Backends verwenden standardmäßig 0/1/1/1 für bedarfsgerechten Start und geringeren Spitzenspeicher',
   'settings.capacitySummary': 'Bis zu {requests} gleichzeitige Anfragen über {accounts} Konten',
   'settings.capacitySummaryOne': 'Bis zu {requests} gleichzeitige Anfragen über 1 Konto',
   'settings.accountOrderDrag': '{account} zum Sortieren ziehen',
@@ -2524,6 +2559,11 @@ export const messages: Record<TranslationKey, string> = {
   'usage.duration': 'Latenz',
   'usage.durationHelp': 'Zeit vom Eingang einer erfolgreichen Anfrage bis zum Ende der Antwort',
   'usage.firstEvent': 'Erstes Ereignis',
+  'usage.lastOutput': 'Letzte Ausgabe',
+  'usage.firstOutputTokens': 'Token in der ersten Ausgabe',
+  'usage.outputChunks': 'Ausgabeblöcke',
+  'usage.reasoningChunks': 'Denkblöcke',
+  'usage.maxChunkGap': 'Längster Abstand zwischen Ausgabeblöcken',
   'usage.firstEventHelp':
     'Zeit vom Eingang einer erfolgreichen Anfrage bis zum ersten inhaltlichen Ereignis aus dem Upstream',
   'usage.average': 'Ø',

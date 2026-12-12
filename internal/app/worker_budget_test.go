@@ -80,6 +80,8 @@ func (worker *budgetWorker) PageCatalog() camoufoxnative.PageCatalog {
 	return camoufoxnative.PageCatalog{Logging: []byte("[]"), Tier: []byte("[]"), Models: []byte(worker.id)}
 }
 
+func (*budgetWorker) PageModel() string { return "shared" }
+
 func (*budgetWorker) IsSpiderMonkey() bool { return false }
 
 func (*budgetWorker) PageLoadedAt() time.Time { return time.Time{} }
@@ -358,7 +360,7 @@ func TestWorkerSlowEvictionPreservesBudgetAndScheduling(t *testing.T) {
 	}
 	state := make(chan bool, 1)
 	go func() {
-		_, ready, err := manager.readyWorker("a@example.test", "shared")
+		_, ready, err := manager.readyWorker("a@example.test")
 		state <- !ready && err == nil
 	}()
 	if !workerBudgetResult(t, state) {
@@ -792,6 +794,76 @@ func TestWorkerPrewarmFailureKeepsConfiguredBudget(t *testing.T) {
 	assertRuntimeLeaseFree(t, "a@example.test")
 	if manager.warmLimit() != 1 || len(manager.WarmAccountIDs()) != 1 {
 		t.Fatal("cold-start failure changed the configured warm target")
+	}
+}
+
+func TestWorkerPrewarmUsesConfiguredConcurrency(t *testing.T) {
+	for _, limit := range []int{1, 2} {
+		t.Run(strconv.Itoa(limit), func(t *testing.T) {
+			manager, probe := newWorkerBudgetTest(t, 2, 2, limit, 1)
+			started := make(chan struct{}, 2)
+			unblock := make(chan struct{})
+			release := sync.OnceFunc(func() { close(unblock) })
+			defer release()
+			probe.init = func(ctx context.Context, _ string) error {
+				started <- struct{}{}
+				select {
+				case <-unblock:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			first := manager.StartPrewarm(t.Context())
+			for range limit {
+				workerBudgetResult(t, started)
+			}
+			release()
+			if err := workerBudgetResult(t, first); err != nil {
+				t.Fatal(err)
+			}
+			manager.waitPrewarm()
+			assertWorkerBudget(t, manager, probe, 2)
+			if len(manager.WarmAccountIDs()) != 2 {
+				t.Fatal("parallel warm-up did not reach the configured target")
+			}
+		})
+	}
+}
+
+func TestWorkerPageReadyKeepsLeaseUntilCanceledStartupEnds(t *testing.T) {
+	manager, _ := newWorkerBudgetTest(t, 0, 1, 1, 1)
+	const accountID = "a@example.test"
+	lease, err := manager.pool.AcquireFor(t.Context(), aistudio.AccountSelection{AccountID: accountID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	ctx, cancel := context.WithCancel(aistudio.ContextWithAccountLease(t.Context(), lease))
+	defer cancel()
+	finish := make(chan struct{})
+	allowFinish := sync.OnceFunc(func() { close(finish) })
+	defer allowFinish()
+	startup := startWorker(ctx, true, func(ctx context.Context) error {
+		ctx.Value(workerPageReadyKey{}).(func())()
+		<-ctx.Done()
+		<-finish
+		return ctx.Err()
+	})
+	cancel()
+	if err := lease.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if busy, _ := manager.pool.Activity(accountID); !busy {
+		t.Fatal("page-ready request returned the lease before startup cleanup finished")
+	}
+	allowFinish()
+	workerBudgetResult(t, startup.done)
+	if !errors.Is(startup.err, context.Canceled) {
+		t.Fatalf("startup error = %v, want cancellation", startup.err)
+	}
+	if busy, _ := manager.pool.Activity(accountID); busy {
+		t.Fatal("startup cleanup did not release the retained lease")
 	}
 }
 

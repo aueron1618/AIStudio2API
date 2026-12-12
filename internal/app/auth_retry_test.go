@@ -354,7 +354,7 @@ func TestLoginAccountPreservesNativeRenewalMaterial(t *testing.T) {
 			}
 			loaded, err := admin.store.Load()
 			if err != nil || len(loaded) != 1 {
-				t.Fatalf("reload = %v", err)
+				t.Fatalf("reload accounts=%d err=%v failures=%v", len(loaded), err, admin.store.Failures())
 			}
 			want := fresh
 			if test.wantOld || test.wantError {

@@ -94,7 +94,6 @@ const visibleSeries = computed(() =>
   props.spec.series.filter((item) => !props.hidden.includes(item.name)),
 )
 
-// niceScale 为数值轴计算整齐刻度与上限
 function niceScale(maxVal: number, axis: ChartAxis): { min: number; max: number; ticks: number[] } {
   const min = axis.min ?? 0
   if (axis.interval !== undefined && axis.max !== undefined) {
@@ -219,7 +218,7 @@ const hoverIndex = computed(() => {
   return Math.min(n - 1, Math.floor((x - padLeft) / bandWidth))
 })
 
-// visibleXLabels 按宽度跳过会重叠的横轴标签，与 hideOverlap 一致
+// visibleXLabels 按估算标签宽度贪心跳过会重叠的横轴标签
 const visibleXLabels = computed(() => {
   const labels = props.spec.labels
   const { n, bandWidth } = layout.value

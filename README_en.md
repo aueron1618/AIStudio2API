@@ -119,7 +119,7 @@ The three projects connect to AI Studio, the Gemini web app and Antigravity, and
 - **Memory**: In-process SpiderMonkey with no resident Workers by default; cold starts and large contexts require extra memory. The native JS heap is not directly limited by Go's `GOMEMLIMIT`, so monitor process RSS. See [runtime memory](docs/memory.md) (Chinese).
 - **Network**: Stable internet connection to Google AI Studio
 
-The frontend's supported Node versions follow `web/package.json` `engines.node`; `npm run dev/build/test` use the local Vite+ `vp` runner. Native libraries must match: SpiderMonkey uses `v159.0-aistudio2api.4`, and libwebp remains `v1.6.0-aistudio2api.1`. The optional browser is `159.0-beta.43-stealth.1` from [Mag1cFall/camoufox](https://github.com/Mag1cFall/camoufox/releases), separate from this fork's application releases.
+The frontend's supported Node versions follow `web/package.json` `engines.node`; `npm run dev/build/test` use the local Vite+ `vp` runner. Native libraries must match: SpiderMonkey uses `v159.0-aistudio2api.7`, and libwebp remains `v1.6.0-aistudio2api.1`. The optional browser is `159.0-beta.44-stealth.2` from [Mag1cFall/camoufox](https://github.com/Mag1cFall/camoufox/releases), separate from this fork's application releases.
 
 ## Installation
 
@@ -142,7 +142,7 @@ npm ci
 npm run build
 cd ..
 mkdir spidermonkey
-curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.4/spidermonkey-v159.0-aistudio2api.4-windows-amd64.tar.gz
+curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.7/spidermonkey-v159.0-aistudio2api.7-windows-amd64.tar.gz
 tar -xzf spidermonkey\windows.tar.gz -C spidermonkey
 mkdir libwebp
 curl.exe -L -o libwebp\libwebp.tar.gz https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-windows-amd64.tar.gz
@@ -164,7 +164,7 @@ With `WAA_BACKEND=camoufox`, the program prepares Camoufox for the current platf
 
 - The download goes through the first proxy in `PROXY`, or the system proxy when it is unset
 - When the download is interrupted or receives no data for 30 seconds, the console shows the reason and offers a retry, which resumes from the downloaded part
-- `CAMOUFOX_PATH` selects an existing executable of the same version; for a different version the console names the required version. On Linux and macOS, if the directory lacks the Windows fingerprint fonts, startup automatically downloads or reuses `runtime/camoufox-win-fonts/` to populate them
+- `CAMOUFOX_PATH` selects an existing executable of the same version; for a different version the console names the required version. On Linux and macOS, the Windows fingerprint font pack (`runtime/camoufox-win-fonts/`) is downloaded or reused on the first Camoufox sign-in, verification, or `WAA_BACKEND=camoufox` startup
 
 ### Method 2: macOS and Linux Desktop App
 
@@ -217,7 +217,7 @@ cd ..
 arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 platform=$([ "$(uname -s)" = Darwin ] && echo darwin || echo linux)
 mkdir -p spidermonkey
-curl -L https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.4/spidermonkey-v159.0-aistudio2api.4-$platform-$arch.tar.gz | tar -xz -C spidermonkey
+curl -L https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.7/spidermonkey-v159.0-aistudio2api.7-$platform-$arch.tar.gz | tar -xz -C spidermonkey
 mkdir -p libwebp
 curl -L https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-$platform-$arch.tar.gz | tar -xz -C libwebp
 export CGO_ENABLED=1 CGO_CPPFLAGS="-I$PWD/spidermonkey/include -I$PWD/libwebp/include" CGO_LDFLAGS="-L$PWD/spidermonkey/lib -L$PWD/libwebp/lib"
@@ -349,7 +349,7 @@ When you save changes in Settings:
 | When | Settings |
 | --- | --- |
 | Next request, no restart | Most settings, including API keys and their account bindings, console login, channels, timeouts, hedging, rewrites and logging. Proxy and proxy-pool changes rebind affected workers after their in-flight requests finish. |
-| Next generation-service start | `WAA_BACKEND` and `AISTUDIO_AUTH_STATES`. If the service is running, Settings offers a restart; this interrupts active requests. If it is stopped, start it normally. |
+| Next generation-service start | `WAA_BACKEND`, `CAMOUFOX_HEADED`, `CAMOUFOX_BROWSER_MODE`, and `AISTUDIO_AUTH_STATES`. If the service is running, Settings offers a restart; this interrupts active requests. If it is stopped, start it normally. |
 | After restarting the management process | `LISTEN_ADDR` and `PREVIEW_LISTEN_ADDR`. Restarting just the generation service does not change either listener. |
 | Next program launch | `AUTO_START`. Saving it does not start or stop the current service. |
 
@@ -516,7 +516,7 @@ Attachment fields and encoding:
 
 - Gemini attachments and video image inputs accept `inlineData` / `inline_data`, `fileData` / `file_data`, `mimeType` / `mime_type`, and `fileUri` / `file_uri`
 - Base64 media data supports standard and URL-safe alphabets, padded and unpadded forms, and the `data:<MIME>;base64,` prefix; Markdown images in OpenAI assistant history also support URL-safe Base64 and CR/LF line breaks
-- Inline GIFs and GIFs uploaded through video multipart requests are converted to PNG using the first frame, preserving the logical canvas, frame position, and transparency; GIFs uploaded through the Files API are converted to JPEG on a white background using the first frame
+- Inline GIFs, GIFs uploaded through video multipart requests, and GIFs uploaded through the Files API all take the first frame, draw it onto a white background at the original dimensions, and encode it as quality-92 JPEG
 
 ### TTS Speech Generation
 
@@ -596,11 +596,11 @@ curl http://127.0.0.1:2048/v1/images/generations \
   }'
 ```
 
-- `size` is the output width and height, such as `2560x1440`: the service generates at the closest aspect ratio and the smallest resolution that covers the size, then scales the image to it
+- `size` is the output width and height, such as `768x512` or `2560x1440`: models supporting custom pixel dimensions receive `WIDTHxHEIGHT` directly when both sides are multiples of 64 (256–4096) and not superseded by a higher `quality`; otherwise the service generates at the closest aspect ratio and covering resolution, then scales
 - When `size` is `auto` or omitted, `quality` `low`, `medium`, and `high` generate at 1K, 2K, and 4K; when both are omitted, the model's default resolution is used (2K for Nano Banana 3)
 - `background` is `auto`, `opaque`, or `transparent`, for models that support choosing a background such as Nano Banana 3; use a transparent background with `png` or `webp` output
-- `output_format` is `png` (default), `jpeg`, or `webp`
-- `/v1/images/edits` and the Responses `image_generation` tool take the same fields, and the native Gemini API uses `imageConfig.aspectRatio`, `imageConfig.imageSize` (`512` to `8K`, or `auto` to let the model decide), and `imageConfig.background`
+- `output_format` is `png` (default), `jpeg`, `webp`, `gif` (animated GIF with `frame_count` and `frame_duration_ms`, defaulting to `1K` when `size` and `quality` are omitted, falling back to single-frame GIF when the model returns one image), or `svg` (layered SVG vector output), and `complexity` sets the planning reasoning effort
+- `/v1/images/edits` and the Responses `image_generation` tool take the same fields, and the native Gemini API uses `imageConfig` (`aspectRatio`, `imageSize`, `background`, `task`, `imageOutputOptions`) and `responseFormat.image.mimeType` (`IMAGE_JPEG`, `IMAGE_PNG`)
 
 ### Video Generation
 
@@ -669,10 +669,12 @@ The model catalog follows AI Studio updates; clients read the current values fro
 | `gemini-3-pro-image` | Nano Banana Pro | Image | 131072 | 32768 |
 | `gemini-3.8-flash-tts` | Gemini 3.8 Flash TTS | Speech | 8192 | 16384 |
 | `gemini-3.8-flash-lite-tts` | Gemini 3.8 Flash Lite TTS | Speech | 8192 | 16384 |
+| `gemini-transcribe-1` | Gemini Transcribe 1 | Transcription | 1048576 | 262144 |
 | `gemini-3.5-transcribe` | Gemini 3.5 Transcribe | Transcription | 98304 | 32768 |
 | `lyria-3.5` | Lyria 3.5 | Music | 1048576 | 65536 |
 | `lyria-3-pro-preview` | Lyria 3 Pro Preview | Music | 1048576 | 65536 |
 | `gemini-3.8-live` | Gemini 3.8 Live | Live | 131072 | 65536 |
+| `gemini-transcribe-live-1` | Gemini Transcribe Live 1 | Live transcription | 32768 | 8192 |
 | `gemini-3.5-live-translate-preview` | Gemini 3.5 Live Translate Preview | Live translation | 16384 | 32768 |
 
 The catalog also includes `-latest` aliases, Robotics-ER, the Gemini 3 series, earlier image, TTS, and Live models, `-search` variants of text and image models with Google Search turned on, and the Build channel's `-build` models. Models open only to paid API keys (such as Genie 4, `genie-4`) cannot be called by this service; the admin model catalog marks them "Paid API key only" and the public catalog does not list them.
@@ -800,6 +802,8 @@ The table lists program defaults when settings are omitted. `.env.example` expli
 | `FIRST_EVENT_HEDGE_MODELS` | `gemini-4-argon` | Comma-separated model IDs that get backup requests when `FIRST_EVENT_HEDGE` is not `off`; backup requests also count against account quota |
 | `FIRST_EVENT_TIMEOUT` | `off` | Limit from account acquisition to the first upstream semantic event for each generation attempt; `off` or positive seconds. Cancels and switches accounts, counting toward `MAX_ACCOUNT_SWITCHES` without cooling the account. Applies to new requests on save |
 | `WAA_BACKEND` | `spidermonkey` | Run WAA in-process without a browser; `camoufox` remains optional, and legacy `go` is an alias for `spidermonkey` |
+| `CAMOUFOX_HEADED` | `false` | Camoufox backend only: open visible worker windows for troubleshooting; falls back to headless with a log notice when no graphical display is available |
+| `CAMOUFOX_BROWSER_MODE` | `isolated` | Camoufox backend only: one browser per account with `isolated`, or one shared browser with separate account contexts with `shared`; headed mode uses `isolated` |
 | `MEDIA_OUTPUT` | `inline` | How Chat Completions and Messages include generated images and audio: `inline` embeds a data URI; `url` saves the file under `runtime/media/`, named by its content, and links to it at `/media/<file>` on this service, a path that does not check the API key; when the directory exceeds 1 GiB, the least recently used files are deleted first |
 | `MEDIA_BASE_URL` | empty | Service address used in media URLs, such as `https://ai.example.com`; empty uses the address of each request and follows `X-Forwarded-Proto` behind a reverse proxy |
 

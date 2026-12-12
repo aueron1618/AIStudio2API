@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -225,9 +226,18 @@ func TestLedgerModelFieldsMigration(t *testing.T) {
 			switch tc.name {
 			case "upstream":
 				oldKey = "\u2022\u2022\u2022\u2022prev"
-				oldCallCount = 2
+				oldRate, oldCallCount = 500, 2
 				if _, err := db.Exec(`ALTER TABLE requests ADD COLUMN reply_tool INTEGER NOT NULL DEFAULT 0;
- UPDATE requests SET api_key = ?, reply_tool = 1, upstream_calls = ?`, oldKey,
+ ALTER TABLE requests ADD COLUMN reply_tool_calls INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE requests ADD COLUMN reply_tool_continuations INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE requests ADD COLUMN last_output_ms INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE requests ADD COLUMN first_output_tokens INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE requests ADD COLUMN output_chunks INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE requests ADD COLUMN reasoning_chunks INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE requests ADD COLUMN max_chunk_gap_ms INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE requests ADD COLUMN non_stream INTEGER NOT NULL DEFAULT 0;
+ UPDATE requests SET api_key = ?, upstream_calls = ?, reply_tool = 1, reply_tool_calls = 2, reply_tool_continuations = 3,
+  last_output_ms = 80, first_output_tokens = 10, output_chunks = 5, reasoning_chunks = 3, max_chunk_gap_ms = 24, non_stream = 1`, oldKey,
 					`[{"account":"account","channel":"build","state":"failed","rate_limited":true},{"account":"account","channel":"build","state":"completed"}]`); err != nil {
 					t.Fatal(err)
 				}
@@ -290,6 +300,16 @@ func TestLedgerModelFieldsMigration(t *testing.T) {
 			if record := page.Items[1]; record.ProofMS != 0 || record.ProofPhases != (api.ProofPhasesMS{}) {
 				t.Fatalf("legacy record gained invented proof timing: %+v", record)
 			}
+			if tc.name == "upstream" {
+				if record := page.Items[1]; record.LastOutputMS != 80 || record.FirstOutputTokens != 10 || record.OutputChunks != 5 ||
+					record.ReasoningChunks != 3 || record.MaxChunkGapMS != 24 || !record.NonStream {
+					t.Fatalf("upstream speed measurements changed: %+v", record)
+				}
+				var retired int
+				if err := store.db.QueryRow(`SELECT SUM(reply_tool + 10*reply_tool_calls + 100*reply_tool_continuations) FROM requests`).Scan(&retired); err != nil || retired != 321 {
+					t.Fatalf("migration unexpectedly touched retired columns: %d, %v", retired, err)
+				}
+			}
 			pairs, err := store.UsagePairs(t.Context(), api.UsageQuery{From: now, To: now.Add(time.Second), Attempts: true})
 			if err != nil || len(pairs) != 1 || pairs[0].Requests != oldCallCount || pairs[0].TotalTokens != 40 {
 				t.Fatalf("wrong call count or tokens after migration: %+v, %v", pairs, err)
@@ -297,6 +317,11 @@ func TestLedgerModelFieldsMigration(t *testing.T) {
 			for _, bucket := range []time.Duration{time.Minute, time.Hour, 24 * time.Hour} {
 				from := now.Truncate(bucket)
 				query := api.UsageQuery{From: from, To: from.Add(bucket), Bucket: bucket, Location: time.UTC, Stack: "api_key"}
+				attempts, err := store.UsagePairs(t.Context(), api.UsageQuery{From: query.From, To: query.To, Attempts: true})
+				if err != nil || len(attempts) != 1 || attempts[0].Requests != pairs[0].Requests || attempts[0].Failed != pairs[0].Failed ||
+					attempts[0].RateLimited != pairs[0].RateLimited || attempts[0].TotalTokens != pairs[0].TotalTokens {
+					t.Fatalf("%s attempt rollup differs from raw records: %+v, %v (want %+v)", bucket, attempts, err, pairs)
+				}
 				report, err := store.Usage(t.Context(), query)
 				if err != nil || report.Totals.Requests != 2 || report.Totals.TotalTokens != 60 || len(report.Groups["api_key"]) != 2 || len(report.Series) != 2 {
 					t.Fatalf("%s aggregate lost or duplicated a request: %+v, %v", bucket, report, err)
@@ -312,6 +337,51 @@ func TestLedgerModelFieldsMigration(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLedgerAttemptMigrationFailureRollsBack(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "requests.db")
+	old, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	if _, err := old.Exec(schema + `
+ ALTER TABLE requests DROP COLUMN last_output_ms;
+ DROP TABLE attempt_hours;
+ CREATE TABLE attempt_hours (prior_total INTEGER NOT NULL);
+ INSERT INTO attempt_hours VALUES (7);`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(`INSERT INTO requests (
+ id, time, protocol, path, model, account, channel, status, state,
+ duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, tool_calls, error, attempts, upstream_calls)
+ VALUES ('old',?,'openai-chat','/v1/chat/completions','flash','account','build',200,'completed',100,20,0,10,10,30,40,0,'','[]','{}')`, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(path, func(string, string, ...any) {})
+	if err == nil {
+		store.Close()
+		t.Fatal("invalid call data unexpectedly migrated")
+	}
+	var malformed *json.UnmarshalTypeError
+	if !errors.As(err, &malformed) {
+		t.Fatalf("migration did not reach the invalid call data: %v", err)
+	}
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var previous, added, rolledUp int
+	if err := db.QueryRow(`SELECT (SELECT prior_total FROM attempt_hours),
+ EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name = 'last_output_ms'), EXISTS(SELECT 1 FROM hours)`).
+		Scan(&previous, &added, &rolledUp); err != nil || previous != 7 || added != 0 || rolledUp != 0 {
+		t.Fatalf("failed attempt migration left partial changes: total=%d, column=%d, rolled up=%d, err=%v", previous, added, rolledUp, err)
 	}
 }
 
@@ -382,7 +452,8 @@ func TestExportRecordsModelColumns(t *testing.T) {
 	calls := []api.UpstreamCall{{Account: "first", Channel: "build", State: "failed", RateLimited: true}}
 	if err := store.write([]write{
 		{row: &Row{ID: "new", Time: now.Add(time.Millisecond), Model: "resolved-model", RequestedModel: "=requested", ResponseModel: "+response", APIKey: maskedFixtureKey,
-			Duration: time.Second, ReplyTokens: 3, AverageTokensPerSecond: 2.875, UpstreamCalls: calls}},
+			Duration: time.Second, LastOutput: 950 * time.Millisecond, FirstOutputTokens: 2, OutputChunks: 4, ReasoningChunks: 2,
+			MaxChunkGap: 105 * time.Millisecond, NonStream: true, ReplyTokens: 3, ToolCalls: 1, AverageTokensPerSecond: 2.875, UpstreamCalls: calls}},
 		{row: &Row{ID: "old", Time: now, Model: "legacy-model", Duration: 500 * time.Millisecond, ReplyTokens: 3, ReasoningTokens: 2}},
 		{row: &Row{ID: "unsent", Time: now.Add(-time.Millisecond), UpstreamCalls: []api.UpstreamCall{}}},
 	}); err != nil {
@@ -393,6 +464,10 @@ func TestExportRecordsModelColumns(t *testing.T) {
 	if err != nil || len(page.Items) != 3 || !slices.Equal(page.Items[0].UpstreamCalls, calls) || page.Items[1].UpstreamCalls != nil ||
 		page.Items[2].UpstreamCalls == nil || len(page.Items[2].UpstreamCalls) != 0 || page.Items[0].AverageTokensPerSecond != 2.875 || page.Items[1].AverageTokensPerSecond != 10 {
 		t.Fatalf("record detail lost speed or call observations: %+v, %v", page, err)
+	}
+	if record := page.Items[0]; record.LastOutputMS != 950 || record.FirstOutputTokens != 2 || record.OutputChunks != 4 ||
+		record.ReasoningChunks != 2 || record.MaxChunkGapMS != 105 || !record.NonStream || record.ToolCalls != 1 {
+		t.Fatalf("record detail lost stream or tool call measurements: %+v", record)
 	}
 	var output strings.Builder
 	if err := store.ExportRecords(t.Context(), query, &output); err != nil {
@@ -408,6 +483,7 @@ func TestExportRecordsModelColumns(t *testing.T) {
 		"requested_model", "response_model",
 		"proof_ms", "proof_lock_ms", "proof_interaction_ms", "proof_refresh_ms", "proof_compute_ms",
 		"average_tokens_per_second", "upstream_calls",
+		"last_output_ms", "first_output_tokens", "output_chunks", "reasoning_chunks", "max_chunk_gap_ms", "non_stream",
 	}
 	if !slices.Equal(records[0], wantHeader) {
 		t.Fatalf("header=%v want=%v", records[0], wantHeader)
@@ -420,6 +496,10 @@ func TestExportRecordsModelColumns(t *testing.T) {
 	}
 	if records[1][28] != "2.875" || records[2][28] != "10" || !strings.Contains(records[1][29], `"rate_limited":true`) || records[2][29] != "" || records[3][29] != "[]" {
 		t.Fatalf("export lost stored/fallback speed or observed calls: %v", records)
+	}
+	if !slices.Equal(records[1][30:], []string{"950", "2", "4", "2", "105", "true"}) ||
+		!slices.Equal(records[2][30:], []string{"0", "0", "0", "0", "0", "false"}) || records[1][18] != "1" {
+		t.Fatalf("export lost stream or tool call measurements: %v", records)
 	}
 	if _, err := store.db.Exec(`UPDATE requests SET upstream_calls = '{}' WHERE id = 'new'`); err != nil {
 		t.Fatal(err)
@@ -449,7 +529,7 @@ func TestLedgerTimeZoneChange(t *testing.T) {
 	}
 	midnight := time.Now().UTC().Truncate(24 * time.Hour).Add(-48 * time.Hour)
 	at := midnight.Add(15*time.Hour + 30*time.Minute)
-	store.Record(Row{ID: "a", Time: at, Model: "flash", State: "completed", Duration: 2 * time.Second, InputTokens: 10, TotalTokens: 30})
+	store.Record(Row{ID: "a", Time: at, Model: "flash", Account: "account", State: "completed", Duration: 2 * time.Second, InputTokens: 10, TotalTokens: 30})
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -478,5 +558,15 @@ func TestLedgerTimeZoneChange(t *testing.T) {
 	}
 	if report := usage(at.Add(-time.Minute), at.Add(time.Minute), time.Minute); report.Totals.Requests != 1 || report.Totals.InputTokens != 10 {
 		t.Fatalf("原始记录 totals=%+v", report.Totals)
+	}
+	for _, span := range []time.Duration{time.Hour, 24 * time.Hour} {
+		pairs, err := store.UsagePairs(t.Context(), api.UsageQuery{From: day, To: day.Add(span), Attempts: true})
+		if err != nil || len(pairs) != 1 || pairs[0].Requests != 1 || pairs[0].TotalTokens != 30 {
+			t.Fatalf("%s attempt rollup lost calls after time zone change: %+v, %v", span, pairs, err)
+		}
+	}
+	var start int64
+	if err := store.db.QueryRow(`SELECT start FROM attempt_days`).Scan(&start); err != nil || start != day.UnixMilli() {
+		t.Fatalf("attempt day remained on old time zone: %v, %v", time.UnixMilli(start), err)
 	}
 }

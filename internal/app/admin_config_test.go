@@ -14,6 +14,7 @@ import (
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
+	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
@@ -524,5 +525,125 @@ func TestStripThoughtSignaturesAppliesOnSave(t *testing.T) {
 	updated, err = manager.UpdateRuntimeConfig(t.Context(), updated)
 	if err != nil || updated.StripThoughtSignatures || !slices.Contains(updated.Environment, "STRIP_THOUGHT_SIGNATURES") {
 		t.Fatal("signature setting ignored its environment lock")
+	}
+}
+
+// TestCamoufoxAdvancedAdminConfigAndOptions 核对 Camoufox 高级设置的管理端保存、重启标记、无图形环境回退与 Worker 选项传递
+func TestCamoufoxAdvancedAdminConfigAndOptions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
+	cfg := config.Default()
+	cfg.WAABackend = config.WAABackendCamoufox
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	origHasDisplay := camoufoxHasDisplay
+	t.Cleanup(func() { camoufoxHasDisplay = origHasDisplay })
+	camoufoxHasDisplay = func() bool { return false }
+
+	ctx := t.Context()
+	generation := configTestGeneration(t, ctx, path, cfg)
+	service := generation.service.(*configTestService)
+	service.state.Store(serviceRunning)
+	manager := &runtimeManager{activeManagement: cfg, current: generation, requests: service.requests, logs: &logOutput{}}
+
+	value, err := manager.RuntimeConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value.CamoufoxHeaded || value.CamoufoxBrowserMode != config.CamoufoxBrowserModeIsolated || value.CamoufoxDisplayAvailable {
+		t.Fatalf("initial value = %+v", value)
+	}
+
+	// 非法浏览器实例方式返回 400
+	bad := value
+	bad.CamoufoxBrowserMode = "invalid"
+	if _, err := manager.UpdateRuntimeConfig(ctx, bad); err == nil {
+		t.Fatal("invalid CAMOUFOX_BROWSER_MODE should fail")
+	}
+
+	// 保存非默认值并核对生成服务重启标记
+	value.CamoufoxHeaded = true
+	value.CamoufoxBrowserMode = config.CamoufoxBrowserModeShared
+	updated, err := manager.UpdateRuntimeConfig(ctx, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !updated.CamoufoxHeaded || updated.CamoufoxBrowserMode != config.CamoufoxBrowserModeShared {
+		t.Fatalf("updated = %+v", updated)
+	}
+
+	if active := manager.currentConfig(); !updated.ServiceRestartRequired || active.CamoufoxHeaded || active.CamoufoxBrowserMode != cfg.CamoufoxBrowserMode {
+		t.Fatal("camoufox options took effect before the generation was restarted")
+	}
+	legacy := updated
+	legacy.CamoufoxHeaded, legacy.CamoufoxBrowserMode = false, ""
+	if saved, err := manager.UpdateRuntimeConfig(ctx, legacy); err != nil || !saved.CamoufoxHeaded || saved.CamoufoxBrowserMode != config.CamoufoxBrowserModeShared {
+		t.Fatalf("saving without Camoufox fields lost saved options (error: %v)", err)
+	}
+	// SpiderMonkey 后端运行时不因 Camoufox 高级设置要求重启
+	smCfg := config.Default()
+	smUpdated := updated
+	smUpdated.WAABackend = config.WAABackendSpiderMonkey
+	if got := manager.decorateRuntimeConfig(smUpdated, smCfg); got.ServiceRestartRequired {
+		t.Fatalf("spidermonkey running service should not require restart: %+v", got)
+	}
+
+	// 核对 effectiveCamoufoxOptions 全部组合
+	headed, shared, fallback := effectiveCamoufoxOptions(config.Config{
+		WAABackend:          config.WAABackendCamoufox,
+		CamoufoxHeaded:      true,
+		CamoufoxBrowserMode: config.CamoufoxBrowserModeShared,
+	}, true)
+	if !headed || shared || fallback {
+		t.Fatalf("headed with display = (%v, %v, %v), want (true, false, false)", headed, shared, fallback)
+	}
+	headed, shared, fallback = effectiveCamoufoxOptions(config.Config{
+		WAABackend:          config.WAABackendCamoufox,
+		CamoufoxHeaded:      true,
+		CamoufoxBrowserMode: config.CamoufoxBrowserModeShared,
+	}, false)
+	if headed || !shared || !fallback {
+		t.Fatalf("headed without display = (%v, %v, %v), want (false, true, true)", headed, shared, fallback)
+	}
+	headed, shared, fallback = effectiveCamoufoxOptions(config.Config{
+		WAABackend:          config.WAABackendCamoufox,
+		CamoufoxHeaded:      false,
+		CamoufoxBrowserMode: config.CamoufoxBrowserModeShared,
+	}, true)
+	if headed || !shared || fallback {
+		t.Fatalf("headless shared = (%v, %v, %v), want (false, true, false)", headed, shared, fallback)
+	}
+	for _, hasDisplay := range []bool{true, false} {
+		headed, shared, fallback = effectiveCamoufoxOptions(config.Config{
+			WAABackend:          config.WAABackendSpiderMonkey,
+			CamoufoxHeaded:      true,
+			CamoufoxBrowserMode: config.CamoufoxBrowserModeShared,
+		}, hasDisplay)
+		if headed || shared || fallback {
+			t.Fatalf("spidermonkey with headed (hasDisplay=%v) = (%v, %v, %v), want (false, false, false)", hasDisplay, headed, shared, fallback)
+		}
+	}
+
+	// 核对 SetCamoufoxOptions 与 workerConfigFor 传递 Headless 与 SharedBrowser
+	acct := &aistudio.Account{ID: "a@example.com", StoragePath: filepath.Join(t.TempDir(), "state.json")}
+	wmHeaded := &accountWorkerManager{camoufox: camoufoxWorkerPath, accounts: map[string]*accountWorker{
+		acct.ID: {id: acct.ID, config: camoufoxnative.Options{Headless: true, SharedBrowser: true}},
+	}}
+	wmHeaded.SetCamoufoxOptions(true, false)
+	if wmHeaded.accounts[acct.ID].config.Headless || wmHeaded.accounts[acct.ID].config.SharedBrowser {
+		t.Fatalf("existing account config after SetCamoufoxOptions(true, false) = %+v, want Headless=false SharedBrowser=false", wmHeaded.accounts[acct.ID].config)
+	}
+	if opts := wmHeaded.workerConfigFor(acct, aistudio.AccountConfig{}); opts.Headless || opts.SharedBrowser {
+		t.Fatalf("headed worker opts = %+v, want Headless=false SharedBrowser=false", opts)
+	}
+	wmHeadless := &accountWorkerManager{camoufox: camoufoxWorkerPath, accounts: map[string]*accountWorker{
+		acct.ID: {id: acct.ID, config: camoufoxnative.Options{Headless: false, SharedBrowser: false}},
+	}}
+	wmHeadless.SetCamoufoxOptions(false, true)
+	if !wmHeadless.accounts[acct.ID].config.Headless || !wmHeadless.accounts[acct.ID].config.SharedBrowser {
+		t.Fatalf("existing account config after SetCamoufoxOptions(false, true) = %+v, want Headless=true SharedBrowser=true", wmHeadless.accounts[acct.ID].config)
+	}
+	if opts := wmHeadless.workerConfigFor(acct, aistudio.AccountConfig{}); !opts.Headless || !opts.SharedBrowser {
+		t.Fatalf("headless shared worker opts = %+v, want Headless=true SharedBrowser=true", opts)
 	}
 }

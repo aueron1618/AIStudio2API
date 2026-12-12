@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -173,13 +174,16 @@ func TestPairingRenewalRequiresTokenAndVerifiedIdentity(t *testing.T) {
 	for _, test := range []struct {
 		name, token, email string
 		canceled, failSave bool
+		bound, clearAccess bool
 		wantError          bool
 	}{
 		{name: "verified", token: "renewal-fixture", email: "USER@example.test"},
+		{name: "sticky device binding", token: "renewal-fixture", email: "user@example.test", bound: true},
 		{name: "missing token", email: "user@example.test", wantError: true},
 		{name: "wrong token", token: "wrong-token", email: "user@example.test", wantError: true},
 		{name: "wrong account", token: "renewal-fixture", email: "other@example.test", wantError: true},
 		{name: "invalid verified state", token: "renewal-fixture", email: "user@example.test", wantError: true},
+		{name: "access probe clears signing cookies", token: "renewal-fixture", email: "user@example.test", clearAccess: true, wantError: true},
 		{name: "canceled", token: "renewal-fixture", email: "user@example.test", canceled: true, wantError: true},
 		{name: "record failure rolls back cookies", token: "renewal-fixture", email: "user@example.test", failSave: true, wantError: true},
 	} {
@@ -208,6 +212,9 @@ func TestPairingRenewalRequiresTokenAndVerifiedIdentity(t *testing.T) {
 				if test.name == "invalid verified state" {
 					next.Cookies = nil
 				}
+				if test.bound {
+					next.Cookies = slices.DeleteFunc(next.Cookies, func(cookie aistudio.StateCookie) bool { return cookie.Name == "__Secure-1PSIDRTS" })
+				}
 				if test.canceled {
 					cancel()
 				}
@@ -222,7 +229,19 @@ func TestPairingRenewalRequiresTokenAndVerifiedIdentity(t *testing.T) {
 				}
 				return chromeauth.Verification{Email: test.email}, nil
 			}
-			result, err := admin.RenewAccountCookies(ctx, account.ID, test.token, state.Cookies)
+			if test.clearAccess {
+				admin.checkAccess = func(_ context.Context, next *aistudio.StorageState, _ string, _ int) error {
+					next.Cookies = nil
+					return nil
+				}
+			}
+			cookies := state.Cookies
+			if test.bound {
+				cookies = append(slices.Clone(cookies), aistudio.StateCookie{
+					Name: "__Secure-1PSIDRTS", Value: "device-fixture", Domain: ".google.com", Path: "/", Secure: true, Expires: -1,
+				})
+			}
+			result, err := admin.RenewAccountCookies(ctx, account.ID, test.token, cookies)
 			if (err != nil) != test.wantError || test.token == "renewal-fixture" && calls != 1 || test.token != "renewal-fixture" && calls != 0 {
 				t.Fatalf("renewal calls=%d error=%v", calls, err)
 			}
@@ -239,6 +258,9 @@ func TestPairingRenewalRequiresTokenAndVerifiedIdentity(t *testing.T) {
 			}
 			if loadErr != nil || updated.Cookies[0].Value != want {
 				t.Fatal("renewal failure committed partial cookies")
+			}
+			if test.bound && (!updated.DeviceBoundSession() || updated.HasBoundSessionCookie()) {
+				t.Fatal("device binding was lost after the upstream removed the bound cookie")
 			}
 			if !test.wantError && (result.PairingRenewedAt == nil || result.PairingRenewedAt.IsZero()) {
 				t.Fatal("successful renewal did not record its timestamp")

@@ -76,6 +76,11 @@ interface CookieState {
   refreshAccounts: (accounts: Account[]) => Promise<void>
   toggleAccountSelected: (id: string) => void
   bulkDelete: () => void
+  toggleSort: (key: 'name' | 'added' | 'state' | 'tier') => void
+  accountPage: number
+  pagedAccounts: Account[]
+  selectedAccounts: Account[]
+  addedDateText: (account: Account) => string
   importCookieAccounts: (direct?: boolean) => Promise<void>
   discoverCookieAccounts: () => Promise<void>
   closeCookieImport: () => void
@@ -199,6 +204,51 @@ beforeEach(() => {
 afterEach(() => {
   cleanups.splice(0).forEach((cleanup) => cleanup())
   vi.unstubAllGlobals()
+})
+
+describe('account ordering', () => {
+  it('sorts before paging, keeps unknown dates last, and preserves selection', async () => {
+    const { state, props } = mount()
+    props.accounts = Array.from({ length: 51 }, (_, index): Account => {
+      const id = `account-${String(index).padStart(2, '0')}`
+      return {
+        id,
+        label: id,
+        enabled: true,
+        state: 'ready',
+        proxy: '',
+        egress: '',
+        locale: '',
+        timezone: '',
+        models: [],
+        callable_models: [],
+        benefit_tier: 'Unknown',
+        message: '',
+        active_requests: 0,
+        ...(index > 0 ? { added_at: new Date(Date.UTC(2026, 0, index)).toISOString() } : {}),
+      }
+    })
+    await nextTick()
+    state.accountPage = 2
+    expect(state.pagedAccounts.map((account) => account.id)).toEqual(['account-50'])
+    state.toggleAccountSelected('account-50')
+    state.toggleSort('added')
+    await nextTick()
+    expect(state.accountPage).toBe(1)
+    expect(state.pagedAccounts[0]?.id).toBe('account-50')
+    expect(state.selectedAccounts[0]?.id).toBe('account-50')
+    expect(state.addedDateText(state.pagedAccounts[0]!)).toContain('2026')
+    state.toggleSort('added')
+    await nextTick()
+    expect(state.pagedAccounts[0]?.id).toBe('account-01')
+    expect(state.pagedAccounts.at(-1)?.id).toBe('account-50')
+    expect(state.addedDateText(props.accounts[0]!)).toBe('')
+    expect(preferences.get('accounts.sort')).toBe('{"key":"added","descending":false}')
+    const reopened = mount()
+    reopened.props.accounts = props.accounts
+    await nextTick()
+    expect(reopened.state.pagedAccounts[0]?.id).toBe('account-01')
+  })
 })
 
 describe('Cookie import preferences and layout', () => {

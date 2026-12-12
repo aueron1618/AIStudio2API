@@ -132,6 +132,9 @@ const config: ServiceConfig = {
   model_accounts: '',
   api_key_accounts: 'first-key:account-a',
   waa_backend: 'spidermonkey',
+  camoufox_headed: false,
+  camoufox_browser_mode: 'isolated',
+  camoufox_display_available: false,
   strip_thought_signatures: false,
   media_output: 'inline',
   media_base_url: '',
@@ -152,6 +155,21 @@ async function render(component: Component, props: Record<string, unknown>): Pro
 }
 
 describe('merged settings controls', () => {
+  it('locks advanced browser controls under SpiderMonkey and explains a missing display', async () => {
+    route.section = 'advanced'
+    const props = { accounts: [], models: [], loading: false, error: '' }
+    const inactive = await render(SettingsPanel, { ...props, config })
+    expect(inactive).toContain(messages['settings.camoufoxOnlyHint'].replaceAll('&', '&amp;'))
+    expect(inactive.match(/<fieldset disabled\b/g)).toHaveLength(2)
+
+    const noDisplay = await render(SettingsPanel, {
+      ...props,
+      config: { ...config, waa_backend: 'camoufox', camoufox_headed: true },
+    })
+    expect(noDisplay).toContain(messages['settings.camoufoxHeadedNoDisplay'])
+    expect(noDisplay).not.toContain('<fieldset disabled')
+  })
+
   it('scopes only the two disabled-by-default roleplay settings to selected keys', async () => {
     route.section = 'sillytavern'
     const instance = mountSetup<{
@@ -493,6 +511,7 @@ describe('merged configuration editors', () => {
     const instance = mountSetup<{
       form: ServiceConfig
       changedFields: Set<keyof ServiceConfig>
+      effectiveCamoufoxBrowserMode: ServiceConfig['camoufox_browser_mode']
       restartDialog: boolean
       restartPending: boolean
       restartImpact: string
@@ -615,6 +634,43 @@ describe('merged configuration editors', () => {
     expect(props.onNotice).toHaveBeenLastCalledWith(
       messages['settings.serviceRestarted'],
       'success',
+    )
+  })
+
+  it('forces headed Camoufox to isolated mode without replacing the saved shared preference', async () => {
+    const { state } = editor({
+      waa_backend: 'camoufox',
+      camoufox_browser_mode: 'shared',
+      camoufox_display_available: true,
+    })
+    vi.mocked(api.saveConfig).mockImplementation(async (value) => ({
+      ...value,
+      service_restart_required: true,
+    }))
+    expect(state.effectiveCamoufoxBrowserMode).toBe('shared')
+    state.form.camoufox_headed = true
+    expect(state.effectiveCamoufoxBrowserMode).toBe('isolated')
+    await state.saveConfig()
+    expect(api.saveConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ camoufox_headed: true, camoufox_browser_mode: 'shared' }),
+    )
+    expect(state.restartDialog).toBe(true)
+    expect(api.restartService).not.toHaveBeenCalled()
+    state.form.camoufox_headed = false
+    expect(state.effectiveCamoufoxBrowserMode).toBe('shared')
+  })
+
+  it('uses finite saved worker values when a numeric field is blank', async () => {
+    const { state } = editor({ max_active_workers: 2 })
+    vi.mocked(api.saveConfig).mockImplementation(async (value) => value)
+    Object.assign(state.form, { max_active_workers: '', per_account_concurrency: '' })
+    await state.saveConfig()
+    expect(api.saveConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        max_active_workers: 2,
+        warm_worker_limit: 0,
+        per_account_concurrency: 1,
+      }),
     )
   })
 

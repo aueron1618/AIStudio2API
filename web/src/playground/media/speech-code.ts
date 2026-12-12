@@ -1,7 +1,6 @@
 import { heredoc, pyTriple, tsTemplate, type MediaCodeLanguage } from './code'
 import { publicAPIBase } from '../request'
 
-// SpeechCodeInput 是语音页示例代码所需的台词、音色、设置与服务地址
 interface SpeechCodeInput {
   baseURL: string
   model: string
@@ -16,7 +15,6 @@ interface SpeechCodeInput {
   }
 }
 
-// pythonVoice 生成 Python 的预置音色设置
 function pythonVoice(name: string, indent: string): string {
   return [
     `${indent}voice_config=types.VoiceConfig(`,
@@ -27,7 +25,6 @@ function pythonVoice(name: string, indent: string): string {
   ].join('\n')
 }
 
-// pythonSpeechConfig 按官网写法生成 Python 的单人或多人语音设置
 function pythonSpeechConfig(input: SpeechCodeInput): string {
   if (input.speakers.length === 1)
     return [
@@ -51,7 +48,6 @@ function pythonSpeechConfig(input: SpeechCodeInput): string {
   ].join('\n')
 }
 
-// speechPython 按官网写法生成 google-genai Python 语音示例，经本服务地址流式生成并保存音频
 function speechPython(input: SpeechCodeInput): string {
   return `# To run this code you need to install the following dependencies:
 # pip install google-genai
@@ -176,7 +172,6 @@ if __name__ == "__main__":
 `
 }
 
-// typescriptVoice 生成 TypeScript 的预置音色设置
 function typescriptVoice(name: string, indent: string): string {
   return [
     `${indent}voiceConfig: {`,
@@ -187,7 +182,6 @@ function typescriptVoice(name: string, indent: string): string {
   ].join('\n')
 }
 
-// typescriptSpeechConfig 按官网写法生成 TypeScript 的单人或多人语音设置
 function typescriptSpeechConfig(input: SpeechCodeInput): string {
   if (input.speakers.length === 1)
     return [
@@ -211,7 +205,6 @@ function typescriptSpeechConfig(input: SpeechCodeInput): string {
   ].join('\n')
 }
 
-// speechTypescript 按官网写法生成 @google/genai TypeScript 语音示例，经本服务地址流式生成并保存音频
 function speechTypescript(input: SpeechCodeInput): string {
   return `// To run this code you need to install the following dependencies:
 // npm install @google/genai mime
@@ -355,7 +348,6 @@ function createWavHeader(dataLength: number, options: WavConversionOptions) {
 `
 }
 
-// speechRest 按官网写法生成语音 REST 示例，请求发往本服务地址
 function speechRest(input: SpeechCodeInput): string {
   const voice = (name: string) => ({ prebuilt_voice_config: { voice_name: name } })
   const speechConfig =
@@ -400,7 +392,6 @@ curl \\
 `
 }
 
-// speechOpenAIPython 生成 OpenAI Python SDK 语音示例，台词合为 input，风格为 instructions
 function speechOpenAIPython(input: SpeechCodeInput): string {
   const { openAI } = input
   const format = openAI.response_format ?? 'mp3'
@@ -428,7 +419,6 @@ print("Audio has been saved to speech.${format}.")
 `
 }
 
-// speechOpenAITypescript 生成 OpenAI TypeScript SDK 语音示例，台词合为 input，风格为 instructions
 function speechOpenAITypescript(input: SpeechCodeInput): string {
   const { openAI } = input
   const format = openAI.response_format ?? 'mp3'
@@ -456,7 +446,6 @@ console.log('Audio has been saved to speech.${format}.');
 `
 }
 
-// speechCode 按语言生成语音页当前台词与设置的示例代码
 export function speechCode(language: MediaCodeLanguage, input: SpeechCodeInput): string {
   switch (language) {
     case 'python':

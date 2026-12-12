@@ -18,11 +18,15 @@ type UpstreamGenerationParameters struct {
 // generationParameters extracts parameters from the encoded request, not the
 // requested config: encoders can fill defaults, clamp limits, or omit fields.
 func (rpc RPCRequest) generationParameters() *UpstreamGenerationParameters {
+	if rpc.encodedParameters != nil {
+		return rpc.encodedParameters
+	}
+	if rpc.Meta != nil && rpc.Meta.parameters != nil {
+		return rpc.Meta.parameters
+	}
 	var parameters UpstreamGenerationParameters
 	var level int64
 	switch rpc.Method {
-	case buildProxyStreamedMethod, buildProxyUnaryMethod:
-		return rpc.buildParameters
 	case "GenerateContent":
 		fields, _ := wireArray(rpc.Body)
 		config, _ := wireArray(rawAt(fields, 3))
@@ -32,9 +36,7 @@ func (rpc RPCRequest) generationParameters() *UpstreamGenerationParameters {
 		thinking, _ := wireArray(rawAt(config, 16))
 		_ = json.Unmarshal(rawAt(thinking, 1), &parameters.ThinkingBudget)
 		_ = json.Unmarshal(rawAt(thinking, 3), &level)
-		if level == generateThinkingLevel(5) {
-			level = 5
-		}
+		level = catalogThinkingLevel(level)
 	case "CreateInteraction", "CreateInteractionStream":
 		fields, _ := wireArray(rpc.Body)
 		interaction, _ := wireArray(rawAt(fields, 3))
@@ -45,12 +47,7 @@ func (rpc RPCRequest) generationParameters() *UpstreamGenerationParameters {
 		_ = json.Unmarshal(rawAt(config, 7), &parameters.MaxOutputTokens)
 		var wireLevel int64
 		_ = json.Unmarshal(rawAt(config, 5), &wireLevel)
-		for modelLevel, code := range interactionThinkingLevels {
-			if code == wireLevel {
-				level = modelLevel
-				break
-			}
-		}
+		level = interactionCatalogThinkingLevel(wireLevel)
 	case assistantStreamMethod, assistantOfflineMethod:
 		fields, _ := wireArray(rpc.Body)
 		index := 6
@@ -64,4 +61,43 @@ func (rpc RPCRequest) generationParameters() *UpstreamGenerationParameters {
 	}
 	parameters.Thinking = strings.ToLower(buildThinkingLevels[level])
 	return &parameters
+}
+
+// encodedGenerationParameters projects the wire config without materializing a split media body.
+func encodedGenerationParameters(config []any, interaction bool) *UpstreamGenerationParameters {
+	var parameters UpstreamGenerationParameters
+	var level int64
+	if interaction {
+		parameters.Temperature = wireNumber[float64](config, 0)
+		parameters.TopP = wireNumber[float64](config, 1)
+		parameters.MaxOutputTokens = wireNumber[int64](config, 7)
+		wireLevel, _ := valueAt(config, 5).(int64)
+		level = interactionCatalogThinkingLevel(wireLevel)
+	} else {
+		parameters.MaxOutputTokens = wireNumber[int64](config, 3)
+		parameters.Temperature = wireNumber[float64](config, 4)
+		parameters.TopP = wireNumber[float64](config, 5)
+		thinking, _ := valueAt(config, 16).([]any)
+		parameters.ThinkingBudget = wireNumber[int64](thinking, 1)
+		wireLevel, _ := valueAt(thinking, 3).(int64)
+		level = catalogThinkingLevel(wireLevel)
+	}
+	parameters.Thinking = strings.ToLower(buildThinkingLevels[level])
+	return &parameters
+}
+
+func wireNumber[T int64 | float64](values []any, index int) *T {
+	if number, ok := valueAt(values, index).(T); ok {
+		return &number
+	}
+	return nil
+}
+
+func interactionCatalogThinkingLevel(wireLevel int64) int64 {
+	for level, code := range interactionThinkingLevels {
+		if code == wireLevel {
+			return level
+		}
+	}
+	return 0
 }

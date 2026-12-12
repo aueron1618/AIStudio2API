@@ -75,3 +75,41 @@ func TestSaveAccountProfileStateLeavesNoBackupAndKeepsStateOnEmptyProfile(t *tes
 		t.Fatalf("空 profile 不应覆盖已有状态: got=%q err=%v", string(got), err)
 	}
 }
+
+func TestSharedProfileStateCopiesOnlyItsContainer(t *testing.T) {
+	const origin = "https+++aistudio.google.com^partitionKey=%28https%2Cgoogle.com%29"
+	profile, cache, next := t.TempDir(), t.TempDir(), t.TempDir()
+	for ucid, data := range map[uint32]string{10: "own-account", 11: "other-account"} {
+		dir := filepath.Join(profile, "storage", "default", formatOriginDirForUserContext(origin, ucid))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "state"), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := saveContainerStorageDefault(profile, cache, 10); err != nil {
+		t.Fatal(err)
+	}
+	saved := filepath.Join(cache, profileStateDirectoryName, "storage", "default")
+	entries, err := os.ReadDir(saved)
+	if err != nil || len(entries) != 1 || entries[0].Name() != origin {
+		t.Fatalf("saved profile did not contain only its canonical origin: %v, %v", entries, err)
+	}
+	if err := restoreContainerStorageDefault(cache, next, 16); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(next, "storage", "default", formatOriginDirForUserContext(origin, 16))
+	if data, err := os.ReadFile(filepath.Join(dir, "state")); err != nil || string(data) != "own-account" {
+		t.Fatalf("restored data came from another account: %q, %v", data, err)
+	}
+	if err := os.RemoveAll(cache); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveContainerStorageDefault(profile, cache, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(cache); !os.IsNotExist(err) {
+		t.Fatalf("site state save recreated a removed cache directory: %v", err)
+	}
+}

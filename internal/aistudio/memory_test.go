@@ -64,7 +64,7 @@ func TestChatHistoryRetainsOnlyTurnDigests(t *testing.T) {
 	want := sha256.Sum256([]byte(turn))
 	request := []byte(`["models/test",[` + turn + `]]`)
 	var runtime goWAARuntime
-	runtime.chat = chatDigests(request)
+	runtime.chat = chatDigests(generateContents(request))
 	clear(request)
 	if len(runtime.chat) != 1 || runtime.chat[0] != want {
 		t.Fatal("retained history must contain only one fixed-size digest per turn")

@@ -100,17 +100,42 @@ func TestStartupCacheDoesNotRecreateRemovedAccountCache(t *testing.T) {
 	if err := os.Mkdir(cache, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	saveStartupCache(profile, cache)
+	saveStartupCacheFor(profile, cache, "fixture", "en-US")
 	next := t.TempDir()
-	restoreStartupCache(cache, next)
+	restoreStartupCacheFor(cache, next, "fixture", "en-US")
 	if data, err := os.ReadFile(filepath.Join(next, entry)); err != nil || string(data) != "fixture" {
 		t.Fatalf("restored startup cache = %q, %v", data, err)
 	}
 	if err := os.RemoveAll(cache); err != nil {
 		t.Fatal(err)
 	}
-	saveStartupCache(profile, cache)
+	saveStartupCacheFor(profile, cache, "fixture", "en-US")
 	if _, err := os.Stat(cache); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("removed account cache was recreated: %v", err)
+	}
+}
+
+func TestClassicAndSharedHostUseSameVersionedStartupCache(t *testing.T) {
+	root, profile := t.TempDir(), t.TempDir()
+	shared := filepath.Join(root, sharedCacheDirName)
+	classic := filepath.Join(root, "account", accountCacheDirectoryName)
+	for _, dir := range []string{shared, classic, filepath.Join(profile, "startupCache")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry := filepath.Join("startupCache", "fixture.bin")
+	if err := os.WriteFile(filepath.Join(profile, entry), []byte("shared start"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	saveStartupCacheFor(profile, shared, "fixture", "en-US")
+	next := t.TempDir()
+	restoreStartupCacheFor(classic, next, "fixture", "fr-FR")
+	if _, err := os.Stat(filepath.Join(next, entry)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("restored a different language's cache: %v", err)
+	}
+	restoreStartupCacheFor(classic, next, "fixture", "en-US")
+	if data, err := os.ReadFile(filepath.Join(next, entry)); err != nil || string(data) != "shared start" {
+		t.Fatalf("classic browser did not restore the shared host startup cache: %q, %v", data, err)
 	}
 }

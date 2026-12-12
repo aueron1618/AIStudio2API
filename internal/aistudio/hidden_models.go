@@ -213,7 +213,8 @@ func (c *Client) frontendModels(ctx context.Context, accountID string, bundle st
 	return parsed, nil
 }
 
-// withHidden 返回加入隐藏模型条目的目录副本：条目复制自依据模型的参数与能力，不带依据模型的官网资料、权益限制与付费标记，ID 与名称为隐藏模型 ID 并标为隐藏；目录已列出或依据模型不在目录中的隐藏模型不加入
+// withHidden 返回加入隐藏模型条目的目录副本：参数与能力复制自依据模型，清除官网资料、权益限制与付费标记
+// 目录已列出或依据模型不在目录中的隐藏模型跳过
 func (catalog modelCatalog) withHidden(hidden map[string]string) modelCatalog {
 	if len(hidden) == 0 {
 		return catalog
@@ -232,7 +233,7 @@ func (catalog modelCatalog) withHidden(hidden map[string]string) modelCatalog {
 		models = append(models, model)
 		entries[modelID] = modelEntry{model: model, defaults: template.defaults}
 	}
-	catalog.models, catalog.entries = models, entries
+	catalog.models, catalog.entries, catalog.shared = models, entries, nil
 	return catalog
 }
 
@@ -252,7 +253,7 @@ func (catalog modelCatalog) withoutHidden() modelCatalog {
 			entries[model.ID] = entry
 		}
 	}
-	catalog.models, catalog.entries = models, entries
+	catalog.models, catalog.entries, catalog.shared = models, entries, nil
 	return catalog
 }
 

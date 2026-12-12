@@ -13,7 +13,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// Config 定义公开 API 服务配置
+// Config 定义公开协议与管理端 HTTP 服务配置
 type Config struct {
 	// PickPath selects an account directory in the desktop dialog.
 	PickPath func(start string) (string, error)
@@ -37,8 +37,7 @@ type Config struct {
 	// MediaLimit 是媒体目录的总字节上限，0 使用 1 GiB，超过时删除最久未使用的文件
 	MediaLimit int64
 	// MediaLinks 返回媒体输出是否使用 URL 与设置的服务地址
-	MediaLinks func() (enabled bool, base string)
-	// ResponseModes 返回非流式保活与假流式设置
+	MediaLinks    func() (enabled bool, base string)
 	ResponseModes func() ResponseModes
 	// SearchSettings 返回当前生成服务的搜索型号与全模型搜索设置
 	SearchSettings func() (modelAliases, googleSearch bool)
@@ -75,19 +74,16 @@ type server struct {
 	pairing           *pairingTokens
 	loginViews        *loginViews
 	accountTasks      *accountTasks
-	// background 按响应 ID 保存进行中的 Responses 后台响应
-	background sync.Map
-	// media 是媒体 URL 模式的生成媒体目录
-	media *mediaStore
-	// voices 是 Voice Design 自定义声音
-	voices *voiceStore
-	// voiceRankings 是各声音描述的预置音色排名
+	// background 按响应 ID 映射进行中的 Responses 后台响应（string -> backgroundRun）
+	background    sync.Map
+	media         *mediaStore
+	voices        *voiceStore
 	voiceRankings voiceRankings
 }
 
 var idSequence atomic.Uint64
 
-// NewHandler 创建公开 API 路由
+// NewHandler 创建公开协议与管理端 HTTP 处理器
 func NewHandler(service aistudio.Service, config Config) http.Handler {
 	if config.MediaLimit == 0 {
 		config.MediaLimit = 1 << 30
@@ -193,14 +189,8 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 			return config.APIKey, nil
 		}
 	}
-	keys := config.APIKeys
-	if keys == nil {
-		keys = func() string {
-			value, _ := keyState()
-			return value
-		}
-		s.config.APIKeys = keys
-	}
+	// Limit the raw body and admit requests against one key snapshot before decoding,
+	// recording the decoded body, or waiting for the generation service.
 	publicHandler := bodyLimitMiddleware(authMiddleware(keyState, accountContextMiddleware(requestEncodingMiddleware(requestBodyMiddleware(config.Ledger, waitLaunchMiddleware(config.WaitLaunch, s.readyWithoutLaunch, public))))))
 	loggedHandler := requestLoggingMiddleware(config.Admin, corsMiddleware(publicHandler))
 	root.Handle("/v1/", channelMiddleware(aistudio.ChannelPlayground, loggedHandler))

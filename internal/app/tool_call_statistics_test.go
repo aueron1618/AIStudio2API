@@ -160,8 +160,8 @@ func TestStreamToolStatisticsPublishedBeforeSourceClose(t *testing.T) {
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	observed := admin.entry
-	if observed.ToolCalls != 1 || observed.Error == "" {
-		t.Fatalf("terminal response raced ahead of statistics: calls=%d error=%q", observed.ToolCalls, observed.Error)
+	if observed.ToolCalls != 1 || observed.OutputChunks != 1 || observed.Error == "" {
+		t.Fatalf("terminal response raced ahead of statistics: calls=%d chunks=%d error=%q", observed.ToolCalls, observed.OutputChunks, observed.Error)
 	}
 }
 
@@ -180,7 +180,7 @@ func TestGenerateEventCollectorsPreserveToolCalls(t *testing.T) {
 	source <- aistudio.Event{Kind: aistudio.EventText, Text: "partial", AntiTruncationToolCalls: 1}
 	source <- aistudio.Event{Kind: aistudio.EventError, Err: interrupted, AntiTruncationToolCalls: 3}
 	close(source)
-	replay, count, err := collectGenerateEvents(t.Context(), source, nil, nil)
+	replay, count, err := collectGenerateEvents(t.Context(), source, nil, nil, nil)
 	if !errors.Is(err, interrupted) || replay != nil || count != 3 {
 		t.Fatalf("discarded partial generation lost calls: count=%d replay=%v error=%v", count, replay, err)
 	}

@@ -29,6 +29,7 @@ func TestAutoContinuationPolicy(t *testing.T) {
 		name            string
 		disabled        bool
 		noMaxCapability bool
+		segmented       bool
 		finish          int
 		token           string
 		change          string
@@ -37,6 +38,7 @@ func TestAutoContinuationPolicy(t *testing.T) {
 		wantError       bool
 	}{
 		{name: "default-enabled-explicit", finish: 22, token: "next", wantCalls: 2, wantFinish: "stop"},
+		{name: "default-enabled-segmented", segmented: true, finish: 22, token: "next", wantCalls: 2, wantFinish: "stop"},
 		{name: "default-enabled-max-tokens", finish: 2, token: "next", wantCalls: 2, wantFinish: "stop"},
 		{name: "enabled-requires-token", finish: 22, wantCalls: 1, wantError: true},
 		{name: "disabled-explicit", disabled: true, finish: 22, token: "next", wantCalls: 1, wantFinish: "continuation"},
@@ -48,6 +50,7 @@ func TestAutoContinuationPolicy(t *testing.T) {
 		{name: "disable-before-next-max-tokens", finish: 2, token: "next", change: "disable", wantCalls: 1, wantFinish: "continuation"},
 		{name: "disable-before-missing-token-check", finish: 22, change: "disable", wantCalls: 1, wantFinish: "continuation"},
 		{name: "disable-in-continuation-observer", finish: 22, token: "next", change: "observer", wantCalls: 1, wantFinish: "continuation"},
+		{name: "disable-in-segmented-continuation-observer", segmented: true, finish: 22, token: "next", change: "observer", wantCalls: 1, wantFinish: "continuation"},
 		{name: "enabling-does-not-upgrade-single-round", disabled: true, finish: 22, token: "next", change: "enable", wantCalls: 1, wantFinish: "continuation"},
 		{name: "no-max-capability-explicit", noMaxCapability: true, finish: 22, token: "next", wantCalls: 2, wantFinish: "stop"},
 		{name: "no-max-capability-max-tokens", noMaxCapability: true, finish: 2, token: "next", wantCalls: 1, wantFinish: "max_tokens"},
@@ -64,27 +67,37 @@ func TestAutoContinuationPolicy(t *testing.T) {
 				if calls == 1 && request.continuationProof != "" || calls == 2 && request.continuationProof != "!first-round" {
 					t.Fatalf("continuation did not reuse its first-round proof: %q", request.continuationProof)
 				}
+				wireBody := rpc.Body
+				if test.segmented {
+					if len(wireBody) != 0 || rpc.ProofPart < 0 || rpc.ProofPart >= len(rpc.BodyParts) || string(rpc.BodyParts[rpc.ProofPart]) != "null" {
+						t.Fatalf("segmented round %d lost its proof slot: %d bytes, proof part %d of %d", calls, len(wireBody), rpc.ProofPart, len(rpc.BodyParts))
+					}
+					if rpc.Meta == nil || rpc.Meta.LastUserPrompt != "hello" || rpc.Meta.LastUserInlineImgs != 1 {
+						t.Fatalf("segmented round %d lost its metadata: %+v", calls, rpc.Meta)
+					}
+					wireBody = bytes.Join(rpc.BodyParts, nil)
+				}
 				var wire []any
-				if err := json.Unmarshal(rpc.Body, &wire); err != nil {
+				if err := json.Unmarshal(wireBody, &wire); err != nil {
 					t.Fatal(err)
 				}
 				settings := wire[3].([]any)
 				if test.noMaxCapability && valueAt(settings, 3) != nil {
-					t.Fatalf("request sent max output tokens without capability 64: %s", rpc.Body)
+					t.Fatalf("request sent max output tokens without capability 64: %s", wireBody)
 				}
 				if test.disabled {
 					if valueAt(wire, 10) != float64(1) || valueAt(settings, 45) != nil || valueAt(wire, 16) != nil {
-						t.Fatalf("disabled request declared continuation: %s", rpc.Body)
+						t.Fatalf("disabled request declared continuation: %s", wireBody)
 					}
 					if !test.noMaxCapability && valueAt(settings, 3) != float64(continuationRoundTokens) {
 						t.Fatalf("disabled request exceeded single-round limit: %v", valueAt(settings, 3))
 					}
 				} else {
 					if valueAt(wire, 10) != nil || valueAt(settings, 45) != float64(1) {
-						t.Fatalf("enabled request lost continuation flags: %s", rpc.Body)
+						t.Fatalf("enabled request lost continuation flags: %s", wireBody)
 					}
 					if calls == 2 && (valueAt(wire, 16) != "next" || !test.noMaxCapability && valueAt(settings, 3) != float64(2*continuationRoundTokens)) {
-						t.Fatalf("next round lost token or cumulative limit: %s", rpc.Body)
+						t.Fatalf("next round lost token or cumulative limit: %s", wireBody)
 					}
 				}
 				candidate := make([]any, 9)
@@ -110,6 +123,10 @@ func TestAutoContinuationPolicy(t *testing.T) {
 			request := GenerateRequest{
 				Model: "test", Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "hello"}}}},
 				Config: GenerationConfig{MaxOutputTokens: &limit},
+			}
+			if test.segmented {
+				image := NewLazyBlob("image/png", bytes.Repeat([]byte("YWJj"), 1024))
+				request.Contents[0].Parts = append(request.Contents[0].Parts, Part{InlineData: image})
 			}
 			entry := modelEntry{defaults: GenerationDefaults{MaxOutputTokens: continuationRoundTokens, MaxOutputTokensSupported: !test.noMaxCapability, ContinuedOutputTokens: limit}}
 			ctx := t.Context()

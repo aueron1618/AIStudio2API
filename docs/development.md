@@ -515,6 +515,8 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 | `FIRST_EVENT_HEDGE_MODELS` | 发起备用请求的模型 ID，逗号分隔；仍受空闲 Worker 和单账户并发预算约束 | `gemini-4-argon` |
 | `FIRST_EVENT_TIMEOUT` | `off` 或正整数秒；每次尝试从取得账户起到首个语义事件独立计时，到时取消并换号，计入换号上限、不冷却账户，无可换账户时返回 504；不适用于后台请求或 Agent 目标 | `off` |
 | `WAA_BACKEND` | WAA 后端 `camoufox` 或 `spidermonkey`，旧配置 `go` 自动迁移 | `spidermonkey` |
+| `CAMOUFOX_HEADED` | 以可见窗口启动 Camoufox；无图形界面时按无头运行 | `false` |
+| `CAMOUFOX_BROWSER_MODE` | `isolated` 为每个账户独立浏览器，`shared` 在共享浏览器中隔离各账户；有头模式使用 `isolated` | `isolated` |
 | `MEDIA_OUTPUT` | Chat Completions 与 Messages 正文中生成媒体的引用方式 `inline` 或 `url` | `inline` |
 | `MEDIA_BASE_URL` | 媒体 URL 的服务地址，`http` 或 `https`；留空时取请求的协议与 Host | 空 |
 
@@ -528,7 +530,7 @@ Camoufox 运行中与服务的 WebDriver BiDi 连接断开时，服务最多等 
 
 | 字段 | 语义 |
 | --- | --- |
-| `auth_states`、`waa_backend` | 下次启动生成服务时读取；仅在服务运行中且配置不同时需要重启生成服务 |
+| `auth_states`、`waa_backend`、`camoufox_headed`、`camoufox_browser_mode` | 下次启动生成服务时读取；仅在服务运行中且相关配置不同时需要重启生成服务 |
 | `proxy` | 保存后更新默认代理与代理池；受影响的 Worker 等在途请求完成后再换绑 |
 | `init_timeout`、`request_timeout` | 新启动的 Worker 和新请求使用保存后的超时值，不重置正在进行的计时 |
 | `warm_worker_limit`、`max_active_workers`、`warm_startup_concurrency`、`per_account_concurrency` | 保存后立即作用于当前生成服务的容量参数 |
@@ -675,8 +677,10 @@ Worker 容量由热池目标、活动上限和单账户并发共同约束。冷�
 
 - `ROUTING_STRATEGY=round-robin` 在同一模型或方法范围内优先选择未用过、其次最久未用的合格账户与通道组合。服务启动时从请求账本恢复最近使用时间和当前配额日的请求数；这是本机使用历史，不是上游剩余额度
 - `fill-first` 持续使用 `ACCOUNT_ORDER` 顺序（未列出的账户在后并按 ID 排序）中的首个可用账户，并在并发槽位用满、冷却或不可用时切换
-- 带内联附件的生成请求优先选择已上传其中最多附件的账户，该账户并发槽位用满、冷却或不可用时再按策略选择
+- `fill-first` 时，需同步上传到 Drive 的大附件优先使用已经持有对应 Drive 缓存的合格账户；轮询不因这类附件固定账户
 - 已有生成请求在等待或生成 WAA proof（Camoufox 后端界面运行时到页面发出请求为止）的账户排在其余已就绪账户之后：会话粘性没有指定账户时，请求按策略先在没有 proof 排队的账户中选择，都在排队时再在全部有空槽位的账户中选择
+- 超过 8 MiB 的附件把已知没有 Drive 的账户排到最后
+- 后台启动失败的账户 1 分钟内不再后台启动
 
 上游通道：
 
@@ -904,7 +908,7 @@ npm run build
 - `npm run typecheck` 由 vue-tsc 检查脚本与模板类型
 - `npm run format:check` 由 Oxfmt 检查格式
 
-Vite+ 将生产产物写入 `internal/webui/dist`，脚本、样式与 SVG 以 gzip 压缩后只保留 `.gz` 文件，`index.html` 与字体保持原样；KaTeX 经 `web/src/playground/katex.scss` 只打包 woff2 字体。管理端通过本机 `/api` 路由管理生成服务、日志、账户、配置、模型冷却、活动请求和 SSE 状态事件；认证状态与 WAA 对象只保存在服务端。
+Vite+ 将生产产物写入 `internal/webui/dist`，静态资源以 zstd 压缩后只保留 `.zst` 文件，`index.html` 与 woff2 字体保持原样；KaTeX 经 `web/src/playground/katex.scss` 只打包 woff2 字体。管理端通过本机 `/api` 路由管理生成服务、日志、账户、配置、模型冷却、活动请求和 SSE 状态事件；认证状态与 WAA 对象只保存在服务端。
 
 管理端提供简体中文、繁體中文、English、日本語、한국어、Français 与 Deutsch：
 
@@ -934,8 +938,8 @@ Vite+ 将生产产物写入 `internal/webui/dist`，脚本、样式与 SVG 以 g
 
 `internal/webui/embed.go` 使用 `//go:embed dist`，Go 构建前必须生成当前前端产物。管理端的静态文件与 `/api` 响应：
 
-- 静态文件由 `statigz` 返回，接受 gzip 的客户端直接收到 `.gz` 内容，其余客户端收到解压后的内容
-- `/assets/` 下文件名带内容哈希的静态文件带 `Cache-Control: public, max-age=31536000, immutable`；其余页面与静态文件带 `Cache-Control: no-store`，对带 `If-None-Match` 的请求也返回完整正文
+- 预压缩的 `.zst` 静态文件按 `Accept-Encoding` 返回：接受 zstd 的客户端直接收到 `.zst` 内容；接受 gzip 而不接受 zstd 的客户端收到由解压原文首次压出并缓存在内存的 gzip 内容；其余客户端收到解压后的原文；响应带对应的 `Content-Encoding` 与 `Vary: Accept-Encoding`
+- `/assets/` 下文件名带内容哈希的静态文件带 `Cache-Control: public, max-age=31536000, immutable`；其余页面与静态文件带 `Cache-Control: no-cache` 与 ETag（随编码变化的资源为弱 ETag，其余为强 ETag），`If-None-Match` 命中时返回 304
 - 入口页的内联脚本在资源载入失败、入口模块解析失败或 `vite:preloadError` 时，以 `cache: reload` 重新取回本页的 `/assets/` 资源后重载，30 秒内只重试一次
 - `/api` 的 JSON、CSV 与事件流响应同样以 gzip 返回给接受 gzip 的客户端，事件流每个事件写出后随即刷新
 - 管理端从 `/api/events` 接收 `status`、`models`、`accounts`、`account_tasks`、`log`、`cooldowns` 和 `request` 事件
@@ -1108,7 +1112,7 @@ Linux 命令行版与 Docker 镜像中的程序由 `zig cc` 以 musl 静态链�
 发布流程：
 
 - 推送 `v*` 版本标签后自动创建 Release 并附上这些发布包；含 `-` 的标签发布为预发布版本
-- 推送 `main` 或 `v*` 标签时，linux/amd64 与 linux/arm64 各用一个原生 runner。每个 runner 下载同次 `build-linux` 的对应架构发行包，再用 Bake 一次构建 `full` 和 `slim`，分别对应 Dockerfile 的 `release` 和 `release-slim`，不重复编译前端或 Go。本地从源码构建完整版时不指定 `--target`，精简版用 `--target slim`；两者都支持 `--build-arg VERSION=...`
+- 推送 `v*` 标签时，linux/amd64 与 linux/arm64 各用一个原生 runner。每个 runner 下载同次 `build-linux` 的对应架构发行包，再用 Bake 一次构建 `full` 和 `slim`，分别对应 Dockerfile 的 `release` 和 `release-slim`，不重复编译前端或 Go。本地从源码构建完整版时不指定 `--target`，精简版用 `--target slim`；两者都支持 `--build-arg VERSION=...`
 - 两种镜像分别在 Debian 和 Alpine 中安装证书与时区数据；无浏览器目标跳过 Camoufox 下载和 GUI 依赖，内置浏览器目标按程序下载器的版本和 SHA-256 校验值预装上游 Linux 主包及独立 Windows 字体分包，不自行裁剪或重打包，并安装 fontconfig、Xvfb 与软件 GL。Compose 不固定 `TZ`，默认 UTC，保留管理登录及缺少 `ADMIN_PASSWORD` / `PROXY_API_KEY` 拒绝启动的校验
 - 层缓存按架构与变体隔离。每个 runner 上传一个 digest artifact，内含 `full/` 和 `slim/` 两个目录；同一个 `docker-manifest` 任务按目录分别发布到本仓库 GHCR（本 fork 为 `ghcr.io/aueron1618/aistudio2api`）。`main` push 发布 `latest` / `main-<6位SHA>` 与 `slim` / `main-<6位SHA>-slim`；正式 tag 发布 `vX.Y.Z` / `X.Y.Z` 与 `vX.Y.Z-slim` / `X.Y.Z-slim` 并更新 `latest` / `slim`。预发布也保留各自的版本标签，但不覆盖滚动标签
 - 每个架构在发布 digest artifact 前以 `--network none --read-only` 容器运行 CLI 帮助和镜像内容检查；两种镜像都检查证书与时区，内置版校验 Windows 字体、fontconfig 配置及 Xvfb，精简版（Alpine `slim`）确认未设置 `CAMOUFOX_PATH` 且没有 `/opt/camoufox`。每种 manifest 必须恰好收集本变体的两个架构 digest 才发布，避免混入另一种版本

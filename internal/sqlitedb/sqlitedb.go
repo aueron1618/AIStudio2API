@@ -13,10 +13,8 @@ import (
 	"github.com/mattn/go-sqlite3"
 )
 
-// driverName 是每个连接都设置好日志与等待参数的 SQLite 驱动名
 const driverName = "sqlite3_aistudio2api"
 
-// connectPragmas 是每个新连接执行的设置
 const connectPragmas = `PRAGMA busy_timeout = 10000;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -53,7 +51,6 @@ func OpenWithMigration(path string, schema string, statements int, migrate func(
 	return db, nil
 }
 
-// useIncrementalVacuum 在同一连接上把不是增量收缩的库设为增量收缩并整理一次
 func useIncrementalVacuum(db *sql.DB) error {
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
@@ -218,7 +215,6 @@ func addMissingColumns(defined *sql.DB, db schemaDatabase, table string) error {
 	return nil
 }
 
-// quoteIdentifier 返回双引号括起的 SQL 标识符
 func quoteIdentifier(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }

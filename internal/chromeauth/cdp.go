@@ -58,7 +58,6 @@ func ReadCDPBrowser(ctx context.Context, address string) (CDPBrowser, error) {
 	return browser, nil
 }
 
-// cdpSession 在一条浏览器级 CDP 连接上依次发送命令
 type cdpSession struct {
 	conn *websocket.Conn
 	id   int

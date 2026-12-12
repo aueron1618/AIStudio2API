@@ -19,7 +19,6 @@ const { t } = useI18n()
 const textarea = ref<HTMLTextAreaElement>()
 const dragging = ref(false)
 
-// resize 让输入框随内容增高，超过 210 px 后在框内滚动
 function resize(): void {
   const element = textarea.value!
   element.style.height = 'auto'
@@ -28,13 +27,11 @@ function resize(): void {
 
 watch(draft, () => void nextTick(resize))
 
-// submit 运行或停止
 function submit(): void {
   if (props.running) emit('stop')
   else if (props.canRun) emit('run')
 }
 
-// defaultTooltip 是运行按钮的默认悬停提示
 const defaultTooltip = useRunTooltip(() => props.running)
 
 // onKeydown 与官网 ms-prompt-box 一致：Escape 失焦，生成中或不能运行时快捷键不起作用，否则按提交键运行
@@ -52,20 +49,26 @@ function onKeydown(event: KeyboardEvent): void {
 
 function onDrop(event: DragEvent): void {
   dragging.value = false
+  if (!props.acceptFiles || props.running) return
+  event.preventDefault()
   const files = [...(event.dataTransfer?.files ?? [])]
-  if (files.length > 0 && !props.running) emit('files', files)
+  if (files.length > 0) emit('files', files)
 }
 </script>
 
 <template>
-  <div class="ms-prompt-box" @dragenter.prevent="dragging = acceptFiles && !running">
+  <div
+    class="ms-prompt-box"
+    :data-file-drop-target="acceptFiles && !running ? '' : undefined"
+    @dragenter.prevent="dragging = acceptFiles && !running"
+    @drop="onDrop"
+  >
     <div
       v-if="acceptFiles"
       class="dragging-overlay"
       :class="{ dragging }"
       @dragover.prevent
       @dragleave="dragging = false"
-      @drop.prevent="onDrop"
     >
       <UiIcon name="addCircle" :size="24" />
       {{ t('pg.dropFiles') }}

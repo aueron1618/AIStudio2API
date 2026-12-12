@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
+import { mountSetup } from '@/test-component'
 import type { Model } from '@/types'
 import { generateCode } from './code'
-import { createOpenAIVideo, waitOpenAIVideo } from './media/api'
+import { imageAccept } from './file-types'
+import { createOpenAIVideo, readImage, waitOpenAIVideo } from './media/api'
 import { pageKindOf } from './media/kinds'
 import { generate, protocolCall } from './protocols'
+import { useAudioRecording } from './recording'
 import { countTokensDetailed, publicAPIBase, type GenerateRequest } from './request'
 
 vi.mock('@/desktop', () => ({ keepPage: () => {} }))
@@ -86,6 +89,67 @@ describe('assistant channel selection', () => {
       ).toContain(`https://example.test/proxy/build/v1${suffix}`)
     },
   )
+})
+
+describe('upstream image and transcription inputs', () => {
+  it('sends a Nano Banana reference with its format and the fixed channel', async () => {
+    const reference = new File(['reference'], 'reference.PSD', { type: 'application/octet-stream' })
+    expect(imageAccept.split(',')).toContain('.psd')
+    const inlineData = await readImage(reference)
+    expect(inlineData).toEqual({ mimeType: 'image/vnd.adobe.photoshop', data: 'cmVmZXJlbmNl' })
+
+    const banana: Model = {
+      ...model,
+      id: 'gemini-nano-banana-3',
+      channels: ['playground', 'build'],
+      capabilities: { capability_code_21: true },
+    }
+    expect(pageKindOf(banana)).toBe('chat')
+    const call = protocolCall(
+      'openai-images',
+      banana,
+      banana.id,
+      'live-key',
+      { ...request, contents: [{ role: 'user', parts: [{ text: 'edit' }, { inlineData }] }] },
+      false,
+      images,
+      undefined,
+      undefined,
+    )
+    expect(call.path).toBe('/v1/images/edits')
+    expect(call.headers.get('authorization')).toBe('Bearer live-key')
+    expect(call.headers.has('content-type')).toBe(false)
+    const form = call.body as FormData
+    expect(form.get('model')).toBe(banana.id)
+    const image = form.get('image[]') as File
+    expect(image.type).toBe(inlineData.mimeType)
+    await expect(image.text()).resolves.toBe('reference')
+  })
+
+  it('leaves the recording model to the service on the Playground transcription route', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ text: '  transcribed  ' }))
+    vi.stubGlobal('fetch', fetchMock)
+    const recording = mountSetup<Pick<ReturnType<typeof useAudioRecording>, 'transcribe'>>(
+      { setup: () => useAudioRecording(() => {}) },
+      {},
+    )
+    try {
+      await expect(
+        recording.state.transcribe(new Blob(['audio'], { type: 'audio/webm' })),
+      ).resolves.toBe('transcribed')
+      const [path, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+      expect(path).toBe('/v1/audio/transcriptions')
+      expect((init.headers as Headers).get('authorization')).toBe('Bearer live-key')
+      expect(init.method).toBe('POST')
+      const form = init.body as FormData
+      expect(form.has('model')).toBe(false)
+      const audio = form.get('file') as File
+      expect(audio.type).toBe('audio/webm')
+      await expect(audio.text()).resolves.toBe('audio')
+    } finally {
+      recording.unmount()
+    }
+  })
 })
 
 describe('video request preservation', () => {

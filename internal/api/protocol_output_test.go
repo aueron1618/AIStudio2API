@@ -193,7 +193,8 @@ func TestResponseStatePersistenceBoundaries(t *testing.T) {
 				store := newResponseStateStore(capture)
 				object := json.RawMessage(fmt.Sprintf(`{"id":"node","status":%q}`, status))
 				input := json.RawMessage(`{"type":"text","text":"question"}`)
-				state := responseState{Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "question"}}}}}
+				lazy := aistudio.NewLazyBlob("image/png", []byte("AQI="))
+				state := responseState{Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "question"}, {InlineData: lazy}}}}}
 				if kind == "response" {
 					state.Record = &responseRecord{Model: "model", Shell: object, Background: true, Stream: &streamLog{}}
 				} else {
@@ -213,6 +214,11 @@ func TestResponseStatePersistenceBoundaries(t *testing.T) {
 				history, ok := restored.Load("node")
 				if !ok || len(history.Contents) != 1 || history.Contents[0].Parts[0].Text != "question" {
 					t.Fatal("restart lost continuation contents")
+				}
+				parts := history.Contents[0].Parts
+				if len(parts) != 2 || parts[1].InlineData == nil || parts[1].InlineData.MIME != "image/png" ||
+					!bytes.Equal(parts[1].InlineData.Bytes(), []byte{1, 2}) || len(lazy.Data) != 0 {
+					t.Fatal("persisting a lazy attachment changed the live blob or lost restored data")
 				}
 				if kind == "response" {
 					if history.Model != "model" {

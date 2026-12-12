@@ -15,7 +15,6 @@ export interface LiveServerMessage {
   code?: string
 }
 
-// openLiveSocket 连接本服务的 /v1/live，API key 经 URL 参数传递
 export function openLiveSocket(modelID: string): WebSocket {
   const url = new URL(`${publicAPIBase(modelID)}/live`, window.location.href)
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'

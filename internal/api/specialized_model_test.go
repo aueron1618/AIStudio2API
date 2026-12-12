@@ -23,10 +23,11 @@ import (
 )
 
 type specializedModelCall struct {
-	kind, model string
-	channel     aistudio.Channel
-	generated   aistudio.GenerateRequest
-	bidi        aistudio.BidiRequest
+	kind, model   string
+	channel       aistudio.Channel
+	generated     aistudio.GenerateRequest
+	bidi          aistudio.BidiRequest
+	transcription aistudio.GenerationConfig
 }
 
 type specializedModelService struct {
@@ -101,7 +102,7 @@ func (service *specializedModelService) GenerateVideo(ctx context.Context, reque
 }
 
 func (service *specializedModelService) Transcribe(ctx context.Context, request aistudio.TranscriptionRequest) (aistudio.TranscriptionResult, error) {
-	service.record(ctx, specializedModelCall{kind: "transcribe", model: request.Model})
+	service.record(ctx, specializedModelCall{kind: "transcribe", model: request.Model, transcription: request.Config})
 	if request.Emit != nil {
 		if err := request.Emit(aistudio.Event{Kind: aistudio.EventText, Text: "source"}); err != nil {
 			return aistudio.TranscriptionResult{}, err
@@ -113,6 +114,53 @@ func (service *specializedModelService) Transcribe(ctx context.Context, request 
 func (service *specializedModelService) OpenBidi(ctx context.Context, request aistudio.BidiRequest) (*aistudio.BidiSession, error) {
 	service.record(ctx, specializedModelCall{kind: "bidi", model: request.Model, bidi: request})
 	return nil, fmt.Errorf("offline bidi fixture")
+}
+
+func TestOpenAITranscriptionMultipartOptions(t *testing.T) {
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	for key, values := range map[string][]string{
+		"language":          {"en"},
+		"languages[]":       {"en", "de"},
+		"languages":         {`["auto","fr"]`},
+		"custom_vocabulary": {`["alpha","beta"]`},
+		"keywords[]":        {"beta", "gamma"},
+		"source_text":       {"original text"},
+		"temperature":       {"0"},
+	} {
+		for _, value := range values {
+			if err := form.WriteField(key, value); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	file, err := form.CreateFormFile("file", "sample.wav")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write(pcmWAV([]byte{0, 0, 1, 0}, 24000, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := form.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", &body)
+	request.Header.Set("Content-Type", form.FormDataContentType())
+	service, admin := &specializedModelService{}, &modelLogAdmin{}
+	response := httptest.NewRecorder()
+	NewHandler(service, Config{Admin: admin}).ServeHTTP(response, request)
+	calls := service.snapshot()
+	if response.Code != http.StatusOK || len(calls) != 1 || calls[0].model != aistudio.DefaultTranscriptionModel || calls[0].channel != aistudio.ChannelPlayground {
+		t.Fatalf("status=%d calls=%+v body=%s", response.Code, calls, response.Body)
+	}
+	config := calls[0].transcription.TranscriptionConfig
+	if config == nil || !config.SmartTranscription || config.SourceText != "original text" ||
+		!slices.Equal(config.LanguageCodes, []string{"en", "de", "fr"}) || !slices.Equal(config.CustomVocabulary, []string{"alpha", "beta", "gamma"}) {
+		t.Fatalf("transcription config = %+v", config)
+	}
+	if recorded := admin.entry.Parameters; recorded == nil || len(recorded.Client) != 1 || recorded.Client["temperature"] != float64(0) {
+		t.Fatalf("logged parameters = %+v, want only the provided temperature", recorded)
+	}
 }
 
 func TestSpecializedModelAliases(t *testing.T) {

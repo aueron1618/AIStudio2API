@@ -21,10 +21,12 @@ import (
 
 const pageFixtureModels = `[[["models/fixture",null,"v1","Fixture",null,1024,256,["generateContent"]]]]`
 
+var pageFixtureChatModels = `[[["models/fixture",null,"v1","Fixture",null,1024,256,["generateContent"],` + strings.Repeat("null,", 56) + `[1]],["models/default-fixture",null,"v1","Default",null,1024,256,["generateContent"],` + strings.Repeat("null,", 56) + `[1]]]]`
+
 const pageFixtureBundle = "https://www.gstatic.com/boq-makersuite/_/js/k=boq-makersuite.MakerSuite.en_US.fixture/exm=_b/m=_b"
 
 const pageFixtureDocument = `<html lang="en"><head><script>var flags = {"WIu0Nc":"fixture-key"};</script>
-<script type="application/json">{"cfb2h":"fixture","goX6ee":[1],"TSDtV":"%.@.[[null,null,\"fixture\"]]]","UUFaWc":"%.@.1]","S6lZl":1}</script>
+<script type="application/json">{"cfb2h":"fixture","goX6ee":[1],"TSDtV":"%.@.[[null,[[45863024,null,null,null,\"models/default-fixture\"]]]]]","UUFaWc":"%.@.1]","S6lZl":1}</script>
 <link rel="stylesheet" href="/styles.css"><link rel="preload" as="script" href="/bundle.js"><script src="/bundle.js"></script>
 <link rel="preload" as="script" href="` + pageFixtureBundle + `"><script src="` + pageFixtureBundle + `"></script>
 <link rel="icon" href="/icon.png" sizes="16x16"></head><body></body></html>`
@@ -87,7 +89,7 @@ func pageFixtureRoundTrip(t *testing.T, source string, observe func(*http.Reques
 		body := "[]"
 		switch {
 		case strings.HasSuffix(request.URL.Path, "/prompts/new_chat"):
-			if request.URL.Query().Get("temporary") != "true" || request.URL.Query().Get("model") != "fixture" || !strings.HasPrefix(request.URL.Path, "/u/3/") {
+			if request.URL.Query().Get("temporary") != "true" || !strings.HasPrefix(request.URL.Path, "/u/3/") {
 				t.Errorf("cold-start URL = %s", request.URL)
 			}
 			body = pageFixtureDocument
@@ -100,7 +102,7 @@ func pageFixtureRoundTrip(t *testing.T, source string, observe func(*http.Reques
 			case "GetAiStudioBenefitTier":
 				body = "[1]"
 			case "ListModels":
-				body = pageFixtureModels
+				body = pageFixtureChatModels
 			}
 		case request.URL.Path == "/styles.css" || request.URL.Path == "/bundle.js" || request.URL.Path == "/icon.png":
 			response.Header.Set("Cache-Control", "max-age=3600")
@@ -112,7 +114,7 @@ func pageFixtureRoundTrip(t *testing.T, source string, observe func(*http.Reques
 		case strings.HasSuffix(request.URL.Path, "/m="+starterModule):
 			response.Header.Set("Cache-Control", "max-age=3600")
 			body = `var fixtureModels=["models/fixture"];var series={id:"fixture",type:"text",Ek:a=>fixtureModels.includes(a.getName()),yl:[{title:"Fixture"}]};`
-		case strings.HasSuffix(request.URL.Path, "/m="+starterDependency), request.URL.String() == feedbackScript:
+		case strings.HasSuffix(request.URL.Path, "/m="+starterDependency), strings.HasSuffix(request.URL.Path, "/m="+starterFollowup), request.URL.String() == feedbackScript:
 			body = "script"
 		case request.URL.String() == gapiLoaderScript:
 			body = `h:"m;/_/scs/abc-static/_/js/k=fixture/d=1/rs=fixture/m=__features__",le:["fixture"]`
@@ -120,7 +122,7 @@ func pageFixtureRoundTrip(t *testing.T, source string, observe func(*http.Reques
 			body = "script"
 		case strings.HasPrefix(request.URL.String(), cookieBarConfig):
 			body = `{"content":{"mainText":"[This site] uses cookies","moreText":"Learn more","moreUrl":"https://policies.google.com/technologies/cookies"}}`
-		case request.URL.String() == lockupImage || request.URL.String() == googleLogoImage || request.URL.String() == thinkingImage:
+		case request.URL.String() == lockupImage || request.URL.String() == lockupDarkImage || request.URL.String() == googleLogoImage:
 			response.Header.Set("Content-Type", "image/svg+xml")
 			body = "image"
 		case request.URL.Host == "play.google.com" && request.URL.Path == "/log":
@@ -156,7 +158,7 @@ func TestGoPageOwnsTelemetryLifetime(t *testing.T) {
 		runtime.elements.pageEvent(veRun, time.Now(), nil)
 		runtime.elements.mu.Unlock()
 		runtime.elements.after(time.Now().Add(time.Hour), func() { t.Error("page element callback outlived page") })
-		runtime.vitals = newPageVitals(runtime.sendClearcut, runtime.after, runtime.stopTimer, pageTelemetry{}, "en-US", time.UTC, time.Now(), map[string]any{"responseStart": 0, "loadEventEnd": 0}, "/prompts/new_chat")
+		runtime.vitals = newPageVitalsState(runtime.sendClearcut, runtime.after, runtime.stopTimer, pageTelemetry{}, "en-US", time.UTC, time.Now(), map[string]any{"responseStart": 0, "loadEventEnd": 0}, "/prompts/new_chat", pageVitalsState{cookieBar: true})
 		runtime.serviceStreamz = newStreamzReporter("en-US", time.UTC, func(body []byte) { runtime.sendClearcut(clearcutPlain, body) }, nil)
 		runtime.serviceStreamz.record(streamzRecord{metric: "wrl", labels: []any{"Create"}, value: 1})
 		runtime.sendClearcut(clearcutPlain, []byte(`[]`))
@@ -231,8 +233,11 @@ func TestGoPageColdStartCatalogAndReloadCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := runtime.PageCatalog()
-	if string(page.Logging) != `["logging-fixture"]` || string(page.Tier) != "[1]" || string(page.Models) != pageFixtureModels {
+	if string(page.Logging) != `["logging-fixture"]` || string(page.Tier) != "[1]" || string(page.Models) != pageFixtureChatModels || page.DefaultModel != "models/default-fixture" {
 		t.Fatalf("cold-start catalog = %+v", page)
+	}
+	if !strings.HasSuffix(runtime.pageURL, "?temporary=true&model=fixture") || runtime.PageModel() != "fixture" {
+		t.Fatalf("explicit startup model lost: %s, %s", runtime.pageURL, runtime.PageModel())
 	}
 	headers, err := runtime.ProtocolHeaders(t.Context())
 	if err != nil || headers.Get("X-Goog-Api-Key") != "fixture-key" || headers.Get("X-Goog-Authuser") != "3" || headers.Get("X-Goog-Ext-519733851-Bin") == "" || headers.Get("X-Aistudio-Visit-Id") == "" {
@@ -244,8 +249,11 @@ func TestGoPageColdStartCatalogAndReloadCache(t *testing.T) {
 	}
 	next := nextRuntime.(*goWAARuntime)
 	defer next.Close()
-	if next.vm == runtime.vm || next.session != runtime.session || next.pageCache != runtime.pageCache || next.client != runtime.client {
+	if next.vm == runtime.vm || next.session != runtime.session || next.pageCache != runtime.pageCache || next.client != runtime.client || next.storage != runtime.storage || next.windowID != runtime.windowID {
 		t.Fatal("reload did not isolate the VM while retaining the account session/cache")
+	}
+	if !strings.HasSuffix(next.pageURL, "?temporary=true") || next.PageModel() != "default-fixture" {
+		t.Fatalf("reload forced the previous URL model: %s, %s", next.pageURL, next.PageModel())
 	}
 	if next.headers.Get("X-Aistudio-Visit-Id") == headers.Get("X-Aistudio-Visit-Id") {
 		t.Fatal("reload reused the old page visit ID")
@@ -255,6 +263,12 @@ func TestGoPageColdStartCatalogAndReloadCache(t *testing.T) {
 	}
 	if proof, _, err := next.RunProof(t.Context(), "digest", "hello", nil); err != nil || proof != "!fixture" {
 		t.Fatalf("closing the old page damaged the replacement: %q, %v", proof, err)
+	}
+	if transport.closed.Load() != 0 {
+		t.Fatal("retiring one page closed the replacement's shared HTTP client")
+	}
+	if err := next.Close(); err != nil || transport.closed.Load() != 1 {
+		t.Fatalf("last page did not close the shared HTTP client exactly once: %v, %d", err, transport.closed.Load())
 	}
 	mu.Lock()
 	defer mu.Unlock()

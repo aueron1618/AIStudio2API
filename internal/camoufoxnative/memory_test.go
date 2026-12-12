@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -17,14 +18,22 @@ import (
 )
 
 func TestHeadlessMemoryPreferences(t *testing.T) {
-	prefs := headlessPreferences()
-	if prefs["dom.ipc.processPrelaunch.enabled"] != false || prefs["browser.cache.memory.capacity"] != 16*1024 {
+	prefs, err := firefoxPreferences("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{Headless: true, SharedBrowser: true, StorageStatePath: filepath.Join(t.TempDir(), "storage-state.json")}
+	applyLaunchPreferences(prefs, nil, opts, runtime.GOOS)
+	if prefs["dom.ipc.processPrelaunch.enabled"] != false || prefs["browser.cache.memory.enable"] != false ||
+		prefs["image.mem.surfacecache.max_size_kb"] != 32*1024 || prefs["browser.sessionhistory.max_total_viewers"] != 0 {
 		t.Fatal("headless workers need bounded idle resources")
 	}
-	if prefs["layout.frame_rate"] != interactiveFrameRate || prefs["gfx.display.frame-rate-divisor"] != 1 {
+	active := containerRenderStateExpr(10, "fixture", true, interactiveFrameRate, 1)
+	if prefs["layout.frame_rate"] != interactiveFrameRate || !strings.Contains(active, `"gfx.display.frame-rate-divisor", 1`) {
 		t.Fatal("headless workers must start at the interactive frame rate before becoming idle")
 	}
-	if !strings.Contains(idleRenderingExpression, "frame-rate-divisor', "+strconv.Itoa(idleFrameDivisor)) || !strings.Contains(idleRenderingExpression, "renderLayers = false") {
+	idle := containerRenderStateExpr(10, "fixture", false, interactiveFrameRate, interactiveFrameRate)
+	if !strings.Contains(idle, `"gfx.display.frame-rate-divisor", `+strconv.Itoa(interactiveFrameRate)) || !strings.Contains(idle, "renderLayers = false") {
 		t.Fatal("ready headless workers must retain idle division and stop rendering")
 	}
 	for key, value := range prefs {
@@ -41,7 +50,8 @@ func TestHeadlessMemoryPreferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := base["browser.cache.memory.capacity"]; ok {
+	applyLaunchPreferences(base, nil, Options{}, runtime.GOOS)
+	if _, ok := base["image.mem.surfacecache.max_size_kb"]; ok {
 		t.Fatal("headed login must keep its default cache preferences")
 	}
 	if _, ok := base["gfx.display.frame-rate-divisor"]; ok {
@@ -108,7 +118,7 @@ func mockProtectedXHR(t *testing.T) *protectedTestVM {
 		t.Fatal(err)
 	}
 	t.Cleanup(cx.Close)
-	global, err := cx.NewGlobal(0, "UTC")
+	global, err := cx.NewGlobal(0, "UTC", "en-US")
 	if err != nil {
 		t.Fatal(err)
 	}

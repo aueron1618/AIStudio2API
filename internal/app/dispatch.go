@@ -10,14 +10,15 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// dispatchQueue 按到达先后记录正在取号的请求，可用账户重叠的同条件请求按到达先后取用共同的账户
+// dispatchQueue 按到达先后协调取号请求，可用账户重叠的同条件请求按 FIFO 取用共同账户
+// mu 保护 waiters 切片及各 waiter 的 selection 和 starting 字段
 type dispatchQueue struct {
 	mu      sync.Mutex
 	pool    *aistudio.AccountPool
 	waiters []*dispatchWaiter
 }
 
-// dispatchWaiter 表示一个正在取号的请求
+// dispatchWaiter 表示一个正在取号的请求，wake 为缓冲 1 的唤醒通道以合并重复信号
 type dispatchWaiter struct {
 	ctx       context.Context
 	selection aistudio.AccountSelection

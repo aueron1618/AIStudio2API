@@ -1,6 +1,5 @@
 import type { TranslationKey } from './zh-CN'
 
-// messages 是界面文案与管理接口错误码文案
 export const messages: Record<TranslationKey, string> = {
   'accounts.drainingRequests': '중지 중 · 요청 {count}개 대기',
   'accounts.draining': '중지 중 · 마무리하는 중',
@@ -316,6 +315,21 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.selectedCount': '{count}개 선택됨',
   'accounts.totalCount': '계정 {count}개',
   'accounts.totalCountOne': '계정 1개',
+  'accounts.sort': '정렬',
+  'accounts.sortName': '이름',
+  'accounts.sortAdded': '추가일',
+  'accounts.sortState': '상태',
+  'accounts.sortTier': '등급',
+  'accounts.sortClickAgain': '다시 클릭: {direction}',
+  'accounts.sortNameAsc': 'A → Z',
+  'accounts.sortNameDesc': 'Z → A',
+  'accounts.sortAddedAsc': '오래된 순',
+  'accounts.sortAddedDesc': '최신 순',
+  'accounts.sortStateAsc': '조치 필요 우선',
+  'accounts.sortStateDesc': '준비됨 우선',
+  'accounts.sortTierAsc': 'Ultra 우선',
+  'accounts.sortTierDesc': 'Free 우선',
+  'accounts.addedDate': '{date} 추가',
   'accounts.bulk': '일괄 작업',
   'accounts.bulkEnabled': '계정 {count}개를 사용 설정했습니다. {failed}개 실패',
   'accounts.bulkDisabled': '계정 {count}개를 사용 중지했습니다. {failed}개 실패',
@@ -407,6 +421,12 @@ export const messages: Record<TranslationKey, string> = {
   'logs.reply': '응답',
   'logs.outputTotal': '출력 합계',
   'logs.averageSpeed': '평균 속도',
+  'logs.speedWarn.buffered':
+    '업스트림이 대부분의 출력을 먼저 생성한 뒤 한꺼번에 반환해 전체 요청 시간 기준으로 계산되었으며 실제 출력 속도보다 낮게 표시됩니다',
+  'logs.speedWarn.stalled':
+    '첫 토큰 이후 출력 도중 긴 멈춤이 발생해 멈춤 시간이 포함되었으며 실제 출력 속도보다 낮게 표시됩니다',
+  'logs.speedNote.whole_request':
+    '업스트림 요청 전송부터 마지막 청크 도착까지의 전체 시간으로 계산되어 첫 토큰 이전 처리 시간이 포함되므로 실제 출력 속도보다 낮게 표시됩니다',
   'logs.firstToken': '첫 토큰',
   'logs.firstTokenShort': '첫 토큰',
   'logs.details': '세부정보',
@@ -658,12 +678,27 @@ export const messages: Record<TranslationKey, string> = {
   'settings.waaBackendSpiderMonkey': 'SpiderMonkey',
   'settings.waaBackendHelp':
     'WAA는 AI Studio가 생성할 때마다 실행하는 검증 프로그램입니다. SpiderMonkey는 서비스 프로세스 안에서 실행해 Camoufox가 필요 없고 계정당 메모리를 약 150MB 사용합니다. Camoufox는 계정마다 백그라운드에서 AI Studio 페이지를 열어 실행하며 계정당 약 0.5GB를 사용하고 처음 사용할 때 다운로드됩니다. 계정 로그인에는 어느 쪽이든 브라우저가 필요',
+  'settings.section.advanced': '고급',
+  'settings.camoufoxOnlyHint':
+    '“실행 및 채널”에서 WAA 백엔드를 Camoufox로 선택하면 사용할 수 있습니다',
+  'settings.camoufoxHeaded': '브라우저 창 표시',
+  'settings.camoufoxHeadedHelp':
+    '켜면 사용 중인 계정마다 브라우저 창을 하나씩 열어 AI Studio 페이지와 대화 진행 상황을 실시간으로 보며 문제를 찾을 수 있습니다. 창을 닫으면 해당 계정이 처리 중인 요청이 중단됩니다. 켜져 있는 동안 프롬프트를 붙여넣기 위해 시스템 클립보드를 사용하므로 복사한 내용이 덮어써질 수 있으며, 창을 최소화하면 브라우저가 페이지 속도를 낮춰 요청이 몇 초 느려집니다. 끄면 백그라운드에서 헤드리스 모드로 실행됩니다',
+  'settings.camoufoxHeadedNoDisplay':
+    '이 기기에는 그래픽 화면이 없어(데스크톱이 없는 Linux 또는 Docker 등) 켜도 헤드리스 모드로 실행됩니다',
+  'settings.camoufoxBrowserMode': '브라우저 인스턴스 방식',
+  'settings.camoufoxBrowserModeHelp':
+    '“계정당 하나”(기본값)는 계정마다 브라우저를 따로 엽니다. “하나의 브라우저 공유”는 여러 계정을 한 브라우저 안에서 서로 격리해 실행하며, 계정이 3개 이상이면 시작이 빠르고 메모리 사용량이 적지만, 여러 요청이 동시에 처리될 때는 “계정당 하나”보다 응답이 느립니다. 계정이 1~2개라면 “계정당 하나”가 더 가볍습니다',
+  'settings.camoufoxBrowserModeIsolated': '계정당 하나',
+  'settings.camoufoxBrowserModeShared': '하나의 브라우저 공유',
+  'settings.camoufoxBrowserModeHeadedNote':
+    '브라우저 창 표시(headed)가 켜져 있으면 계정마다 자체 브라우저를 사용하므로 이 설정이 적용되지 않습니다',
   'settings.helpFor': '{label} 설명',
   'settings.section.runtime': '실행 및 채널',
   'settings.section.models': '모델 및 프로토콜',
   'settings.workerCapacity': 'Worker 용량',
   'settings.workerCapacityHelp':
-    '슬라이더 양 끝은 상주 Worker 수와 최대 한도입니다. 시작 동시성은 콜드 스타트 수를, 계정별 동시성은 동시 요청 수를 제한합니다. 두 백엔드 모두 기본값은 0/1/1/1이며 필요할 때 시작하여 최대 메모리 사용량을 줄입니다',
+    '슬라이더 양 끝은 미리 시작할 Worker 수와 동시에 실행할 수 있는 최대 Worker 수입니다. 미리 시작할 수가 0이면 요청 시 계정이 시작되고 유휴 시간 초과 후 종료됩니다. 시작 동시성은 콜드 스타트 수를, 계정별 동시성은 동시 요청 수를 제한합니다. 두 백엔드 모두 기본값은 0/1/1/1이며 필요할 때 시작하여 최대 메모리 사용량을 줄입니다',
   'settings.capacitySummary': '계정 {accounts}개로 최대 {requests}개 요청 동시 처리',
   'settings.capacitySummaryOne': '계정 1개로 최대 {requests}개 요청 동시 처리',
   'settings.accountOrderDrag': '{account} 드래그하여 순서 변경',
@@ -2447,6 +2482,11 @@ export const messages: Record<TranslationKey, string> = {
   'usage.duration': '소요 시간',
   'usage.durationHelp': '성공한 요청이 서비스에 도착한 뒤 응답이 끝날 때까지 걸린 시간',
   'usage.firstEvent': '첫 이벤트',
+  'usage.lastOutput': '마지막 출력',
+  'usage.firstOutputTokens': '첫 출력 토큰 수',
+  'usage.outputChunks': '출력 청크 수',
+  'usage.reasoningChunks': '추론 청크 수',
+  'usage.maxChunkGap': '청크 간 최대 간격',
   'usage.firstEventHelp':
     '성공한 요청이 서비스에 도착한 뒤 업스트림의 첫 의미 있는 이벤트를 받을 때까지 걸린 시간',
   'usage.average': '평균',

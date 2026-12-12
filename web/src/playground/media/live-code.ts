@@ -1,16 +1,13 @@
 import type { CodeOption } from '../code'
 import { publicAPIBase } from '../request'
 
-// LiveCodeLanguage 是 Live 页示例代码的语言
 export type LiveCodeLanguage = 'python' | 'typescript'
 
-// liveCodeOptions 是 Live 页获取代码弹窗的语言选项
 export const liveCodeOptions: CodeOption<LiveCodeLanguage>[] = [
   { value: 'python', label: 'Python', highlight: 'python', file: 'main.py' },
   { value: 'typescript', label: 'TypeScript', highlight: 'typescript', file: 'main.ts' },
 ]
 
-// LiveCodeInput 是 Live 示例代码所需的服务地址、setup 帧与提示词
 interface LiveCodeInput {
   baseURL: string
   setup: Record<string, unknown>
@@ -22,7 +19,6 @@ function audioInput(input: LiveCodeInput): boolean {
   return !(input.setup.input_modalities as string[]).includes('text')
 }
 
-// pythonCode 生成经本服务 /v1/live 发送提示词或音频文件、保存回复音频并打印转写的 Python 示例
 function pythonCode(input: LiveCodeInput): string {
   const url = input.baseURL.replace(/^http/, 'ws')
   const base = publicAPIBase(typeof input.setup.model === 'string' ? input.setup.model : '')
@@ -77,7 +73,6 @@ asyncio.run(main())
 `
 }
 
-// typescriptCode 生成经本服务 /v1/live 发送提示词或音频文件、保存回复音频并打印转写的 TypeScript 示例
 function typescriptCode(input: LiveCodeInput): string {
   const url = input.baseURL.replace(/^http/, 'ws')
   const base = publicAPIBase(typeof input.setup.model === 'string' ? input.setup.model : '')
@@ -142,7 +137,6 @@ function finish() {
 `
 }
 
-// liveCode 按语言生成 Live 示例代码
 export function liveCode(language: LiveCodeLanguage, input: LiveCodeInput): string {
   return language === 'python' ? pythonCode(input) : typescriptCode(input)
 }

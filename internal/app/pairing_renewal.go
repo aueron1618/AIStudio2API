@@ -27,13 +27,11 @@ type pairingRenewal struct {
 	RenewedAt   time.Time `json:"renewed_at,omitzero"`
 }
 
-// pairingTokenDigest 返回续签凭据的 SHA-256 十六进制摘要
 func pairingTokenDigest(token string) string {
 	digest := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(digest[:])
 }
 
-// readPairingRenewal 读取账户目录中的配对续签记录
 func readPairingRenewal(directory string) (pairingRenewal, error) {
 	var renewal pairingRenewal
 	data, err := os.ReadFile(filepath.Join(directory, pairingRenewalName))
@@ -43,7 +41,7 @@ func readPairingRenewal(directory string) (pairingRenewal, error) {
 	return renewal, json.Unmarshal(data, &renewal)
 }
 
-// writePairingRenewal 写入账户目录中的配对续签记录
+// writePairingRenewal 以 0o600 权限写入账户目录中的配对续签记录
 func writePairingRenewal(directory string, renewal pairingRenewal) error {
 	data, err := json.Marshal(renewal)
 	if err != nil {
@@ -75,13 +73,12 @@ func removePairingRenewal(directory string) error {
 	return nil
 }
 
-// hasPairingRenewal 表示账户目录保存了远程配对的续签凭据
 func hasPairingRenewal(directory string) bool {
 	renewal, err := readPairingRenewal(directory)
 	return err == nil && renewal.TokenSHA256 != ""
 }
 
-// pairingRenewedAt 返回账户目录记录的最近一次配对续签时间，没有续签过时为 nil
+// pairingRenewedAt 返回账户最近一次配对续签时间，未续签或无记录时返回 nil
 func pairingRenewedAt(directory string) *time.Time {
 	renewal, err := readPairingRenewal(directory)
 	if err != nil || renewal.RenewedAt.IsZero() {
@@ -90,7 +87,9 @@ func pairingRenewedAt(directory string) *time.Time {
 	return &renewal.RenewedAt
 }
 
-// RenewAccountCookies 凭配对上传时签发的续签凭据把原电脑签发的新会话 Cookie 写入账户，账户随后回到可调度状态
+// RenewAccountCookies 在取得账户独占租约前后均以常量时间校验配对续签摘要。
+// 验证登录邮箱和 AI Studio 访问后重置 Worker、保存 Cookie 并记录续签时间。
+// 调用方（runtimeManager）须持 accountsMu 读锁以阻止期间生成服务换代
 func (admin *runtimeAdmin) RenewAccountCookies(ctx context.Context, accountID string, token string, cookies []aistudio.StateCookie) (api.AdminAccount, error) {
 	account, err := admin.pool.Account(accountID)
 	invalidToken := &adminOperationError{
@@ -139,6 +138,9 @@ func (admin *runtimeAdmin) RenewAccountCookies(ctx context.Context, accountID st
 	previous := account.StorageState
 	state := previous
 	state.Cookies = verified.Cookies
+	if previous.DeviceBoundSession() || verified.DeviceBoundSession() {
+		state.MarkDeviceBound()
+	}
 	if err := admin.workers.Reset(account.ID); err != nil {
 		return api.AdminAccount{}, errors.Join(err, lease.Release())
 	}

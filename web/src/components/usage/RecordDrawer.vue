@@ -66,6 +66,23 @@ async function loadBody(): Promise<void> {
 const summary = computed(() => {
   const record = props.record
   if (record === null) return []
+  const streamMetrics = authorized.value
+    ? (
+        [
+          ['usage.lastOutput', record.last_output_ms, duration],
+          ['usage.firstOutputTokens', record.first_output_tokens, integer],
+          ['usage.outputChunks', record.output_chunks, integer],
+          ['usage.reasoningChunks', record.reasoning_chunks, integer],
+          ['usage.maxChunkGap', record.max_chunk_gap_ms, duration],
+        ] as const
+      )
+        .filter(
+          ([key, value]) =>
+            value > 0 ||
+            (key === 'usage.reasoningChunks' && value === 0 && record.output_chunks > 0),
+        )
+        .map(([key, value, format]) => ({ label: t(key), value: format(value) }))
+    : []
   return [
     ...(authorized.value
       ? [
@@ -87,6 +104,7 @@ const summary = computed(() => {
     { label: t('usage.dimension.status'), value: String(record.status) },
     { label: t('usage.duration'), value: duration(record.duration_ms) },
     { label: t('usage.firstEvent'), value: duration(record.first_event_ms) },
+    ...streamMetrics,
     { label: t('usage.queue'), value: duration(record.queue_ms) },
     ...(record.proof_ms > 0
       ? [
@@ -111,7 +129,6 @@ const summary = computed(() => {
 
 let copyTimer: number | undefined
 
-// copy 复制文本并短暂显示已复制
 async function copy(kind: string, text: string): Promise<void> {
   if (!(await copyText(text))) return
   copied.value = kind
@@ -205,7 +222,7 @@ async function copy(kind: string, text: string): Promise<void> {
                 class="flex min-w-0 justify-between gap-3"
                 :class="item.wide ? 'sm:col-span-2' : ''"
               >
-                <dt class="shrink-0 text-gray-500">{{ item.label }}</dt>
+                <dt class="min-w-0 text-gray-500 [overflow-wrap:anywhere]">{{ item.label }}</dt>
                 <dd v-tooltip="item.value" class="truncate text-right text-gray-200 tabular-nums">
                   {{ item.value }}
                 </dd>

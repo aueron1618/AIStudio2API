@@ -10,13 +10,14 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 )
 
-// Transcribe 跟踪音频转录使用的账户与生成结果
+// Transcribe 调度音频转录并记录用量，仅对转录生成阶段失败触发 WAA Worker 恢复（见 docs/protocol.md「Gemini Transcribe」）
 func (service *trackedService) Transcribe(
 	ctx context.Context,
 	request aistudio.TranscriptionRequest,
 ) (aistudio.TranscriptionResult, error) {
 	mapped := service.mappedModel(request.Model)
 	api.SetAccessLogTarget(ctx, mapped, "")
+	api.SetAccessLogNonStream(ctx)
 	api.StartAccessLog(ctx)
 	model, visibilityErr := service.publicModelID(ctx, request.Model, mapped)
 	request.Model = model

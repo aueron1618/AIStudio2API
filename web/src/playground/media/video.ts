@@ -34,7 +34,6 @@ export interface VideoFrame extends InlineImage {
   mediaId?: string
 }
 
-// VideoSettings 是视频示例代码使用的模型与运行设置
 export interface VideoSettings {
   model: string
   protocol: VideoProtocol
@@ -87,7 +86,6 @@ function models(): Model[] {
   return useConsole().models.value.filter((model) => pageKindOf(model) === 'video')
 }
 
-// optionList 读取模型的视频选项
 function optionList(model: Model | undefined, key: string): string[] {
   return model?.capability_options?.[key] ?? []
 }

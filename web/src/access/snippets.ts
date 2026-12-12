@@ -1,14 +1,12 @@
 import { publicAPIBase } from '@/playground/request'
 import type { Model } from '@/types'
 
-// SnippetInput 是接入页自写示例所需的服务地址与模型 ID
 export interface SnippetInput {
   origin: string
   modelID: string
   model?: Model | undefined
 }
 
-// anthropicPython 生成 Anthropic Python SDK 的 Messages 示例
 export function anthropicPython({ origin, modelID, model }: SnippetInput): string {
   const base = `${origin}${publicAPIBase(modelID, model).replace(/\/v1$/, '')}`
   return `import os

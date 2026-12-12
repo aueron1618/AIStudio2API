@@ -80,7 +80,7 @@
 - **内存**: 默认进程内 SpiderMonkey、零常驻 Worker；首次请求和大上下文仍需要额外内存。原生 JS 堆不由 Go 的 `GOMEMLIMIT` 直接约束，需观察进程 RSS。配置取舍见 [运行时内存](docs/memory.md)
 - **网络**: 稳定的互联网连接访问 Google AI Studio
 
-前端版本范围以 `web/package.json` 的 `engines.node` 为准，`npm run dev/build/test` 使用本地 Vite+ `vp` runner。原生依赖必须匹配：SpiderMonkey 使用 `v159.0-aistudio2api.4`，libwebp 仍为 `v1.6.0-aistudio2api.1`。可选浏览器为 [Mag1cFall/camoufox](https://github.com/Mag1cFall/camoufox/releases) 的 `159.0-beta.43-stealth.1`，不是应用自身的 fork 发行源。
+前端版本范围以 `web/package.json` 的 `engines.node` 为准，`npm run dev/build/test` 使用本地 Vite+ `vp` runner。原生依赖必须匹配：SpiderMonkey 使用 `v159.0-aistudio2api.7`，libwebp 仍为 `v1.6.0-aistudio2api.1`。可选浏览器为 [Mag1cFall/camoufox](https://github.com/Mag1cFall/camoufox/releases) 的 `159.0-beta.44-stealth.2`，不是应用自身的 fork 发行源。
 
 ## 安装步骤
 
@@ -103,7 +103,7 @@ npm ci
 npm run build
 cd ..
 mkdir spidermonkey
-curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.4/spidermonkey-v159.0-aistudio2api.4-windows-amd64.tar.gz
+curl.exe -L -o spidermonkey\windows.tar.gz https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.7/spidermonkey-v159.0-aistudio2api.7-windows-amd64.tar.gz
 tar -xzf spidermonkey\windows.tar.gz -C spidermonkey
 mkdir libwebp
 curl.exe -L -o libwebp\libwebp.tar.gz https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-windows-amd64.tar.gz
@@ -125,7 +125,7 @@ go build -tags desktop,production -ldflags="-H windowsgui" -o aistudio2api.exe .
 
 - 下载经 `PROXY` 的第一个代理发出，未设置时使用系统代理
 - 下载中断或连续 30 秒收不到数据时，管理页面显示原因并可重试，重试从已下载的部分继续
-- 环境变量 `CAMOUFOX_PATH` 可以指定已有的同版本可执行文件，版本不符时管理页面给出所需版本；Linux 与 macOS 上若对应目录缺少 Windows 指纹字体，程序在启动准备阶段自动下载或复用 `runtime/camoufox-win-fonts/` 补齐
+- 环境变量 `CAMOUFOX_PATH` 可以指定已有的同版本可执行文件，版本不符时管理页面给出所需版本；Linux 与 macOS 在首次使用 Camoufox 登录、验证或启用 `WAA_BACKEND=camoufox` 时自动下载或复用 `runtime/camoufox-win-fonts/` 补齐 Windows 指纹字体
 
 ### 方式二：macOS 与 Linux 桌面版
 
@@ -178,7 +178,7 @@ cd ..
 arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 platform=$([ "$(uname -s)" = Darwin ] && echo darwin || echo linux)
 mkdir -p spidermonkey
-curl -L https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.4/spidermonkey-v159.0-aistudio2api.4-$platform-$arch.tar.gz | tar -xz -C spidermonkey
+curl -L https://github.com/Mag1cFall/firefox/releases/download/v159.0-aistudio2api.7/spidermonkey-v159.0-aistudio2api.7-$platform-$arch.tar.gz | tar -xz -C spidermonkey
 mkdir -p libwebp
 curl -L https://github.com/Mag1cFall/libwebp/releases/download/v1.6.0-aistudio2api.1/libwebp-v1.6.0-aistudio2api.1-$platform-$arch.tar.gz | tar -xz -C libwebp
 export CGO_ENABLED=1 CGO_CPPFLAGS="-I$PWD/spidermonkey/include -I$PWD/libwebp/include" CGO_LDFLAGS="-L$PWD/spidermonkey/lib -L$PWD/libwebp/lib"
@@ -310,7 +310,7 @@ docker build --target slim -t aistudio2api:slim .
 | 生效时机 | 配置 |
 | --- | --- |
 | 下一次请求，无需重启 | 绝大多数设置，包括 API 密钥及账户绑定、管理登录、通道、超时、首字对冲、请求改写与日志。变更默认代理或代理池时，受影响的 Worker 会等在途请求结束后再改绑。 |
-| 下次启动生成服务 | `WAA_BACKEND` 与 `AISTUDIO_AUTH_STATES`。服务正在运行时，设置页提供重启按钮；重启会中断活动请求。已停止时正常启动即可。 |
+| 下次启动生成服务 | `WAA_BACKEND`、`CAMOUFOX_HEADED`、`CAMOUFOX_BROWSER_MODE` 与 `AISTUDIO_AUTH_STATES`。服务正在运行时，设置页提供重启按钮；重启会中断活动请求。已停止时正常启动即可。 |
 | 重启管理进程 | `LISTEN_ADDR` 与 `PREVIEW_LISTEN_ADDR`。只重启生成服务不会改变监听地址。 |
 | 下次启动程序 | `AUTO_START`。保存不会启停当前服务。 |
 
@@ -477,7 +477,7 @@ Gemini 的 `/v1beta` 路径在 `/v1` 下同样可用，Google Gen AI SDK 3.x 默
 
 - Gemini 附件与视频图片输入支持 `inlineData` / `inline_data`、`fileData` / `file_data`、`mimeType` / `mime_type` 和 `fileUri` / `file_uri`
 - 媒体 Base64 数据支持标准与 URL-safe 字母表、带填充与无填充形式，以及 `data:<MIME>;base64,` 前缀；OpenAI 助手历史中的 Markdown 图片同样支持 URL-safe Base64 和 CR/LF 换行
-- 内联 GIF 和视频表单上传的 GIF 按首帧静态图片转换为 PNG，保留逻辑画布、帧位置与透明背景；经 Files API 上传的 GIF 按首帧转换为白底 JPEG
+- 内联 GIF、视频表单上传和经 Files API 上传的 GIF 均取首帧、保持原尺寸画在白底上并编码为质量 92 的 JPEG
 
 ### TTS 语音生成
 
@@ -557,11 +557,11 @@ curl http://127.0.0.1:2048/v1/images/generations \
   }'
 ```
 
-- `size` 为输出图片的宽高，例如 `2560x1440`：服务按最接近的宽高比与能覆盖该尺寸的分辨率生成后缩放为该尺寸
+- `size` 为输出图片的宽高，例如 `768x512` 或 `2560x1440`：支持自定义像素尺寸的模型在宽高均为 64 倍数（256–4096）且未被更高 `quality` 覆盖时直传该尺寸，其余情况按最接近的宽高比与能覆盖该尺寸的分辨率生成后缩放
 - `size` 为 `auto` 或省略时，`quality` 的 `low`、`medium`、`high` 分别按 1K、2K、4K 生成；两者都省略时按模型的默认分辨率生成（Nano Banana 3 为 2K）
 - `background` 取 `auto`、`opaque` 或 `transparent`，用于 Nano Banana 3 这类支持指定背景的模型；透明背景配合 `png` 或 `webp` 输出
-- `output_format` 取 `png`（默认）、`jpeg` 或 `webp`
-- `/v1/images/edits` 与 Responses 的 `image_generation` 工具使用同样的字段，Gemini 原生接口使用 `imageConfig.aspectRatio`、`imageConfig.imageSize`（`512` 至 `8K`，`auto` 由模型决定）与 `imageConfig.background`
+- `output_format` 取 `png`（默认）、`jpeg`、`webp`、`gif`（支持 `frame_count`、`frame_duration_ms` 合成多帧动图，省略 `size` 与 `quality` 时默认取 `1K`，仅返回单张图时输出单帧 GIF）或 `svg`（分层 SVG 矢量图），`complexity` 控制规划思考档位
+- `/v1/images/edits` 与 Responses 的 `image_generation` 工具使用同样的字段，Gemini 原生接口使用 `imageConfig`（`aspectRatio`、`imageSize`、`background`、`task`、`imageOutputOptions`）与 `responseFormat.image.mimeType`（`IMAGE_JPEG`、`IMAGE_PNG`）
 
 ### 视频生成
 
@@ -630,10 +630,12 @@ curl http://127.0.0.1:2048/v1beta/decisions \
 | `gemini-3-pro-image` | Nano Banana Pro | 图片 | 131072 | 32768 |
 | `gemini-3.8-flash-tts` | Gemini 3.8 Flash TTS | 语音合成 | 8192 | 16384 |
 | `gemini-3.8-flash-lite-tts` | Gemini 3.8 Flash Lite TTS | 语音合成 | 8192 | 16384 |
+| `gemini-transcribe-1` | Gemini Transcribe 1 | 转录 | 1048576 | 262144 |
 | `gemini-3.5-transcribe` | Gemini 3.5 Transcribe | 转录 | 98304 | 32768 |
 | `lyria-3.5` | Lyria 3.5 | 音乐 | 1048576 | 65536 |
 | `lyria-3-pro-preview` | Lyria 3 Pro Preview | 音乐 | 1048576 | 65536 |
 | `gemini-3.8-live` | Gemini 3.8 Live | 实时对话 | 131072 | 65536 |
+| `gemini-transcribe-live-1` | Gemini Transcribe Live 1 | 实时转录 | 32768 | 8192 |
 | `gemini-3.5-live-translate-preview` | Gemini 3.5 Live Translate Preview | 实时翻译 | 16384 | 32768 |
 
 目录中另有 `-latest` 别名、Robotics-ER、Gemini 3 系列与早期版本的图片、TTS、Live 模型，各文本与图片模型带 Google 搜索的 `-search` 变体，以及 Build 通道的 `-build` 模型。只对付费 API key 开放的模型（如 Genie 4，`genie-4`）本服务调用不了，管理端模型目录标注“仅限付费 API key”，公开目录不列出。
@@ -761,6 +763,8 @@ cp .env.example .env
 | `FIRST_EVENT_HEDGE_MODELS` | `gemini-4-argon` | 发起备用请求的模型 ID，逗号分隔；仅在 `FIRST_EVENT_HEDGE` 非 `off` 时使用，备用请求同样计入账户额度 |
 | `FIRST_EVENT_TIMEOUT` | `off` | 单次生成尝试从取得账户到首个上游语义事件的上限，`off` 或正整数秒；到时取消并换号，计入 `MAX_ACCOUNT_SWITCHES`，不冷却账户；保存后用于新请求 |
 | `WAA_BACKEND` | `spidermonkey` | 默认在进程内执行 WAA，不启动浏览器；可选择 `camoufox`，旧配置 `go` 等同于 `spidermonkey` |
+| `CAMOUFOX_HEADED` | `false` | 仅 Camoufox 后端生效：使用可见浏览器窗口调试；无图形界面时记录原因并按无头运行 |
+| `CAMOUFOX_BROWSER_MODE` | `isolated` | 仅 Camoufox 后端生效：`isolated` 为每账户独立浏览器，`shared` 为共用浏览器并隔离账户环境；有头模式使用 `isolated` |
 | `MEDIA_OUTPUT` | `inline` | Chat Completions 与 Messages 正文中生成图片与音频的引用方式：`inline` 以 data URI 内联；`url` 按内容命名保存到 `runtime/media/`，以本服务的 `/media/<文件名>` URL 引用，该路径不校验 API key；目录总量超过 1 GiB 时从最久未使用的文件开始删除 |
 | `MEDIA_BASE_URL` | 空 | 媒体 URL 使用的服务地址，例如 `https://ai.example.com`；留空时使用每个请求访问的地址，经反向代理时跟随 `X-Forwarded-Proto` |
 

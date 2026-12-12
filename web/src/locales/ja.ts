@@ -1,6 +1,5 @@
 import type { TranslationKey } from './zh-CN'
 
-// messages 是界面文案与管理接口错误码文案
 export const messages: Record<TranslationKey, string> = {
   'accounts.drainingRequests': '無効化中 · 残り {count} 件',
   'accounts.draining': '無効化中 · 後処理中',
@@ -321,6 +320,21 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.selectedCount': '{count} 件選択中',
   'accounts.totalCount': '{count} 件のアカウント',
   'accounts.totalCountOne': '1 件のアカウント',
+  'accounts.sort': '並び替え',
+  'accounts.sortName': '名前',
+  'accounts.sortAdded': '追加日時',
+  'accounts.sortState': '状態',
+  'accounts.sortTier': 'プラン',
+  'accounts.sortClickAgain': 'もう一度クリック：{direction}',
+  'accounts.sortNameAsc': 'A → Z',
+  'accounts.sortNameDesc': 'Z → A',
+  'accounts.sortAddedAsc': '古い順',
+  'accounts.sortAddedDesc': '新しい順',
+  'accounts.sortStateAsc': '対応が必要を優先',
+  'accounts.sortStateDesc': '準備完了を優先',
+  'accounts.sortTierAsc': 'Ultra を優先',
+  'accounts.sortTierDesc': 'Free を優先',
+  'accounts.addedDate': '{date} 追加',
   'accounts.bulk': '一括操作',
   'accounts.bulkEnabled': '{count} 件のアカウントを有効にしました（失敗 {failed} 件）',
   'accounts.bulkDisabled': '{count} 件のアカウントを無効にしました（失敗 {failed} 件）',
@@ -413,6 +427,12 @@ export const messages: Record<TranslationKey, string> = {
   'logs.reply': '応答',
   'logs.outputTotal': '出力の合計',
   'logs.averageSpeed': '平均速度',
+  'logs.speedWarn.buffered':
+    '上流が大部分を先に生成してから一括返却したため、リクエスト全体の所要時間で計算されており実際の出力速度より低く出ます',
+  'logs.speedWarn.stalled':
+    '最初のトークン後の出力途中で長い停止が発生し、停止時間を含むため実際の出力速度より低く出ます',
+  'logs.speedNote.whole_request':
+    '上流へのリクエスト送信から最後のチャンク到着までの時間で計算されており、最初のトークン前の処理時間を含むため実際の出力速度より低く出ます',
   'logs.firstToken': '最初のトークン',
   'logs.firstTokenShort': '最初のトークン',
   'logs.details': '詳細',
@@ -664,12 +684,27 @@ export const messages: Record<TranslationKey, string> = {
   'settings.waaBackendSpiderMonkey': 'SpiderMonkey',
   'settings.waaBackendHelp':
     'WAA は AI Studio が生成のたびに実行する検証プログラムです。SpiderMonkey はサービス プロセス内で実行するため Camoufox 不要で、メモリはアカウントあたり約 150 MB です。Camoufox はアカウントごとにバックグラウンドで AI Studio のページを開いて実行し、アカウントあたり約 0.5 GB を使い、初回使用時にダウンロードされます。アカウントのログインにはどちらもブラウザが必要',
+  'settings.section.advanced': '詳細設定',
+  'settings.camoufoxOnlyHint':
+    '「実行とチャネル」で WAA バックエンドを Camoufox にすると利用できます',
+  'settings.camoufoxHeaded': 'ウィンドウ表示モード',
+  'settings.camoufoxHeadedHelp':
+    'オンにすると、使用中のアカウントごとにヘッドありのブラウザ ウィンドウを開き、AI Studio のページと会話の進み具合をリアルタイムで確認して問題を調べられます。ウィンドウを閉じると、そのアカウントで処理中のリクエストは中断されます。オンの間はプロンプトの貼り付けにシステム クリップボードを使うため、コピーした内容が上書きされる場合があります。ウィンドウを最小化するとブラウザがページの動作を抑えるため、リクエストが数秒遅くなります。オフではバックグラウンドでヘッドレス実行します',
+  'settings.camoufoxHeadedNoDisplay':
+    'この端末には画面表示の環境がありません（デスクトップのない Linux や Docker など）。オンにしてもヘッドレスで実行されます',
+  'settings.camoufoxBrowserMode': 'ブラウザの起動方式',
+  'settings.camoufoxBrowserModeHelp':
+    '「アカウントごとに起動」（既定）はアカウントごとに別々のブラウザを開きます。「1つのブラウザを共用」は複数のアカウントを同じブラウザ内で互いに分離して実行し、3 アカウント以上では起動が速く、メモリ使用量も抑えられますが、複数のリクエストを同時に処理すると「アカウントごとに起動」より応答が遅くなります。アカウントが 1〜2 個なら「アカウントごとに起動」のほうが軽く動作します',
+  'settings.camoufoxBrowserModeIsolated': 'アカウントごとに起動',
+  'settings.camoufoxBrowserModeShared': '1つのブラウザを共用',
+  'settings.camoufoxBrowserModeHeadedNote':
+    'ヘッドありモードがオンの間は各アカウントが専用のブラウザを使うため、この設定は適用されません',
   'settings.helpFor': '{label}の説明',
   'settings.section.runtime': '実行とチャネル',
   'settings.section.models': 'モデルとプロトコル',
   'settings.workerCapacity': 'Worker 容量',
   'settings.workerCapacityHelp':
-    'スライダーの両端は常駐 Worker 数とピーク上限です。同時起動数はコールドスタート数、アカウント別並列数は同時リクエスト数を制限します。両バックエンドの既定値は 0/1/1/1 で、必要時に起動してピークメモリを抑えます',
+    'スライダーの両端は事前起動する Worker 数と同時稼働数の上限です。事前起動数が 0 の場合、アカウントはリクエスト時に起動し、アイドルタイムアウト後に終了します。同時起動数はコールドスタート数、アカウント別並列数は同時リクエスト数を制限します。両バックエンドの既定値は 0/1/1/1 で、必要時に起動してピークメモリを抑えます',
   'settings.capacitySummary': '{accounts} 個のアカウントで最大 {requests} 件を同時に処理',
   'settings.capacitySummaryOne': '1 個のアカウントで最大 {requests} 件を同時に処理',
   'settings.accountOrderDrag': '{account} をドラッグして並べ替え',
@@ -2468,6 +2503,11 @@ export const messages: Record<TranslationKey, string> = {
   'usage.duration': '所要時間',
   'usage.durationHelp': '成功したリクエストがサービスに届いてから応答が終わるまでの時間',
   'usage.firstEvent': '最初のイベント',
+  'usage.lastOutput': '最終出力',
+  'usage.firstOutputTokens': '初回出力のトークン数',
+  'usage.outputChunks': '出力チャンク数',
+  'usage.reasoningChunks': '思考チャンク数',
+  'usage.maxChunkGap': 'チャンク間の最大間隔',
   'usage.firstEventHelp':
     '成功したリクエストがサービスに届いてから最初の上流の意味のあるイベントを受け取るまでの時間',
   'usage.average': '平均',

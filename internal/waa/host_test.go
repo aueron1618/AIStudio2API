@@ -39,6 +39,7 @@ func realmResult(t testing.TB, vm *Runtime) string {
 }
 
 func TestRealmHostIsolation(t *testing.T) {
+	useSingleShard(t)
 	first := testRealmHost(t, `(() => {
   const iframe = document.createElement('iframe');
   document.body.appendChild(iframe);
@@ -58,6 +59,9 @@ func TestRealmHostIsolation(t *testing.T) {
   localStorage.getItem('private') === null &&
   document.querySelector('private-element') === null`)
 	defer second.Close()
+	if second.loop.shard != first.loop.shard {
+		t.Fatal("the runtimes did not share a SpiderMonkey shard")
+	}
 	if result := realmResult(t, second); result != "true" {
 		t.Fatalf("host state leaked between accounts: %s", result)
 	}

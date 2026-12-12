@@ -22,6 +22,7 @@ import MediaPromptBox from './MediaPromptBox.vue'
 import PaidUsageZeroState, { type Suggestion } from './PaidUsageZeroState.vue'
 import VideoSettings from './VideoSettings.vue'
 import VideoResult from './VideoResult.vue'
+import { fileMIME } from '../file-types'
 import { localAttachment } from '../media-store'
 import { useRunningClock } from '@/elapsed'
 import { mediaCodeOptions, videoCode, type MediaCodeLanguage } from './code'
@@ -98,7 +99,8 @@ function elapsed(index: number, duration: number | undefined): string {
 }
 
 function toFrame(file: Blob, name: string): VideoFrame {
-  return Object.assign(localAttachment(file, file.type || 'image/png').inlineData!, { name })
+  const mimeType = file instanceof File ? fileMIME(file) : file.type || 'image/png'
+  return Object.assign(localAttachment(file, mimeType).inlineData!, { name })
 }
 
 function setStart(file: File): void {
@@ -110,7 +112,7 @@ function setLastFrame(file: File): void {
 }
 
 function addImages(files: File[]): void {
-  files = files.filter((file) => file.type.startsWith('image/'))
+  files = files.filter((file) => fileMIME(file).startsWith('image/'))
   if (imageDisabled.value || files.length === 0) return
   if (!referenceInputs.value) {
     setStart(files[0]!)

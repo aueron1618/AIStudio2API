@@ -38,13 +38,18 @@ func TestPagePersistenceDoesNotRecreateRemovedAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := storage.set("key", "value"); err != nil {
-		t.Fatal(err)
-	}
-	snapshot := storage.snapshot()
+	snapshot := storage.updateAsync(func(items map[string]string) bool {
+		items["key"] = "value"
+		return true
+	})
+	storage.flush()
 	snapshot["key"] = "changed"
 	if storage.snapshot()["key"] != "value" {
 		t.Fatal("page localStorage snapshot shares mutable state")
+	}
+	reloaded, err := loadPageStorage(path)
+	if err != nil || reloaded == storage || reloaded.snapshot()["key"] != "value" {
+		t.Fatalf("new worker did not load the asynchronously persisted value: %v", err)
 	}
 	if err := os.RemoveAll(directory); err != nil {
 		t.Fatal(err)
@@ -53,9 +58,11 @@ func TestPagePersistenceDoesNotRecreateRemovedAccount(t *testing.T) {
 	if err := cache.store("https://fixture.test/app.js", response, time.Now(), pageCacheNotes{}); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("persisting after removal = %v", err)
 	}
-	if err := storage.set("key", "updated"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("updating localStorage after removal = %v", err)
-	}
+	storage.updateAsync(func(items map[string]string) bool {
+		items["key"] = "updated"
+		return true
+	})
+	storage.flush()
 	if _, err := os.Stat(directory); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("removed account directory was recreated: %v", err)
 	}

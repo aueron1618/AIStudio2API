@@ -142,7 +142,7 @@ func (pattern toolPattern) MatchString(value string) bool {
 	return err == nil && matched
 }
 
-// compileToolPattern 编译 JSON Schema 的 ECMA 模式
+// compileToolPattern 编译 JSON Schema 的 ECMA 模式并设单次匹配超时 1 秒以防回溯阻塞
 func compileToolPattern(value string) (jsonschema.Regexp, error) {
 	pattern, err := regexp2.Compile(value, regexp2.ECMAScript)
 	if err != nil {
@@ -202,7 +202,7 @@ func validationSchema(value any) any {
 	return schema
 }
 
-// toolContractState 保存单个生成流的工具约束校验状态
+// toolContractState saves the tool validation state for a single generation goroutine.
 type toolContractState struct {
 	contract       *toolContract
 	calls          int

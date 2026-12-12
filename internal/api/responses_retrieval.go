@@ -87,7 +87,6 @@ func (s *server) resumeResponseStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleResponseDelete 删除已保存的响应
 func (s *server) handleResponseDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("response")
 	if _, _, ok := s.responseStates.Response(id, nil); !ok {
@@ -182,7 +181,6 @@ func (s *server) handleResponseInputItems(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, officialOrder("responses", list))
 }
 
-// writeResponseNotFound 返回响应不存在的 404
 func writeResponseNotFound(w http.ResponseWriter, id string) {
 	writeOpenAIError(w, http.StatusNotFound, "not_found", fmt.Sprintf("Response with id '%s' not found.", id))
 }
