@@ -89,14 +89,14 @@ func TestAutoContinuationPolicy(t *testing.T) {
 					if valueAt(wire, 10) != float64(1) || valueAt(settings, 45) != nil || valueAt(wire, 16) != nil {
 						t.Fatalf("disabled request declared continuation: %s", wireBody)
 					}
-					if !test.noMaxCapability && valueAt(settings, 3) != float64(continuationRoundTokens) {
+					if !test.noMaxCapability && valueAt(settings, 3) != float64(officialContinuationStep) {
 						t.Fatalf("disabled request exceeded single-round limit: %v", valueAt(settings, 3))
 					}
 				} else {
 					if valueAt(wire, 10) != nil || valueAt(settings, 45) != float64(1) {
 						t.Fatalf("enabled request lost continuation flags: %s", wireBody)
 					}
-					if calls == 2 && (valueAt(wire, 16) != "next" || !test.noMaxCapability && valueAt(settings, 3) != float64(2*continuationRoundTokens)) {
+					if calls == 2 && (valueAt(wire, 16) != "next" || !test.noMaxCapability && valueAt(settings, 3) != float64(2*officialContinuationStep)) {
 						t.Fatalf("next round lost token or cumulative limit: %s", wireBody)
 					}
 				}
@@ -119,7 +119,7 @@ func TestAutoContinuationPolicy(t *testing.T) {
 			if test.disabled {
 				NewPooledService(NewAccountPool(nil, 1), client).SetAutoContinuation(false)
 			}
-			limit := int64(2 * continuationRoundTokens)
+			limit := int64(2 * officialContinuationStep)
 			request := GenerateRequest{
 				Model: "test", Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "hello"}}}},
 				Config: GenerationConfig{MaxOutputTokens: &limit},
@@ -128,7 +128,7 @@ func TestAutoContinuationPolicy(t *testing.T) {
 				image := NewLazyBlob("image/png", bytes.Repeat([]byte("YWJj"), 1024))
 				request.Contents[0].Parts = append(request.Contents[0].Parts, Part{InlineData: image})
 			}
-			entry := modelEntry{defaults: GenerationDefaults{MaxOutputTokens: continuationRoundTokens, MaxOutputTokensSupported: !test.noMaxCapability, ContinuedOutputTokens: limit}}
+			entry := modelEntry{defaults: GenerationDefaults{MaxOutputTokens: officialContinuationStep, MaxOutputTokensSupported: !test.noMaxCapability, ContinuedOutputTokens: limit}}
 			ctx := t.Context()
 			if test.change == "observer" {
 				ctx = ContextWithContinuationObserver(ctx, func() { client.SetAutoContinuation(false) })
@@ -274,7 +274,7 @@ func TestContinuationDisablePreservesPriorUsage(t *testing.T) {
 		return &RPCResponse{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {JSONProtobufContentType}}, Body: io.NopCloser(reader), finishCall: finishRound(1)}, nil
 	})})
 	request := GenerateRequest{Model: "test", Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "hello"}}}}}
-	defaults := GenerationDefaults{MaxOutputTokens: continuationRoundTokens, MaxOutputTokensSupported: true, ContinuedOutputTokens: 3 * continuationRoundTokens}
+	defaults := GenerationDefaults{MaxOutputTokens: officialContinuationStep, MaxOutputTokensSupported: true, ContinuedOutputTokens: 3 * officialContinuationStep}
 	var usage *Usage
 	finish := ""
 	err := client.decodePlaygroundRounds(t.Context(), request, defaults, RequestContext{}, bytes.NewReader(frame([]any{10, 4, 16, nil, nil, nil, nil, 0, nil, 2})), finishRound(0), func(event Event) error {
@@ -299,7 +299,7 @@ func TestSingleRoundEncodingDropsContinuationToken(t *testing.T) {
 		Model: "test", Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "hello"}}}},
 		continuationRound: 5, continuationToken: "must-not-be-sent",
 	}
-	body, proofAt, err := EncodeGenerateContentRequest(request, GenerationDefaults{MaxOutputTokens: continuationRoundTokens, MaxOutputTokensSupported: true}, RequestContext{})
+	body, proofAt, err := EncodeGenerateContentRequest(request, GenerationDefaults{MaxOutputTokens: officialContinuationStep, MaxOutputTokensSupported: true}, RequestContext{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,7 +367,7 @@ func TestContinuationAccountSwitchResetsProofAndHonorsPolicy(t *testing.T) {
 				return ContextWithAccountLease(ctx, lease), nil
 			})
 			request := GenerateRequest{Model: "model", AccountID: "a", continuationProof: "!a", Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "hello"}}}}}
-			defaults := GenerationDefaults{MaxOutputTokens: continuationRoundTokens, MaxOutputTokensSupported: true, ContinuedOutputTokens: 3 * continuationRoundTokens}
+			defaults := GenerationDefaults{MaxOutputTokens: officialContinuationStep, MaxOutputTokensSupported: true, ContinuedOutputTokens: 3 * officialContinuationStep}
 			finish := ""
 			err = client.decodePlaygroundRounds(ctx, request, defaults, RequestContext{}, bytes.NewReader(frame(22, "next")), (&RPCResponse{}).finish, func(event Event) error {
 				if event.Kind == EventFinish {

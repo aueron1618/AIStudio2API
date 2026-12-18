@@ -118,8 +118,13 @@ func requestRow(entry api.AccessLog, finished time.Time) requestdb.Row {
 		RequestedModel: entry.RequestedModel, ResponseModel: entry.ResponseModel,
 		Duration: entry.Latency, FirstEvent: entry.FirstEvent, LastOutput: entry.LastOutput,
 		FirstOutputTokens: entry.FirstOutput, OutputChunks: entry.OutputChunks, ReasoningChunks: entry.ReasoningChunks, MaxChunkGap: entry.MaxChunkGap,
-		NonStream: entry.NonStream, Queue: entry.QueueWait, Proof: entry.Proof,
-		ToolCalls: entry.ToolCalls, Error: cmp.Or(data.Error, entry.TrailingError), Attempts: entry.Attempts, UpstreamCalls: calls,
+		NonStream: entry.NonStream,
+		Queue:     entry.QueueWait, Proof: entry.Proof,
+		ToolCalls:     entry.ToolCalls,
+		Error:         cmp.Or(data.Error, entry.TrailingError),
+		Attempts:      entry.Attempts,
+		UpstreamCalls: calls,
+		Searched:      entry.Searched,
 	}
 	if usage := data.Usage; usage != nil {
 		row.AverageTokensPerSecond = usage.AverageTokensPerSecond

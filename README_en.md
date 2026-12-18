@@ -130,6 +130,7 @@ Download `aistudio2api-<version>-windows-amd64.zip` from [this fork's Releases](
 - The desktop window shows a startup screen until the management service is ready. The default SpiderMonkey backend does not download or keep a browser running just to start the console
 - Closing the window keeps the app running in the system tray: double-click the tray icon to show the window and right-click it for the tray menu; the menu shows the window, opens the management UI in the browser, turns start at login on or off, or quits
 - Double-clicking `aistudio2api.exe` again brings back the running window
+- Before deleting the app, turn off start at login in the tray menu; after deleting the extracted folder, remove the window data and account lock files in `%LocalAppData%\AIStudio2API\` by hand
 
 To start from source:
 
@@ -188,6 +189,8 @@ The desktop app keeps `.env`, `auth/`, and `runtime/` in:
 
 - macOS: `~/Library/Application Support/AIStudio2API/`
 - Linux: `~/.config/AIStudio2API/`
+
+Before deleting the app, turn off start at login in the tray menu; after the app is deleted, the folder above and `AIStudio2API/` in the user cache folder (`~/Library/Caches/AIStudio2API/` on macOS, `~/.cache/AIStudio2API/` on Linux) stay in place and can be removed by hand.
 
 Run `setup` and other commands with the desktop executable in a terminal, such as `/Applications/AIStudio2API.app/Contents/MacOS/aistudio2api setup --login`; the deb installs the executable as `aistudio2api`.
 
@@ -348,8 +351,8 @@ When you save changes in Settings:
 
 | When | Settings |
 | --- | --- |
-| Next request, no restart | Most settings, including API keys and their account bindings, console login, channels, timeouts, hedging, rewrites and logging. Proxy and proxy-pool changes rebind affected workers after their in-flight requests finish. |
-| Next generation-service start | `WAA_BACKEND`, `CAMOUFOX_HEADED`, `CAMOUFOX_BROWSER_MODE`, and `AISTUDIO_AUTH_STATES`. If the service is running, Settings offers a restart; this interrupts active requests. If it is stopped, start it normally. |
+| Next request, no restart | Most settings, including API keys and their account bindings, console login, channels, timeouts, hedging, rewrites and logging. Changes to the proxy, proxy pool, `CAMOUFOX_HEADED`, or `CAMOUFOX_BROWSER_MODE` rebind affected workers after their in-flight requests finish. |
+| Next generation-service start | `WAA_BACKEND` and `AISTUDIO_AUTH_STATES`. If the service is running, Settings offers a restart; this interrupts active requests. If it is stopped, start it normally. |
 | After restarting the management process | `LISTEN_ADDR` and `PREVIEW_LISTEN_ADDR`. Restarting just the generation service does not change either listener. |
 | Next program launch | `AUTO_START`. Saving it does not start or stop the current service. |
 
@@ -434,7 +437,7 @@ For Cherry Studio:
 $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:2048"
 $env:ANTHROPIC_API_KEY = "<PROXY_API_KEY>"
 $env:ANTHROPIC_MODEL = "gemini-3.8-flash"
-$env:ANTHROPIC_DEFAULT_FABLE_MODEL = "gemini-4-argon"
+$env:ANTHROPIC_DEFAULT_FABLE_MODEL = "gemini-4-neon"
 $env:ANTHROPIC_DEFAULT_OPUS_MODEL = "gemini-3.1-pro-preview"
 $env:ANTHROPIC_DEFAULT_SONNET_MODEL = "gemini-3.8-flash"
 $env:ANTHROPIC_DEFAULT_HAIKU_MODEL = "gemini-3.5-flash-lite"
@@ -485,8 +488,8 @@ Main endpoints:
 | Capability | Endpoint |
 | --- | --- |
 | Models | `GET /v1/models`, `GET /v1/models/{model}`, `GET /v1beta/models`, `GET /v1beta/models/{model}` |
-| OpenAI Chat | `POST /v1/chat/completions` |
-| OpenAI Responses | `POST /v1/responses`, `POST /v1/responses/input_tokens`, `POST /v1/responses/compact`, `GET`/`DELETE /v1/responses/{id}`, `GET /v1/responses/{id}/input_items`, `POST /v1/responses/{id}/cancel` |
+| OpenAI&nbsp;Chat | `POST /v1/chat/completions` |
+| OpenAI&nbsp;Responses | `POST /v1/responses`, `POST /v1/responses/input_tokens`, `POST /v1/responses/compact`, `GET`/`DELETE /v1/responses/{id}`, `GET /v1/responses/{id}/input_items`, `POST /v1/responses/{id}/cancel` |
 | Files | `POST /v1/files`, `GET /v1/files`, `GET /v1/files/{id}`, `GET /v1/files/{id}/content`, `DELETE /v1/files/{id}` (OpenAI and Anthropic formats); `POST /upload/v1beta/files`, `GET /v1beta/files`, `GET`/`DELETE /v1beta/files/{id}` |
 | Anthropic | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
 | Gemini | `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`; `POST`/`GET /v1beta/cachedContents`, `GET`/`PATCH`/`DELETE /v1beta/cachedContents/{id}` |
@@ -494,12 +497,18 @@ Main endpoints:
 | Embeddings (Build) | `POST /build/v1/embeddings`, `POST /v1beta/models/{model}:embedContent`, `:batchEmbedContents` |
 | Images | `POST /v1/images/generations`, `POST /v1/images/edits`, Imagen `POST /v1beta/models/{model}:predict` |
 | Speech | `POST /v1/audio/speech`; voices `GET`/`POST /v1beta/voices`, `GET`/`DELETE /v1beta/voices/{id}` |
-| Transcription and translation | `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` |
-| Music | Gemini `generateContent` with `responseModalities: ["AUDIO"]` |
+| Speech&nbsp;to&nbsp;text | `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` |
+| Music | All generation endpoints and `POST /v1/audio/speech` |
 | Video | `POST /v1/videos`, `GET /v1/videos`, `GET`/`DELETE /v1/videos/{id}`, `GET /v1/videos/{id}/content` |
-| Gemini Video | `POST /v1beta/models/{model}:predictLongRunning`, `GET /v1beta/operations/{id}` |
-| Live (including live translation, live transcription, and live music) / Robotics | `GET /v1/live`, `GET /v1/robotics/stream` |
-| Gemini Live (Google Gen AI SDKs) | `GET /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`; `v1alpha` and `v1` also work |
+| Gemini&nbsp;Video | `POST /v1beta/models/{model}:predictLongRunning`, `GET /v1beta/operations/{id}` |
+| Live | `GET /v1/live` |
+| Robotics | `GET /v1/robotics/stream` |
+| Gemini&nbsp;Live | `GET /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` |
+| Live&nbsp;Interactions | `POST /v1beta/interactions`, `POST /v1beta/interactions/{id}/auth_tokens`, `DELETE /v1beta/interactions/{id}/auth_tokens/{token}`, `GET /v1beta/interactions/live` |
+
+- `/v1/live` serves live conversation, live translation, live transcription, and live music
+- Gemini Live and Live Interactions are for the Google Gen AI SDKs; Gemini Live also works under `v1alpha` and `v1`
+- Live Interactions serves `gemini-live-1` and `gemini-live-duplex-1`; create the interaction with `store: false`, and `/v1beta/interactions/live` is a WebSocket
 
 The Gemini `/v1beta` paths are also available under `/v1`, which Google Gen AI SDK 3.x uses by default. Requests to `/v1/models` and `/v1/files` that carry an `x-goog-api-key` header or a `key` parameter without `Authorization` get Gemini responses; all others get OpenAI responses.
 
@@ -642,7 +651,7 @@ curl http://127.0.0.1:2048/v1beta/decisions \
 - `noul`: returns the probability `noul` that the statement holds, with optional `true_description` and `false_description` in `criteria`
 - `choice`: takes option IDs mapped to descriptions in `criteria` and returns `choice` plus `probabilities` for every option
 - `score`: takes level descriptions from low to high in `criteria` and returns the expected level `score`, per-level `probabilities`, and `legend`
-- `input` accepts a string or Interactions content blocks; images, audio, video, and PDF use `data` (Base64) or `uri` (an HTTPS URL or a file from this service's Files API) with `mime_type`
+- `input` accepts a string or Interactions content blocks; images, audio, video, and PDF use `data` (Base64) or `uri` (an HTTPS URL or a file from this service's Files API) with `mime_type`, and video can also be a YouTube URL
 - The Google Gen AI SDK calls it through `client.decisions.create`
 
 `gemini-decision-1` is hidden on the AI Studio website: choosing it in the official Playground only shows sample apps and doesn't open a chat. This service can use it directly and logs a reminder in the runtime log for every request.
@@ -653,16 +662,16 @@ The model catalog follows AI Studio updates; clients read the current values fro
 
 | Model ID | Name | Type | Input | Output |
 | --- | --- | --- | ---: | ---: |
-| `gemini-4-hydrogen` | Gemini 4 Hydrogen | Text | 1048576 | 65536 |
+| `gemini-4-hydrogen` | Gemini 4 Hydrogen | Text | 1048576 | 32768 |
 | `gemini-4-carbon` | Gemini 4 Carbon | Text | 1048576 | 32768 |
-| `gemini-4-neon` | Gemini 4 Neon | Text | 1048576 | 65536 |
-| `gemini-4-argon` | Gemini 4 Argon | Text | 1048576 | 32768 |
+| `gemini-4-neon` | Gemini 4 Neon | Text | 1048576 | 32768 |
 | `gemini-3.8-flash` | Gemini 3.8 Flash | Text | 1048576 | 65536 |
 | `gemini-3.5-flash-lite` | Gemini 3.5 Flash Lite | Text | 1048576 | 65536 |
 | `gemma-4-31b-it` | Gemma 4 31B IT | Text | 262144 | 32768 |
-| `gemini-omni-1.2-flash` | Gemini Omni 1.2 Flash | Text and video | 131072 | 65536 |
-| `deep-research-preview-04-2026` | Deep Research Preview | Deep research | 1048576 | 65536 |
-| `deep-research-max-preview-04-2026` | Deep Research Max Preview | Deep research | 1048576 | 65536 |
+| `gemini-omni-1.2-flash` | Gemini Omni 1.2 Flash | Text, video | 131072 | 65536 |
+| `deep-research-preview-04-2026` | Deep Research Preview | Research | 1048576 | 65536 |
+| `deep-research-max-preview-04-2026` | Deep Research Max Preview | Research | 1048576 | 65536 |
+| `gemini-decision-2` | Gemini Decision 2 | Decision | 262144 | 1 |
 | `gemini-decision-1` | Gemini Decision 1 | Decision | 262144 | 1 |
 | `gemini-nano-banana-2.1` | Nano Banana 2.1 | Image | 65536 | 65536 |
 | `gemini-3.1-flash-lite-image` | Nano Banana 2 Lite | Image | 65536 | 65536 |
@@ -671,23 +680,26 @@ The model catalog follows AI Studio updates; clients read the current values fro
 | `gemini-3.8-flash-lite-tts` | Gemini 3.8 Flash Lite TTS | Speech | 8192 | 16384 |
 | `gemini-transcribe-1` | Gemini Transcribe 1 | Transcription | 1048576 | 262144 |
 | `gemini-3.5-transcribe` | Gemini 3.5 Transcribe | Transcription | 98304 | 32768 |
-| `lyria-3.5` | Lyria 3.5 | Music | 1048576 | 65536 |
-| `lyria-3-pro-preview` | Lyria 3 Pro Preview | Music | 1048576 | 65536 |
+| `lyria-4` | Lyria 4 | Music | 1048576 | 65536 |
+| `gemini-live-1` | Gemini Live 1 | Live | 131072 | 65536 |
+| `gemini-live-duplex-1` | Gemini Live Duplex 1 | Live | 1048576 | 65536 |
 | `gemini-3.8-live` | Gemini 3.8 Live | Live | 131072 | 65536 |
 | `gemini-transcribe-live-1` | Gemini Transcribe Live 1 | Live transcription | 32768 | 8192 |
 | `gemini-3.5-live-translate-preview` | Gemini 3.5 Live Translate Preview | Live translation | 16384 | 32768 |
 
-The catalog also includes `-latest` aliases, Robotics-ER, the Gemini 3 series, earlier image, TTS, and Live models, `-search` variants of text and image models with Google Search turned on, and the Build channel's `-build` models. Models open only to paid API keys (such as Genie 4, `genie-4`) cannot be called by this service; the admin model catalog marks them "Paid API key only" and the public catalog does not list them.
+The catalog also includes `-latest` aliases, Robotics-ER, the Gemini 3 series, earlier image, TTS, Live, and music models, `-search` variants of text and image models with Google Search turned on, and the Build channel's `-build` models. Models open only to paid API keys (such as Genie 4, `genie-4`) cannot be called by this service; the admin model catalog marks them "Paid API key only" and the public catalog does not list them.
 
 Public endpoints implement `generateContent`, `countTokens`, `embedContent`, `batchEmbedContents`, `predictLongRunning`, and `createDecision` (`/v1beta/decisions`); `bidiGenerateContent` models are called through `/v1/live` or the standard Live endpoint, and `bidiGenerateMusic` models through `/v1/live`. Public model endpoints aggregate models whose methods this service can expose from live account catalogs, filter by the endpoint's channel, and project local mappings, search aliases, and optional anti-truncation aliases. The management catalog keeps the real upstream models and marks unsupported models with `unavailable`. Scheduling uses explicit model ID, method, and capability fields plus current account runtime state.
 
-Models that no enabled account's subscription covers (such as models open only to Google AI Ultra) are still listed without `channels`, and calls return 403 naming the required subscription. With `AUTO_CONTINUATION` enabled, models with the `output_continuation` capability (such as Gemini 4 Argon) accept an output limit up to `input_token_limit`, as on the official site, and use `input_token_limit` when the request sets no output limit; beyond 32768 tokens the response continues automatically in multiple rounds and is returned as one response. Disabling the option uses the single-round limit and prevents further rounds. Model names accept a thinking suffix such as `gemini-4-argon(low)`: the value in parentheses is `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `extra_high`, `max`, `auto`, or a thinking budget in tokens, and it overrides thinking parameters in the request body. Model names fixed in a client can be mapped to catalog models with `MODEL_MAPPING`, for example `MODEL_MAPPING=claude-haiku-5-5:gemini-3.8-flash`; each alias is listed in the model catalog with the fields of its target.
+Models that no enabled account's subscription covers (such as models open only to Google AI Ultra) are still listed without `channels`, and calls return 403 naming the required subscription. With `AUTO_CONTINUATION` enabled, models with the `output_continuation` capability (such as Gemini 4 Argon) accept an output limit up to `input_token_limit`, as on the official site, and use `input_token_limit` when the request sets no output limit; beyond `OUTPUT_CONTINUATION_STEP` tokens (32768 by default) the response continues automatically in multiple rounds and is returned as one response. Disabling the option uses the model's single-round limit and prevents further rounds. Model names accept a thinking suffix such as `gemini-4-argon(low)`: the value in parentheses is `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `extra_high`, `max`, `auto`, or a thinking budget in tokens, and it overrides thinking parameters in the request body. Model names fixed in a client can be mapped to catalog models with `MODEL_MAPPING`, for example `MODEL_MAPPING=claude-haiku-5-5:gemini-3.8-flash`; each alias is listed in the model catalog with the fields of its target.
 
 With `ANTI_TRUNCATION=true`, public catalogs list both ordinary models and `抗截断-<model>` variants, retaining model mappings, thinking suffixes, and search aliases. General text generation carries answer text through an internal function without adding model capabilities. Models that actually use the upstream Interaction/Agent execution path still reject this function transport; this does not mean that the public Interactions protocol is entirely unsupported.
 
 Token counting, embeddings, Imagen, images, speech, transcription/translation, video tasks, Live/Robotics, and explicit caches validate the prefix and resolve it as an alias of the base model. Their native vector, media, and structured formats are preserved without forcing a text function. Disabling the option hides the variants and rejects prefixed new requests at all these entry points. Ordinary model requests are unchanged.
 
 Anti-truncation's normal view converts the internal transport function back into answer text. Public response `model` / `modelVersion` fields use the base model name without exposing internal tool names. This response/display transformation does not rewrite the client request, real model catalog, or audit `requested_model`. Usage views remove only one reserved prefix, preserving `models/` and model suffixes. Tool statistics accumulate actual observed calls, which may be zero or multiple calls; enabling anti-truncation does not force a count of one.
+
+Models with the `output_continuation` capability, including Gemini 4 Hydrogen, Carbon, and Neon, continue in rounds when `AUTO_CONTINUATION=true`, with 32768 tokens per round by default. `OUTPUT_CONTINUATION_STEP` adjusts that per-round limit in Settings; total output remains bounded by the model's `input_token_limit` and the request budget.
 
 ## Project Architecture
 
@@ -774,6 +786,7 @@ The table lists program defaults when settings are omitted. `.env.example` expli
 | `MAX_ACCOUNT_SWITCHES` | `3` | Maximum switches per request after a non-quota failure such as 403, 5xx, or a first-event timeout; `0` disables these switches. Expired sessions and quota errors do not count toward this limit |
 | `ACCOUNT_SWITCH_INTERVAL` | `off` | Minimum delay after a failed account before trying the next one: `off` or a positive integer in seconds. The wait happens before a cold worker starts, not again before it sends; disconnecting cancels the wait |
 | `MAX_QUOTA_SWITCHES` | `off` | Separate limit on switches per request after quota exhaustion (429). `off` allows all remaining eligible accounts, `0` returns the first 429, and a positive integer caps switches before the last 429 is returned |
+| `MAX_HIGH_DEMAND_SWITCHES` | `shared` | Account-switch limit per request after upstream 503 (high model demand): `shared` uses `MAX_ACCOUNT_SWITCHES`, `0` returns the 503 immediately, and a positive integer sets a separate limit |
 | `UPSTREAM_CHANNELS` | `playground,build` | Retain fixed channel URLs; upstream has disabled generation through the legacy Build proxy, and its errors are returned unchanged |
 | `MODEL_MAPPING` | empty | Client model names mapped to catalog models, each item `alias:model ID`, comma separated |
 | `MODEL_CHANNELS` | empty | Limit a model to one channel, each item `model ID:playground` or `model ID:build`; also selectable in model details on the Model catalog page, applied on save |
@@ -786,7 +799,11 @@ The table lists program defaults when settings are omitted. `.env.example` expli
 | `BUILD_CHAT_ACCOUNTS` | empty | Comma-separated accounts dedicated to `-build` chat models. When the list includes existing pool accounts and Build chat models are enabled, automatic routing reserves them for `-build` models and excludes them from other models, intersecting model/API key account bindings. Explicit accounts, bound files, and operations without a model are unaffected; applied on save |
 | `NONSTREAM_KEEPALIVE` | `true` | When a non-streaming request waits longer than 10 seconds, return 200 first and write a newline every 10 seconds until the JSON body, so reverse proxies such as Cloudflare keep the connection open; errors after that point come back as the protocol error body |
 | `FAKE_STREAM` | `false` | Streaming requests get the full result as a non-streaming generation, retry on another account if it fails midway, then stream it in the protocol format; heartbeats continue while waiting |
+| `OUTPUT_CONTINUATION_STEP` | `32768` | Maximum output tokens per round for models with automatic output continuation, 1 to 1048576; the default matches AI Studio |
 | `YOUTUBE_LINKS` | `false` | Send YouTube links in user message text to the model as video and remove them from the text |
+| `FILE_SHARING` | `false` | Allow uploaded files and generated videos to be set to "Anyone with the link can view" |
+| `FILE_SHARING_UPLOADS` | `true` | With `FILE_SHARING=true`, also share uploads that do not set `share` |
+| `FILE_SHARING_VIDEOS` | `true` | With `FILE_SHARING=true`, also share the result of video jobs that do not set `share` |
 | `STRIP_THOUGHT_SIGNATURES` | `false` | Remove thought signatures from conversation history before sending upstream |
 | `SEARCH_MODEL_ALIASES` | `true` | Offer `-search` variants of search-capable models; requests using these variants enable Google Search |
 | `DISCOVER_HIDDEN_MODELS` | `false` | When syncing account model catalogs, find models that AI Studio hasn't made public yet and add them to the catalog |
@@ -799,17 +816,21 @@ The table lists program defaults when settings are omitted. `.env.example` expli
 | `USER_MESSAGE_REWRITE` | `off` | Rewrite Chinese user text in text-generation requests to Traditional or Martian Chinese without changing assistant history, thought parts, media, or function arguments/results; append a default Simplified Chinese reply instruction unless the user explicitly requests another language. `off`, `traditional`, or `martian`; applies to new requests on save |
 | `SILLYTAVERN_API_KEYS` | empty | Comma-separated local API keys that scope only `THINKING_GUARD` and `USER_MESSAGE_REWRITE`. If empty or none of the keys match current keys, these options are not restricted by key. Applied on save |
 | `FIRST_EVENT_HEDGE` | `off` | When a request has no first token for a while, send a backup request on an idle account (another account first, otherwise a free slot on the same account); the first to answer continues and the other is cancelled. `auto` waits for the p95 of each model and channel over the last 24 hours, and models with fewer than 20 requests are not hedged; a positive integer is the wait in seconds, and choosing Custom in settings fills in the recent p95 of the busiest model |
-| `FIRST_EVENT_HEDGE_MODELS` | `gemini-4-argon` | Comma-separated model IDs that get backup requests when `FIRST_EVENT_HEDGE` is not `off`; backup requests also count against account quota |
+| `FIRST_EVENT_HEDGE_MODELS` | empty | Comma-separated model IDs that get backup requests when `FIRST_EVENT_HEDGE` is not `off`; empty selects models with `output_continuation`. Explicit saved IDs are retained; backup requests also count against account quota |
 | `FIRST_EVENT_TIMEOUT` | `off` | Limit from account acquisition to the first upstream semantic event for each generation attempt; `off` or positive seconds. Cancels and switches accounts, counting toward `MAX_ACCOUNT_SWITCHES` without cooling the account. Applies to new requests on save |
 | `WAA_BACKEND` | `spidermonkey` | Run WAA in-process without a browser; `camoufox` remains optional, and legacy `go` is an alias for `spidermonkey` |
 | `CAMOUFOX_HEADED` | `false` | Camoufox backend only: open visible worker windows for troubleshooting; falls back to headless with a log notice when no graphical display is available |
-| `CAMOUFOX_BROWSER_MODE` | `isolated` | Camoufox backend only: one browser per account with `isolated`, or one shared browser with separate account contexts with `shared`; headed mode uses `isolated` |
+| `CAMOUFOX_BROWSER_MODE` | `isolated` | Camoufox backend only: one browser per account with `isolated`, or one shared browser with separate account contexts with `shared`; both support headed mode, and saving rebinds affected workers after their in-flight requests finish |
 | `MEDIA_OUTPUT` | `inline` | How Chat Completions and Messages include generated images and audio: `inline` embeds a data URI; `url` saves the file under `runtime/media/`, named by its content, and links to it at `/media/<file>` on this service, a path that does not check the API key; when the directory exceeds 1 GiB, the least recently used files are deleted first |
 | `MEDIA_BASE_URL` | empty | Service address used in media URLs, such as `https://ai.example.com`; empty uses the address of each request and follows `X-Forwarded-Proto` behind a reverse proxy |
 
 The service loads all account metadata without creating resident workers by default. Saving the four capacity settings applies them to subsequent scheduling immediately. Startup concurrency limits both SpiderMonkey and Camoufox; lowering the peak limit closes extra idle workers, and raising the resident count prewarms more. Low-memory defaults do not overwrite saved user settings.
 
 Both backends always use `temporary=true`; `TEMPORARY_CHAT` is no longer configurable and no extra Hello warmup generation is sent. A zero warm pool does not mean catalog startup or refresh creates no pages: temporary PageCatalog pages, reloads, and request Workers share the activity and startup budgets, with no extra page outside those limits when capacity is full.
+
+- `FILE_SHARING`: shared files and videos include a `drive_link` (`driveLink` for Gemini) preview link in the result; a request sets `share=true/false` for a single upload or video job
+- With `FILE_SHARING=false`, explicit `share=true` returns 400. When enabled, requests omitting `share` follow `FILE_SHARING_UPLOADS` or `FILE_SHARING_VIDEOS`. Sharing opens access through the Drive link; see the [Files and video protocols](docs/protocol.md) for permissions and failure handling.
+- See the [Build channel](docs/build.md) for the two upstream protocols and continuation rules selected by `BUILD_CHAT_PROTOCOL`.
 
 Google has moved `gemini-4` and other models to the task API on some accounts. By default, the service sends `CreateInteraction` background tasks for them, as AI Studio does. “Runtime & channels” in Settings marks migrated accounts. `GENERATE_CONTENT_ACCOUNTS` can select those accounts or preselect accounts that have not migrated yet.
 

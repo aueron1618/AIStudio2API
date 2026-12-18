@@ -166,9 +166,7 @@ func TestGoPageOwnsTelemetryLifetime(t *testing.T) {
 		if err := runtime.Close(); err != nil {
 			t.Fatal(err)
 		}
-		select {
-		case <-runtime.serviceStreamz.done:
-		default:
+		if !runtime.serviceStreamz.closed || runtime.serviceStreamz.timer != nil {
 			t.Fatal("Close did not join the telemetry reporter")
 		}
 		count := requests.Load()
@@ -533,6 +531,15 @@ func TestGoPageStartupTokenDistinguishesDriveDenialFromFailure(t *testing.T) {
 			denied, known := runtime.driveDeniedFast()
 			if denied != test.denied || known != (test.denied || test.token != "") || token != test.token || at.IsZero() != (token == "") {
 				t.Fatalf("Drive token present = %t, timestamp present = %t, denied = %t, known = %t", token != "", !at.IsZero(), denied, known)
+			}
+			wantAccess := DriveAccess("")
+			if test.token != "" {
+				wantAccess = DriveGranted
+			} else if test.denied {
+				wantAccess = DriveDenied
+			}
+			if access := runtime.driveAccessFast(); access != wantAccess || runtime.tokenStatus != test.status {
+				t.Fatalf("Drive access=%q status=%d, want %q %d", access, runtime.tokenStatus, wantAccess, test.status)
 			}
 		})
 	}

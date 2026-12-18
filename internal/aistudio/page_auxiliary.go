@@ -166,7 +166,7 @@ func (runtime *goWAARuntime) cookieBarReady() chan struct{} {
 	return runtime.cookieBarDone
 }
 
-// loadPageScripts 在文档子资源载入后按官网时序请求后续脚本与配置，见 aistudio/waa/waa.md「与官网会话的差异」
+// loadPageScripts 在文档子资源载入后按官网时序请求后续脚本与配置
 // 依次预取 api.js、载入反馈脚本与 Cookie 提示条 2a.json（回调载入 GTM）、载入 gapi client 并拉取账户资料与头像
 func (runtime *goWAARuntime) loadPageScripts(ctx context.Context) {
 	ready := runtime.cookieBarReady()
@@ -808,7 +808,7 @@ type cookieBarRecord struct {
 	UUID     string `json:"uuid"`
 }
 
-// dismissOverlays 在页面启动完成后关闭启动弹层，见 aistudio/waa/waa.md「与官网会话的差异」
+// dismissOverlays 在页面启动完成后关闭启动弹层
 // Google AI 方案账户未看过欢迎框时发 UpdateUserPreferences；2a.json 就绪且需显示提示条时发拒绝记录
 func (runtime *goWAARuntime) dismissOverlays(ctx context.Context) {
 	if !closedBefore(ctx, runtime.startupDone) {
@@ -982,6 +982,7 @@ func (runtime *goWAARuntime) loadPageToken(ctx context.Context, apiKey, visitID 
 		return
 	}
 	defer response.Body.Close()
+	runtime.tokenStatus = response.StatusCode
 	body, err := io.ReadAll(io.LimitReader(response.Body, 64<<10))
 	if err != nil || ctx.Err() != nil {
 		return
@@ -1062,7 +1063,7 @@ func (runtime *goWAARuntime) acknowledgeMedia(ctx context.Context, confirmed tim
 	})
 }
 
-// uploaded 在附件上传后立即经 drive.count 为各附件并发发出单文件 CountTokens，见 aistudio/waa/waa.md「与官网会话的差异」
+// uploaded 在附件上传后立即经 drive.count 为各附件并发发出单文件 CountTokens
 // 仅对非 image/* Drive 文件登记到 attachedFiles 供发送后读缩略图；图片文件登记到 elements 供回答占位曝光 VE
 func (runtime *goWAARuntime) uploaded(ctx context.Context, files []FileRef, drive pageDrive) {
 	model := runtime.elements.pageModel()

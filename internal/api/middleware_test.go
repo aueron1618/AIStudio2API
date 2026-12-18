@@ -506,6 +506,20 @@ func TestAccessLogResponseModelAfterTruncatedStream(t *testing.T) {
 	}
 }
 
+func TestAccessLogOrderedSSEResponseModel(t *testing.T) {
+	metadata := &accessLogMetadata{}
+	writer := &accessLogResponseWriter{ResponseWriter: httptest.NewRecorder(), metadata: metadata}
+	payload := officialOrder("anthropic", map[string]any{
+		"type": "message_start", "message": map[string]any{"model": "ordered-model"},
+	})
+	if err := writeSSE(writer, "message_start", payload); err != nil {
+		t.Fatal(err)
+	}
+	if model := metadata.finished(http.StatusOK, false).ResponseModel; model != "ordered-model" {
+		t.Fatalf("response model = %q", model)
+	}
+}
+
 type modelLogFailedWriter struct{ http.ResponseWriter }
 
 func (modelLogFailedWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }

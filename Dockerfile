@@ -73,7 +73,7 @@ RUN set -eux; \
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates tzdata \
+    ca-certificates tzdata tini \
     libgtk-3-0 libasound2 libnss3 libdbus-glib-1-2 libxtst6 libxrandr2 libgbm1 libxkbcommon0 \
     libpango-1.0-0 libcairo2 libxcomposite1 libxdamage1 libxfixes3 libx11-xcb1 \
     xvfb libfontconfig1 libegl1 libgl1 libgl1-mesa-dri libglx-mesa0 \
@@ -84,6 +84,7 @@ ENV LISTEN_ADDR=0.0.0.0:2048 \
     PREVIEW_LISTEN_ADDR=0.0.0.0:2050 \
     CAMOUFOX_PATH=/opt/camoufox/camoufox-bin
 EXPOSE 2048 2050
+ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
 CMD ["aistudio2api", "-open-ui=false"]
 
 FROM alpine:3.21 AS runtime-slim

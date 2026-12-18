@@ -53,6 +53,8 @@ type accessLogMetadata struct {
 	upstreamBytes   int64
 	usage           *aistudio.Usage
 	toolCalls       int
+	generation      bool
+	searched        bool
 	inputMessages   int
 	inputTextChars  int
 	inputMedia      int
@@ -97,7 +99,7 @@ func (writer *accessLogResponseWriter) FlushError() error {
 	if writer.status == 0 {
 		writer.WriteHeader(http.StatusOK)
 	}
-	return http.NewResponseController(writer.ResponseWriter).Flush()
+	return flushResponse(writer.ResponseWriter)
 }
 
 func (writer *accessLogResponseWriter) Unwrap() http.ResponseWriter {
@@ -124,6 +126,7 @@ func (metadata *accessLogMetadata) start(force bool) {
 		Method: metadata.method, Path: metadata.path, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
 		RequestedModel: metadata.requestedModel, ResponseModel: metadata.responseModel,
 		Parameters: metadata.parameterSnapshot(), RequestID: metadata.requestID,
+		Generation:    metadata.generation,
 		InputMessages: metadata.inputMessages, InputTextChars: metadata.inputTextChars,
 		InputMedia: metadata.inputMedia, InputMediaBytes: metadata.inputMediaBytes, InputFiles: metadata.inputFiles,
 		Authorized: metadata.authorized, APIKey: metadata.apiKey,
@@ -181,8 +184,8 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 		Parameters: metadata.parameterSnapshot(),
 		RequestID:  metadata.requestID, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
 		RequestedModel: metadata.requestedModel, ResponseModel: metadata.responseModel,
-		FinishReason: metadata.finishReason, Error: metadata.err, Canceled: metadata.canceled,
-		Attempts: slices.Clone(metadata.attempts), UpstreamCalls: calls, Authorized: metadata.authorized, APIKey: metadata.apiKey,
+		FinishReason: metadata.finishReason, Error: metadata.err, Canceled: metadata.canceled, Generation: metadata.generation,
+		Attempts: slices.Clone(metadata.attempts), UpstreamCalls: calls, Searched: metadata.searched, Authorized: metadata.authorized, APIKey: metadata.apiKey,
 	}
 }
 
@@ -354,6 +357,7 @@ func SetAccessLogGenerationInput(ctx context.Context, request aistudio.GenerateR
 	}
 	metadata.mu.Lock()
 	metadata.requestID = strings.TrimSpace(request.ID)
+	metadata.generation = true
 	metadata.inputMessages = len(request.Contents)
 	metadata.inputTextChars = textChars
 	metadata.inputMedia = media
@@ -499,6 +503,18 @@ func SetAccessLogGenerationResult(ctx context.Context, usage *aistudio.Usage, to
 			metadata.usage = &value
 		}
 		metadata.toolCalls = toolCalls
+		metadata.mu.Unlock()
+	}
+}
+
+// MarkAccessLogSearch 在上游事件带有 Google 搜索依据时记下本次请求执行了搜索
+func MarkAccessLogSearch(ctx context.Context, grounding *aistudio.GroundingMetadata) {
+	if grounding == nil || grounding.SearchEntryPoint == nil && len(grounding.WebSearchQueries) == 0 && len(grounding.ImageSearchQueries) == 0 {
+		return
+	}
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.searched = true
 		metadata.mu.Unlock()
 	}
 }
@@ -798,11 +814,15 @@ func apiKeys(configuredKeys string) []string {
 }
 
 func apiKeyCandidates(r *http.Request) []string {
+	queryKey := ""
+	if r.URL.RawQuery != "" {
+		queryKey = r.URL.Query().Get("key")
+	}
 	candidates := []string{
 		r.Header.Get("X-Goog-API-Key"),
 		r.Header.Get("X-API-Key"),
 		bearerToken(r.Header.Get("Authorization")),
-		r.URL.Query().Get("key"),
+		queryKey,
 	}
 	for index, candidate := range candidates {
 		candidates[index] = strings.TrimSpace(candidate)

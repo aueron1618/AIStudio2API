@@ -239,8 +239,14 @@ func (s *Store) Prompts(ctx context.Context, pageSize int, pageToken string) ([]
 	if pageSize > 0 {
 		limit = pageSize + 1
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+summaryColumns+` FROM prompts
-WHERE updated < ? OR (updated = ? AND id < ?) ORDER BY updated DESC, id DESC LIMIT ?`, after, after, id, limit)
+	var rows *sql.Rows
+	var err error
+	if pageToken == "" {
+		rows, err = s.db.QueryContext(ctx, `SELECT `+summaryColumns+` FROM prompts ORDER BY updated DESC, id DESC LIMIT ?`, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `SELECT `+summaryColumns+` FROM prompts
+WHERE (updated, id) < (?, ?) ORDER BY updated DESC, id DESC LIMIT ?`, after, id, limit)
+	}
 	if err != nil {
 		return nil, "", err
 	}

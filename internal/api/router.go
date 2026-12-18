@@ -45,6 +45,8 @@ type Config struct {
 	AntiTruncation func() bool
 	// ModelUnavailable checks public visibility of a model ID before alias resolution.
 	ModelUnavailable func(string) error
+	// FileSharing 返回设置是否打开文件分享链接
+	FileSharing func() bool
 	// WaitLaunch 在生成服务启动期间等到启动结束，公开 API 请求经它等待后再处理
 	WaitLaunch func(context.Context)
 	// EgressProxy 返回服务连接外部 MCP 服务器所用的出口代理，空串为直连
@@ -79,6 +81,8 @@ type server struct {
 	media         *mediaStore
 	voices        *voiceStore
 	voiceRankings voiceRankings
+	// liveInteractions 保存 Live Interactions 会话配置与临时令牌
+	liveInteractions *liveInteractionStore
 }
 
 var idSequence atomic.Uint64
@@ -91,7 +95,7 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 	s := &server{
 		service: service, config: config, responseStates: newResponseStateStore(config.States), uploads: newGeminiUploads(), caches: newGeminiCaches(),
 		thoughtSignatures: newThoughtSignatureStore(), pairing: &pairingTokens{}, loginViews: &loginViews{}, accountTasks: &accountTasks{},
-		media: &mediaStore{dir: config.MediaDir, limit: config.MediaLimit}, voices: &voiceStore{dir: config.VoicesDir},
+		media: &mediaStore{dir: config.MediaDir, limit: config.MediaLimit}, voices: &voiceStore{dir: config.VoicesDir}, liveInteractions: newLiveInteractionStore(),
 	}
 	if config.MediaDir != "" {
 		if err := s.media.trim(); err != nil {
@@ -126,6 +130,12 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 	public.HandleFunc("DELETE /v1beta/interactions/{id}", s.handleInteractionDelete)
 	public.HandleFunc("POST /v1/interactions/{id}/cancel", s.handleInteractionCancel)
 	public.HandleFunc("POST /v1beta/interactions/{id}/cancel", s.handleInteractionCancel)
+	for _, version := range []string{"v1", "v1beta"} {
+		public.HandleFunc("GET /"+version+"/interactions/live", s.handleLiveInteractions)
+		public.HandleFunc("POST /"+version+"/interactions/{id}/auth_tokens", s.handleLiveInteractionToken)
+		public.HandleFunc("DELETE /"+version+"/interactions/{id}/auth_tokens/{token}", s.handleLiveInteractionTokenDelete)
+		public.HandleFunc("POST /"+version+"/interactions/{action}", s.handleInteractionAction)
+	}
 	public.HandleFunc("POST /v1/files", s.handleFileUpload)
 	public.HandleFunc("GET /v1/files", geminiOr(s.handleGeminiFileList, s.handleFileList))
 	public.HandleFunc("GET /v1/files/{file}", geminiOr(s.handleGeminiFileGet, s.handleFileGet))
@@ -189,9 +199,15 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 			return config.APIKey, nil
 		}
 	}
-	// Limit the raw body and admit requests against one key snapshot before decoding,
-	// recording the decoded body, or waiting for the generation service.
-	publicHandler := bodyLimitMiddleware(authMiddleware(keyState, accountContextMiddleware(requestEncodingMiddleware(requestBodyMiddleware(config.Ledger, waitLaunchMiddleware(config.WaitLaunch, s.readyWithoutLaunch, public))))))
+	if s.config.APIKeys == nil {
+		s.config.APIKeys = func() string {
+			value, _ := keyState()
+			return value
+		}
+	}
+	// Resolve Live tokens before admitting requests against one key snapshot, and
+	// authenticate before decoding, recording the body, or waiting for launch.
+	publicHandler := bodyLimitMiddleware(liveTokenMiddleware(s.liveInteractions, authMiddleware(keyState, accountContextMiddleware(requestEncodingMiddleware(requestBodyMiddleware(config.Ledger, waitLaunchMiddleware(config.WaitLaunch, s.readyWithoutLaunch, public)))))))
 	loggedHandler := requestLoggingMiddleware(config.Admin, corsMiddleware(publicHandler))
 	root.Handle("/v1/", channelMiddleware(aistudio.ChannelPlayground, loggedHandler))
 	root.Handle("/build/v1/", channelMiddleware(aistudio.ChannelBuild,

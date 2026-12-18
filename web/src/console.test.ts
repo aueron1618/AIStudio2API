@@ -1,7 +1,8 @@
 import { nextTick } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { api, openAdminEvents } from './api'
-import type { AccountTask } from './types'
+import type { AccountTask, AdminLog, RequestSummary } from './types'
+import { createLogGrouper, groupLogs } from './logs'
 import { readTab, useTabParam } from './url'
 import { mountSetup } from './test-component'
 import { readPreference, writePreference } from './preference'
@@ -288,6 +289,53 @@ describe('console model visibility', () => {
     state.config.value = { ...state.config.value!, build_chat_models: true, hide_models: '' }
     expect(state.models.value).toEqual(catalog)
   })
+})
+
+it('batches request updates without duplicate IDs or changing newest-first order', async () => {
+  const state = await start()
+  const receive = vi.mocked(openAdminEvents).mock.calls[0]![0]
+  const request = (id: string, value: RequestSummary['state']) =>
+    ({ id, state: value }) as RequestSummary
+  state.requests.value = [request('old', 'running')]
+  for (const incoming of [
+    request('first', 'running'),
+    request('second', 'running'),
+    request('first', 'completed'),
+    request('old', 'completed'),
+  ])
+    receive({ type: 'request', data: incoming })
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  expect(state.requests.value.map(({ id, state: value }) => [id, value])).toEqual([
+    ['second', 'running'],
+    ['first', 'completed'],
+    ['old', 'completed'],
+  ])
+})
+
+it('keeps incremental log grouping equivalent across appends, sliding windows and resets', () => {
+  const grouper = createLogGrouper()
+  const entries: AdminLog[] = Array.from({ length: 160 }, (_, index) => ({
+    time: String(index),
+    level: index % 7 === 0 ? 'WARN' : 'INFO',
+    source: `account-${index % 3}`,
+    message: String(index),
+    event: 'request.progress',
+    ...(index % 4 === 0
+      ? { request: { id: `request-${index % 5}`, state: 'running' as const } }
+      : index % 4 === 1
+        ? { stage: { name: 'startup', step: (index % 3) + 1, steps: 3 } }
+        : {}),
+  }))
+  for (let end = 1; end <= entries.length; end++) {
+    const logs = entries.slice(Math.max(0, end - 40), end)
+    const actual = grouper.update(logs)
+    expect(actual.rows).toEqual(groupLogs(logs, new Map()))
+    expect(actual.sources).toEqual([...new Set(logs.map((entry) => entry.source))].sort())
+  }
+  expect(grouper.update([])).toEqual({ rows: [], sources: [] })
+  expect(grouper.update(entries.slice(0, 20)).rows).toEqual(
+    groupLogs(entries.slice(0, 20), new Map()),
+  )
 })
 
 it('replaces logs on reconnect even when the new snapshot is empty', async () => {

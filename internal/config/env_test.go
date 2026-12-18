@@ -434,6 +434,33 @@ func TestFirstEventHedgeModels(t *testing.T) {
 	}
 }
 
+func TestContinuationStepPreservesLocalControls(t *testing.T) {
+	for _, value := range []string{"1", "65536", "1048576", "0", "1048577", "official"} {
+		t.Run(value, func(t *testing.T) {
+			path := writeTestEnv(t, "ANTI_TRUNCATION=true\nAUTO_CONTINUATION=false\nOUTPUT_CONTINUATION_STEP="+value+"\n")
+			cfg, err := Load(path)
+			if err != nil || !cfg.AntiTruncation || cfg.AutoContinuation {
+				t.Fatalf("local continuation controls changed: %+v, %v", cfg, err)
+			}
+			valid := value == "1" || value == "65536" || value == "1048576"
+			if valid {
+				if cfg.envValues()["OUTPUT_CONTINUATION_STEP"] != value || len(cfg.Invalid) != 0 {
+					t.Fatalf("valid step was not retained: %+v", cfg)
+				}
+			} else if cfg.OutputContinuationStep != Default().OutputContinuationStep || len(cfg.Invalid) != 1 || cfg.Invalid[0].Key != "OUTPUT_CONTINUATION_STEP" {
+				t.Fatalf("invalid step did not fall back independently: %+v", cfg)
+			}
+			if err := cfg.Save(path); err != nil {
+				t.Fatal(err)
+			}
+			reloaded, err := Load(path)
+			if err != nil || reloaded.OutputContinuationStep != cfg.OutputContinuationStep || !reloaded.AntiTruncation || reloaded.AutoContinuation {
+				t.Fatalf("continuation settings did not round trip: %+v, %v", reloaded, err)
+			}
+		})
+	}
+}
+
 // TestCamoufoxAdvancedConfigLoadSaveAndInvalid 核对 Camoufox 有头模式与浏览器实例方式的默认省略、保存、规范化与无效值回退
 func TestCamoufoxAdvancedConfigLoadSaveAndInvalid(t *testing.T) {
 	path := writeTestEnv(t, "")

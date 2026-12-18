@@ -28,11 +28,11 @@ func TestHeadlessMemoryPreferences(t *testing.T) {
 		prefs["image.mem.surfacecache.max_size_kb"] != 32*1024 || prefs["browser.sessionhistory.max_total_viewers"] != 0 {
 		t.Fatal("headless workers need bounded idle resources")
 	}
-	active := containerRenderStateExpr(10, "fixture", true, interactiveFrameRate, 1)
+	active := containerRenderStateExpr(10, "fixture", true, interactiveFrameRate, 1, 0, 0)
 	if prefs["layout.frame_rate"] != interactiveFrameRate || !strings.Contains(active, `"gfx.display.frame-rate-divisor", 1`) {
 		t.Fatal("headless workers must start at the interactive frame rate before becoming idle")
 	}
-	idle := containerRenderStateExpr(10, "fixture", false, interactiveFrameRate, interactiveFrameRate)
+	idle := containerRenderStateExpr(10, "fixture", false, interactiveFrameRate, interactiveFrameRate, 0, 0)
 	if !strings.Contains(idle, `"gfx.display.frame-rate-divisor", `+strconv.Itoa(interactiveFrameRate)) || !strings.Contains(idle, "renderLayers = false") {
 		t.Fatal("ready headless workers must retain idle division and stop rendering")
 	}

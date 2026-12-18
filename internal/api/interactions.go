@@ -18,8 +18,9 @@ import (
 
 // handleInteraction 处理 Interactions 创建请求，支持流式、非流式、后台执行及前序交互续接
 func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
+	body, readErr := readRequestBody(r, 1<<20)
 	var request interactionRequest
-	if err := decodeJSON(r, &request); err != nil {
+	if err := decodeJSONBody(body, readErr, &request); err != nil {
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		return
 	}
@@ -29,6 +30,15 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		"temperature": config.Temperature, "top_p": config.TopP, "max_output_tokens": config.MaxOutputTokens,
 		"thinking_level": config.ThinkingLevel,
 	})
+	searchAliases, _ := s.searchSettings()
+	if err := s.checkPublicModel(request.Model, searchAliases); err != nil {
+		writeGeminiRequestError(w, err)
+		return
+	}
+	if model, live := s.liveInteractionModel(r.Context(), request.Model); live {
+		s.createLiveInteraction(w, body, model)
+		return
+	}
 	var previous responseHistory
 	if request.PreviousID != "" {
 		var ok bool
@@ -148,10 +158,9 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 	}
 	r = r.WithContext(ctx)
 	events, err := s.generate(ctx, generate)
+	stream := eventStream{ch: events}
 	if err == nil && request.Stream {
-		var stream eventStream
 		stream, _, err = awaitStreamStart(ctx, events)
-		events = stream.channel(ctx)
 	}
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
@@ -166,7 +175,7 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if mimeType := request.imageMIME(); mimeType != "" {
-		events = convertedImageEvents(ctx, events, mimeType)
+		stream = eventStream{ch: convertedImageEvents(ctx, stream.channel(ctx), mimeType)}
 	}
 	if request.Background {
 		if request.Stream {
@@ -180,7 +189,7 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 				}
 			}()
 		}
-		if err := s.streamInteraction(request.stream, r, request, generate, audioExpected, previous, current, created, events); err != nil {
+		if err := s.streamInteractionEvents(request.stream, r, request, generate, audioExpected, previous, current, created, stream); err != nil {
 			writeGeminiRequestError(discardResponseWriter{header: http.Header{}, body: failure}, err)
 		}
 		return
@@ -189,11 +198,11 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		out, err := openStream(w, sseHeartbeat)
 		defer out.stop()
 		if err == nil {
-			_ = s.streamInteraction(out, r, request, generate, audioExpected, previous, current, created, events)
+			_ = s.streamInteractionEvents(out, r, request, generate, audioExpected, previous, current, created, stream)
 		}
 		return
 	}
-	result, err := consumeEvents(ctx, events)
+	result, err := consumeEvents(ctx, stream.ch)
 	if err == nil {
 		err = validateInteractionResult(audioExpected, result)
 	}

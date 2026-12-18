@@ -20,6 +20,51 @@ import (
 
 const maskedFixtureKey = "\u2022\u2022\u2022\u2022test"
 
+func TestSearchAccountingSurvivesRollupRebuild(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "search.db")
+	logger := func(level, message string, attrs ...any) {
+		if level == "ERROR" || level == "WARN" {
+			t.Errorf("%s %s %v", level, message, attrs)
+		}
+	}
+	store, err := Open(path, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(-24 * time.Hour).Truncate(time.Hour)
+	store.Record(Row{ID: "searched", Time: at, Model: "flash", Searched: true})
+	store.Record(Row{ID: "searched", Time: at, Model: "flash", Searched: true})
+	store.Record(Row{ID: "plain", Time: at, Model: "flash"})
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for round := range 2 {
+		store, err = Open(path, logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		day, end := localDay(at.UnixMilli())
+		for _, source := range []source{fromRequests, fromHours, fromDays} {
+			var requests, searches int64
+			err := store.scan(t.Context(), segment{from: day, to: end, source: source}, nil, func(value *entry) {
+				requests += value.requests
+				searches += value.searches
+			})
+			if err != nil || requests != 2 || searches != 1 {
+				t.Errorf("round=%d source=%d requests=%d searches=%d err=%v", round, source, requests, searches, err)
+			}
+		}
+		if round == 0 {
+			if _, err := store.db.Exec(`DELETE FROM hours; DELETE FROM days;`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestLedgerUsageAndBodies 验证关闭前排队的记录落盘、当前与上一周期分开汇总、正文只保留最近条数
 func TestLedgerUsageAndBodies(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "requests.db")

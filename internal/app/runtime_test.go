@@ -412,10 +412,14 @@ func TestRuntimeHotChannelsAndRequestFlags(t *testing.T) {
 	cfg := config.Default()
 	cfg.UpstreamChannels, cfg.DiscoverHiddenModels = []string{"playground"}, false
 	cfg.AutoContinuation, cfg.BuildNativeNonstream = false, false
+	cfg.OutputContinuationStep = 16384
 	cfg.FirstEventHedge, cfg.FirstEventHedgeModels, cfg.FirstEventTimeout = "2", "shared", "10"
 	service.ApplyHotConfig(cfg)
 	service.ApplyChannelsAndHidden(cfg)
 	policy := service.currentFirstEventPolicy()
+	if service.continuationStep.Load() != 16384 {
+		t.Fatal("continuation token step did not apply")
+	}
 	has := func(id string) bool {
 		return slices.ContainsFunc(service.modelSnapshot(), func(model aistudio.Model) bool { return model.ID == id })
 	}
@@ -425,12 +429,39 @@ func TestRuntimeHotChannelsAndRequestFlags(t *testing.T) {
 	}
 	cfg.UpstreamChannels, cfg.DiscoverHiddenModels = []string{"playground", "build"}, true
 	cfg.AutoContinuation, cfg.BuildNativeNonstream = true, true
+	cfg.OutputContinuationStep = 32768
 	cfg.FirstEventHedge, cfg.FirstEventTimeout = "off", "off"
 	service.ApplyHotConfig(cfg)
 	service.ApplyChannelsAndHidden(cfg)
+	if service.continuationStep.Load() != 32768 {
+		t.Fatal("continuation token step did not hot update")
+	}
 	if !service.isDiscoverHiddenModels() || !service.pool.BuildEnabled() || !has("only-build") || has("hidden") || service.autoContinuationDisabled.Load() || !service.buildNativeNonstream.Load() ||
 		service.currentFirstEventPolicy().firstEventTimeout != 0 || service.currentFirstEventPolicy().hedgeAfter != 0 || policy.firstEventTimeout != 10*time.Second {
 		t.Fatalf("hot save failed to project cached models and new request flags: %+v", service.modelSnapshot())
+	}
+}
+
+func TestHighDemandSwitchBudgetIsSharedAndSnapshotted(t *testing.T) {
+	service := &trackedService{}
+	service.SetRequestPolicy(nil, 0)
+	service.SetHighDemandSwitchLimit(1, true)
+	budget := service.switchBudget(t.Context())
+	ctx := context.WithValue(t.Context(), switchBudgetKey{}, budget)
+	service.SetHighDemandSwitchLimit(0, true)
+	highDemand := &aistudio.RPCError{StatusCode: http.StatusServiceUnavailable, Message: "The model is overloaded. Please try again later."}
+	if !aistudio.UpstreamHighDemand(highDemand) {
+		t.Fatal("fixture must be a high-demand error")
+	}
+	failures := 0
+	if !budget.countSwitchFailure(&failures, highDemand) || failures != 0 {
+		t.Fatal("separate high-demand switch consumed the general cap")
+	}
+	if service.switchBudget(ctx).countSwitchFailure(&failures, highDemand) {
+		t.Fatal("another attempt obtained a separate high-demand budget")
+	}
+	if service.switchBudget(t.Context()).countSwitchFailure(&failures, highDemand) {
+		t.Fatal("new request did not use the hot-updated zero-switch cap")
 	}
 }
 

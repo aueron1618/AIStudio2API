@@ -11,8 +11,6 @@ import (
 	"time"
 )
 
-const DefaultTranscriptionModel = "gemini-transcribe-1"
-
 var errTranscriptionStreamClosed = errors.New("AI Studio transcription stream closed before finish")
 
 // transcriptionStageError 标注转录失败所处阶段（upload、generate、cleanup）以区分换号与冷却策略
@@ -36,7 +34,7 @@ func TranscriptionGenerationFailure(err error) bool {
 }
 
 // TranscriptionRequest 表示一次音频上传与转录请求
-// Size 单位为字节，超过 inlineMediaPreferDriveBytes 时优先选择具 Drive 能力的账户；Reader 须支持重定位到开头供换号重试
+// Size 单位为字节，超过 inlineMediaPreferDriveBytes 时组内先选已授权 Drive 的账户，超过内联上限时只选 Drive 可用的账户；Reader 须支持重定位到开头供换号重试
 type TranscriptionRequest struct {
 	ID                    string
 	Model                 string
@@ -73,13 +71,10 @@ type TranscriptionService interface {
 // 生成前失败且可换号时按阶段更新冷却并重试其他账户；通过 Emit 交出首个正文后不再换号重试
 func (s *PooledService) Transcribe(ctx context.Context, request TranscriptionRequest) (TranscriptionResult, error) {
 	modelID := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
-	if modelID == "" {
-		modelID = DefaultTranscriptionModel
-	}
 	request.Model = modelID
 	selection := AccountSelection{
 		ModelID: modelID, ModelAccessScope: modelID, Method: "generateContent", Capability: "transcription_output",
-		PreferDrive: request.Size > inlineMediaPreferDriveBytes,
+		PreferDrive: request.Size > inlineMediaPreferDriveBytes, RequireDrive: request.Size > maxInlineMediaFallbackBytes,
 	}
 	_, pinned := AccountLeaseFromContext(ctx)
 	maxAttempts := accountAttemptLimit(s.pool, pinned)
@@ -99,6 +94,9 @@ func (s *PooledService) Transcribe(ctx context.Context, request TranscriptionReq
 		if err != nil {
 			if requestErr != nil && NoMoreEligibleAccounts(err) {
 				break
+			}
+			if errors.Is(err, ErrNoDriveAccount) {
+				return result, &InlineMediaDriveRequiredError{SizeBytes: request.Size, InlineLimit: maxInlineMediaFallbackBytes}
 			}
 			return result, err
 		}
@@ -157,7 +155,7 @@ func (s *PooledService) Transcribe(ctx context.Context, request TranscriptionReq
 		if TranscriptionGenerationFailure(requestErr) {
 			stateErr = s.markRetryableFailure(ctx, lease, modelID, requestErr)
 		} else if errors.As(requestErr, &driveRequired) {
-			// 无 Drive 授权或空间满且音频超出内联上限时只换账户，不冷却原账户
+			// 无 Drive 授权或空间满且音频超出内联上限时只换到 Drive 可用的账户，不冷却原账户
 		} else if DefinitiveAuthenticationFailure(requestErr) {
 			stateErr = lease.ConfirmAuthenticationFailure(ctx, requestErr)
 		} else {
@@ -233,10 +231,10 @@ func (s *PooledService) transcribeWithLease(
 		if err != nil {
 			quotaExceeded := false
 			if driveAuthorizationMissing(err) {
-				s.pool.markDriveUnavailable(lease.Account(), driveAuthUnavailableTTL, false)
+				s.pool.recordDriveAccess(lease.Account(), DriveDenied)
 			} else if driveStorageQuotaExceeded(err) {
 				quotaExceeded = true
-				s.pool.markDriveUnavailable(lease.Account(), driveQuotaUnavailableTTL, true)
+				s.pool.markDriveFull(lease.Account())
 			} else {
 				return TranscriptionResult{}, &transcriptionStageError{stage: "upload", err: err}
 			}
@@ -244,7 +242,7 @@ func (s *PooledService) transcribeWithLease(
 				return TranscriptionResult{}, err
 			}
 		} else {
-			s.pool.clearDriveUnavailable(lease.Account())
+			s.pool.recordDriveUpload(lease.Account())
 			bound := false
 			defer func() {
 				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(attemptCtx), driveCleanupTimeout)

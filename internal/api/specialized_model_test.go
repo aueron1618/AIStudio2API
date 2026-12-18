@@ -53,7 +53,7 @@ func (service *specializedModelService) snapshot() []specializedModelCall {
 func (*specializedModelService) Models(context.Context) ([]aistudio.Model, error) {
 	return []aistudio.Model{
 		{ID: "test", Methods: []string{"generateContent", "embedContent", "predict", "createDecision"}, Capabilities: map[string]bool{"image_route": true}},
-		{ID: "audio", Methods: []string{"transcribe"}, Capabilities: map[string]bool{"transcription_output": true}},
+		{ID: "audio", Methods: []string{"transcribe", "generateContent"}, Capabilities: map[string]bool{"transcription_output": true}},
 	}, nil
 }
 
@@ -150,7 +150,7 @@ func TestOpenAITranscriptionMultipartOptions(t *testing.T) {
 	response := httptest.NewRecorder()
 	NewHandler(service, Config{Admin: admin}).ServeHTTP(response, request)
 	calls := service.snapshot()
-	if response.Code != http.StatusOK || len(calls) != 1 || calls[0].model != aistudio.DefaultTranscriptionModel || calls[0].channel != aistudio.ChannelPlayground {
+	if response.Code != http.StatusOK || len(calls) != 1 || calls[0].model != "audio" || calls[0].channel != aistudio.ChannelPlayground {
 		t.Fatalf("status=%d calls=%+v body=%s", response.Code, calls, response.Body)
 	}
 	config := calls[0].transcription.TranscriptionConfig

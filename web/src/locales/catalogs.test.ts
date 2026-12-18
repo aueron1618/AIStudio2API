@@ -35,6 +35,9 @@ describe('merged translation catalogs', () => {
       'settings.keyAccountsAll',
       'settings.restartInterrupts',
       'settings.restartService',
+      'settings.outputContinuationStep',
+      'settings.fileSharing',
+      'settings.maxHighDemandSwitches',
       'version.verifying',
       'settings.accountOrderHelp',
       'settings.pathPickerTitle',
@@ -119,6 +122,12 @@ describe('merged translation catalogs', () => {
       }
       expect(catalog['%s' + suffix]).toContain('{0}')
       for (const key of [
+        '函数调用之后上游结束生成 | 错误=%s',
+        '非空=%d',
+        '页面 %s 返回 HTTP %d',
+        '分享 Drive 文件: %w',
+        '音频不是有效 Base64',
+        '%w: Live 的对话轮只支持文本与 inlineData part',
         '\u8bfb\u53d6\u6d4f\u89c8\u5668\u8bed\u8a00\u4e0e\u65f6\u533a: %w',
         '\u751f\u6210\u670d\u52a1\u542f\u52a8 | 1/2 | \u51c6\u5907\u6a21\u578b\u76ee\u5f55 | \u7f13\u5b58=%d',
         '\u7f3a\u5c11 trajectory ID',

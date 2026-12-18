@@ -46,6 +46,20 @@ func TestGeminiInlineDataCompatibility(t *testing.T) {
 	}
 }
 
+func TestResponsesAudioMIMEPreservesBlobData(t *testing.T) {
+	var block openAIBlock
+	if err := json.Unmarshal([]byte(`{"type":"input_audio","audio_url":"data:audio/wav;base64,AQIDBA==","format":{"type":"audio/pcm","sample_rate":16000}}`), &block); err != nil {
+		t.Fatal(err)
+	}
+	part, _, err := openAIContentBlock(block)
+	if err != nil || part.InlineData == nil {
+		t.Fatalf("part=%+v err=%v", part, err)
+	}
+	if part.InlineData.MIME != "audio/l16;rate=16000;channels=1" || !bytes.Equal(part.InlineData.Bytes(), []byte{1, 2, 3, 4}) {
+		t.Fatalf("audio = %+v", part.InlineData)
+	}
+}
+
 func TestPNMImageDimensionLimit(t *testing.T) {
 	for _, header := range []string{"P6\n0 1\n255\n", "P6\n10001 10000\n255\n", "P6\n4294967296 4294967296\n255\n"} {
 		if _, _, _, _, _, ok := parsePNMHeader([]byte(header)); ok {

@@ -115,7 +115,7 @@ func newRuntime(
 	})
 	refresher := newAuthRuntimeRefresher(workers, requests, globalProxy)
 	refresher.store = store
-	refresher.camoufoxHeaded = camoufoxHeaded
+	refresher.SetCamoufoxHeaded(camoufoxHeaded)
 	workers.refresher = refresher
 	client := aistudio.NewClient(aistudio.ClientOptions{
 		Transport:       &authRetryTransport{transport: transport, refresher: refresher},
@@ -167,10 +167,12 @@ type switchBudgetKey struct{}
 
 // All attempts, including cold starts and continuations, share the admitted request's quota budget.
 type requestSwitchBudget struct {
-	interval    time.Duration
-	maxSwitches int64
-	quotaLimit  uint64
-	quotaUsed   atomic.Uint64
+	interval        time.Duration
+	maxSwitches     int64
+	quotaLimit      uint64
+	quotaUsed       atomic.Uint64
+	highDemandLimit uint64
+	highDemandUsed  atomic.Uint64
 }
 
 // trackedService 封装单代生成服务的生命周期、模型目录同步、请求调度与跨账户重试
@@ -181,6 +183,8 @@ type requestSwitchBudget struct {
 //   - 叶子锁：modelsMu（models）、modelRetriesMu（modelRetries）
 //   - 叶子锁：catalogRoundMu（目录轮次与缺失探测）、shortQuotaRefreshMu（短 429 节流）
 type trackedService struct {
+	// continuationStep 是自动续写每轮的输出 token 数，保存设置后立即替换
+	continuationStep atomic.Int64
 	// buildNativeNonstream 表示非流式请求优先使用 Build 原生单次调用，保存设置后立即替换
 	buildNativeNonstream     atomic.Bool
 	autoContinuationDisabled atomic.Bool
@@ -235,6 +239,8 @@ type trackedService struct {
 	accountSwitchInterval atomic.Int64
 	// quotaSwitchLimit 编码额度失败换号上限：0 表示不限制，k > 0 表示最多换 k-1 次号（零值即默认不限）
 	quotaSwitchLimit atomic.Uint64
+	// highDemandSwitchLimit 编码上游 503 后的换号上限：0 表示与其他失败共用 maxAccountSwitches，k > 0 表示单独计数、最多换 k-1 次号
+	highDemandSwitchLimit atomic.Int64
 	// modelMapping 是 MODEL_MAPPING 解析出的模型别名，保存设置后立即替换
 	modelMapping atomic.Pointer[[]config.ModelAlias]
 	// disconnects 记录各模型与通道最近的请求终态，判断成片断连
@@ -372,6 +378,15 @@ func (service *trackedService) SetSwitchPolicy(interval time.Duration, maxQuotaS
 	service.quotaSwitchLimit.Store(uint64(max(maxQuotaSwitches, 0)) + 1)
 }
 
+// SetHighDemandSwitchLimit 替换之后的请求在上游返回 503 后的换号上限，separate 为 false 时与其他失败共用 MAX_ACCOUNT_SWITCHES
+func (service *trackedService) SetHighDemandSwitchLimit(limit int, separate bool) {
+	if !separate {
+		service.highDemandSwitchLimit.Store(0)
+		return
+	}
+	service.highDemandSwitchLimit.Store(int64(max(limit, 0)) + 1)
+}
+
 // ApplyHotConfig 热应用生成服务设置使其作用于后续请求，不影响进行中的请求
 func (service *trackedService) ApplyHotConfig(cfg config.Config) {
 	service.SetAutoContinuation(cfg.AutoContinuation)
@@ -384,9 +399,14 @@ func (service *trackedService) ApplyHotConfig(cfg config.Config) {
 			StripThoughtSignatures: cfg.StripThoughtSignatures,
 			ContinuationRewrite:    cfg.ContinuationRewrite,
 			ContinuationPrompt:     cfg.ContinuationPrompt,
+			ContinuationStep:       int64(cfg.OutputContinuationStep),
+			FileSharing:            cfg.FileSharing,
+			FileSharingUploads:     cfg.FileSharingUploads,
+			FileSharingVideos:      cfg.FileSharingVideos,
 		})
 	}
 	service.buildNativeNonstream.Store(cfg.BuildNativeNonstream)
+	service.continuationStep.Store(int64(cfg.OutputContinuationStep))
 	if cfg.RequestTimeout > 0 {
 		service.timeout.Store(int64(cfg.RequestTimeout))
 	}
@@ -405,6 +425,18 @@ func (service *trackedService) ApplyHotConfig(cfg config.Config) {
 			service.protected.SetSetupTimeout(cfg.InitTimeout)
 		}
 	}
+	if service.workers != nil && service.workers.camoufox != "" {
+		hotCfg := cfg
+		hotCfg.WAABackend = config.WAABackendCamoufox
+		headed, sharedBrowser, noDisplayFallback := effectiveCamoufoxOptions(hotCfg, camoufoxHasDisplay())
+		changed := service.workers.SetCamoufoxOptions(headed, sharedBrowser)
+		if service.refresher != nil {
+			service.refresher.SetCamoufoxHeaded(headed)
+		}
+		if changed && noDisplayFallback {
+			service.requests.log("service", "WARN", "当前环境没有图形界面，Camoufox 有头模式不可用，改按无头模式运行")
+		}
+	}
 	hedgeAuto, hedgeAfter, _ := config.ParseFirstEventHedge(cfg.FirstEventHedge)
 	firstEventTimeout, _ := config.ParseFirstEventTimeout(cfg.FirstEventTimeout)
 	service.firstEventPolicy.Store(&firstEventPolicy{
@@ -418,6 +450,8 @@ func (service *trackedService) ApplyHotConfig(cfg config.Config) {
 	switchInterval, _ := config.ParseAccountSwitchInterval(cfg.AccountSwitchInterval)
 	quotaLimit, quotaLimited, _ := config.ParseMaxQuotaSwitches(cfg.MaxQuotaSwitches)
 	service.SetSwitchPolicy(switchInterval, quotaLimit, quotaLimited)
+	highDemandLimit, highDemandSeparate, _ := config.ParseMaxHighDemandSwitches(cfg.MaxHighDemandSwitches)
+	service.SetHighDemandSwitchLimit(highDemandLimit, highDemandSeparate)
 }
 
 func (service *trackedService) currentFirstEventPolicy() firstEventPolicy {
@@ -437,7 +471,7 @@ func (service *trackedService) switchBudget(ctx context.Context) *requestSwitchB
 	}
 	return &requestSwitchBudget{
 		interval: time.Duration(service.accountSwitchInterval.Load()), maxSwitches: service.maxAccountSwitches.Load(),
-		quotaLimit: service.quotaSwitchLimit.Load(),
+		quotaLimit: service.quotaSwitchLimit.Load(), highDemandLimit: uint64(service.highDemandSwitchLimit.Load()),
 	}
 }
 
@@ -2561,6 +2595,8 @@ type generateRetry struct {
 	buildRejection    *rejectedBuildAttempt
 	// buildOnly 表示请求只能经 Build 通道发送，Build 拒绝参数时不改用 Playground
 	buildOnly bool
+	// continuesInteraction 表示请求续接上游 interaction，上游 404 指 interaction 不存在而非模型下架
+	continuesInteraction bool
 	// attemptFailure 是最近一次既非额度冷却也非 Build 参数拒绝的尝试错误
 	attemptFailure error
 	// missingInlineMedia 表示已因复用的内联附件文件不存在而在同一账户重试过
@@ -2617,11 +2653,11 @@ func (service *trackedService) generateWithRetry(
 	modelID := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
 	continuationRounds := 1
 	if !service.autoContinuationDisabled.Load() {
-		continuationRounds = service.pool.OutputContinuationRounds(modelID, request.Config.MaxOutputTokens)
+		continuationRounds = service.pool.OutputContinuationRounds(modelID, request.Config.MaxOutputTokens, service.continuationStep.Load())
 	}
 	unbound := requestedAccountID == "" && resourceID == ""
 	fileBound := requestedAccountID == "" && resourceID != ""
-	retry := &generateRetry{maxAttempts: 1, recoveredWorker: make(map[string]struct{}), buildOnly: aistudio.RequestBuildOnly(request)}
+	retry := &generateRetry{maxAttempts: 1, recoveredWorker: make(map[string]struct{}), buildOnly: aistudio.RequestBuildOnly(request), continuesInteraction: request.PreviousInteractionID != ""}
 	if unbound || fileBound {
 		retry.maxAttempts = max(len(service.pool.EnabledAccounts()), 1)
 	}
@@ -2635,6 +2671,9 @@ func (service *trackedService) generateWithRetry(
 	fePolicy := service.currentFirstEventPolicy()
 	buildNativeNonstream := service.buildNativeNonstream.Load()
 	hedgeable := !request.Background && !assistant && (fePolicy.hedgeAuto || fePolicy.hedgeAfter > 0) && slices.Contains(fePolicy.hedgeModels, modelID)
+	if len(fePolicy.hedgeModels) == 0 {
+		hedgeable = !request.Background && !assistant && (fePolicy.hedgeAuto || fePolicy.hedgeAfter > 0) && service.pool.ModelHasCapability(modelID, "output_continuation")
+	}
 	hedged := false
 	var winner *generateAttempt
 	var activity *upstreamActivity
@@ -2706,6 +2745,7 @@ func (service *trackedService) generateWithRetry(
 			selection.AllowedAccountIDs = []string{quotaAccount}
 		}
 		keepImages := service.pool.InteractionModel(modelID)
+		var driveRequired *aistudio.InlineMediaDriveRequiredError
 		applyMediaPreference := func() {
 			if assistant || selection.Channel == aistudio.ChannelBuild {
 				return
@@ -2715,6 +2755,16 @@ func (service *trackedService) generateWithRetry(
 				selection.PreferredAccountIDs = service.pool.InlineMediaAccounts(request.Contents, selection.AllowedAccountIDs)
 				selection.PreferIdlePage = len(selection.PreferredAccountIDs) > 0
 			}
+			if unbound {
+				driveRequired = aistudio.RequestDriveRequirement(request.Contents, false)
+				selection.RequireDrive = driveRequired != nil
+				if keepImages && driveRequired == nil {
+					driveRequired = aistudio.RequestDriveRequirement(request.Contents, true)
+					selection.RequireInteractionDrive = driveRequired != nil
+				}
+			}
+			// Referenced Drive files copied to another account require Drive access.
+			selection.RequireDrive = selection.RequireDrive || copyFiles
 		}
 		applyMediaPreference()
 		if len(retry.attempted) > 0 {
@@ -2775,6 +2825,8 @@ func (service *trackedService) generateWithRetry(
 			var cooling *aistudio.AllCoolingError
 			switch {
 			case err != nil && aistudio.NoMoreEligibleAccounts(acquireErr):
+			case driveRequired != nil && errors.Is(acquireErr, aistudio.ErrNoDriveAccount):
+				err = driveRequired
 			case retry.attemptFailure != nil && errors.As(acquireErr, &cooling):
 				err = retry.attemptFailure
 			case retry.quotaReason != "" && errors.As(acquireErr, &cooling):
@@ -3464,6 +3516,9 @@ func (service *trackedService) settleAttempt(
 	if releaseErr := lease.Release(); releaseErr != nil {
 		return attemptOutcome{err: errors.Join(err, releaseErr), failedAt: time.Now(), accountID: accountID, accountLabel: accountLabel}
 	}
+	if !retry.continuesInteraction && service.modelRemoved(requestCtx, accountID, modelID, err, retry.attempted) {
+		return attemptOutcome{err: fmt.Errorf("%w: %s", aistudio.ErrModelNotFound, modelID), failedAt: time.Now(), accountID: accountID, accountLabel: accountLabel}
+	}
 	if budget.interval == 0 && (!quotaFailure || budget.quotaLimit == 0) {
 		service.workers.spareForCooling(requestCtx, attempt.selection, accountID, cooledUntil)
 	}
@@ -3500,6 +3555,9 @@ func (budget *requestSwitchBudget) countSwitchFailure(failures *int, err error) 
 	}
 	if _, quota := aistudio.QuotaCooldownForError(err, time.Now()); quota {
 		return budget.quotaLimit == 0 || budget.quotaUsed.Add(1) < budget.quotaLimit
+	}
+	if budget.highDemandLimit > 0 && aistudio.UpstreamHighDemand(err) {
+		return budget.highDemandUsed.Add(1) < budget.highDemandLimit
 	}
 	*failures++
 	return int64(*failures) <= budget.maxSwitches
@@ -4041,6 +4099,7 @@ func (service *trackedService) forwardEvents(
 			// A terminal event can finish the HTTP handler before this source is drained.
 			api.SetAccessLogGenerationResult(requestCtx, usage, toolCalls)
 		}
+		api.MarkAccessLogSearch(requestCtx, event.Grounding)
 		api.SetAccessLogTarget(requestCtx, event.ProviderModel, accountLabel())
 		if terminal {
 			continue
@@ -4057,6 +4116,9 @@ func (service *trackedService) forwardEvents(
 			if event.TrailingError != nil {
 				api.SetAccessLogTrailingError(requestCtx, event.TrailingError)
 				service.requests.logRequestProgress(requestID, accountLabel(), "WARN", "函数调用之后上游结束生成", "error", event.TrailingError)
+			}
+			if event.OutputStepLimited {
+				service.requests.logRequestProgress(requestID, accountLabel(), "INFO", "回答分多轮生成后达到输出上限；可在设置中调大长输出每轮上限", "model", modelID)
 			}
 			state = "completed"
 			terminal = true

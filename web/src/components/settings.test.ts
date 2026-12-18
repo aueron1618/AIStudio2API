@@ -88,6 +88,10 @@ const config: ServiceConfig = {
   build_native_nonstream: false,
   nonstream_keepalive: false,
   fake_stream: false,
+  output_continuation_step: 32768,
+  file_sharing: false,
+  file_sharing_uploads: true,
+  file_sharing_videos: true,
   thinking_guard: false,
   user_message_rewrite: 'off',
   youtube_links: false,
@@ -123,6 +127,7 @@ const config: ServiceConfig = {
   per_account_concurrency: 1,
   max_account_switches: 3,
   max_quota_switches: 'off',
+  max_high_demand_switches: 'shared',
   account_switch_interval: 'off',
   routing_strategy: 'round-robin',
   account_order: '',
@@ -511,7 +516,9 @@ describe('merged configuration editors', () => {
     const instance = mountSetup<{
       form: ServiceConfig
       changedFields: Set<keyof ServiceConfig>
-      effectiveCamoufoxBrowserMode: ServiceConfig['camoufox_browser_mode']
+      continuationStepMode: string
+      continuationStepEditing: boolean
+      continuationStepOptions: number[]
       restartDialog: boolean
       restartPending: boolean
       restartImpact: string
@@ -637,27 +644,43 @@ describe('merged configuration editors', () => {
     )
   })
 
-  it('forces headed Camoufox to isolated mode without replacing the saved shared preference', async () => {
+  it('hot-saves headed Camoufox with the shared browser preference without a restart prompt', async () => {
     const { state } = editor({
       waa_backend: 'camoufox',
       camoufox_browser_mode: 'shared',
       camoufox_display_available: true,
     })
-    vi.mocked(api.saveConfig).mockImplementation(async (value) => ({
-      ...value,
-      service_restart_required: true,
-    }))
-    expect(state.effectiveCamoufoxBrowserMode).toBe('shared')
+    vi.mocked(api.saveConfig).mockImplementation(async (value) => value)
     state.form.camoufox_headed = true
-    expect(state.effectiveCamoufoxBrowserMode).toBe('isolated')
+    expect(state.form.camoufox_browser_mode).toBe('shared')
     await state.saveConfig()
     expect(api.saveConfig).toHaveBeenCalledWith(
       expect.objectContaining({ camoufox_headed: true, camoufox_browser_mode: 'shared' }),
     )
-    expect(state.restartDialog).toBe(true)
+    expect(state.restartDialog).toBe(false)
     expect(api.restartService).not.toHaveBeenCalled()
     state.form.camoufox_headed = false
-    expect(state.effectiveCamoufoxBrowserMode).toBe('shared')
+    expect(state.form.camoufox_browser_mode).toBe('shared')
+  })
+
+  it('saves upstream output limits alongside local continuation and truncation switches', async () => {
+    const { state } = editor({ output_continuation_step: 50000 })
+    vi.mocked(api.saveConfig).mockImplementation(async (value) => value)
+    expect(state.continuationStepOptions).toEqual([32768, 65536, 128000, 1048576, 50000])
+    state.continuationStepMode = 'custom'
+    expect(state.continuationStepEditing).toBe(true)
+    expect(state.form.output_continuation_step).toBe(50000)
+    state.continuationStepMode = '65536'
+    state.form.anti_truncation = true
+    state.form.auto_continuation = false
+    await state.saveConfig()
+    expect(api.saveConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        output_continuation_step: 65536,
+        anti_truncation: true,
+        auto_continuation: false,
+      }),
+    )
   })
 
   it('uses finite saved worker values when a numeric field is blank', async () => {

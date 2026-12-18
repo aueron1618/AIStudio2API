@@ -66,7 +66,12 @@ func (s *server) handleOpenAITranscription(w http.ResponseWriter, r *http.Reques
 	setAccessLogRequestedModel(r.Context(), r.FormValue("model"))
 	model := strings.TrimPrefix(strings.TrimSpace(r.FormValue("model")), "models/")
 	if model == "" {
-		model = aistudio.DefaultTranscriptionModel
+		models, err := s.models(r.Context())
+		if err != nil {
+			writeOpenAIRequestError(w, err)
+			return
+		}
+		model = defaultTranscriptionModel(models)
 	}
 	model, _, err := s.resolveAntiTruncationModel(model)
 	if err != nil {

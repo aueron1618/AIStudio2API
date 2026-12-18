@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// pageUploader 是在上传附件前后发出官网页面伴随请求的账户页面，见 aistudio/waa/waa.md「与官网会话的差异」
+// pageUploader 是在上传附件前后发出官网页面伴随请求的账户页面
 type pageUploader interface {
 	// driveDenied 判断页面载入时申请 Drive access token 是否被拒，被拒时附件改走内联且不再申请令牌与文件夹
 	driveDenied(ctx context.Context) bool
@@ -83,6 +83,25 @@ func (runtime *goWAARuntime) driveDeniedFast() (denied bool, known bool) {
 	default:
 		return false, false
 	}
+}
+
+// driveAccessFast reports only a token or confirmed Drive grant denial; transient failures remain unknown.
+func (runtime *goWAARuntime) driveAccessFast() DriveAccess {
+	if runtime.tokenReady == nil {
+		return ""
+	}
+	select {
+	case <-runtime.tokenReady:
+	default:
+		return ""
+	}
+	switch {
+	case runtime.accessToken != "":
+		return DriveGranted
+	case runtime.driveAccessDenied:
+		return DriveDenied
+	}
+	return ""
 }
 
 // beforeUploadNonBlocking 非阻塞记录插入文件的界面操作，不等待启动请求返回
