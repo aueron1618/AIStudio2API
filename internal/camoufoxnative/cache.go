@@ -14,9 +14,9 @@ import (
 
 const accountCacheDirectoryName = "camoufox-cache"
 
-const legacyCloakProfileDirectoryName = "cloak-profile"
-
 const accountCacheCapacityKB = 32768
+
+const legacyCloakProfileDirectoryName = "cloak-profile"
 
 // retiringCaches 记录正在后台关闭中的 Worker 仍占用的账户缓存目录
 var retiringCaches sync.Map

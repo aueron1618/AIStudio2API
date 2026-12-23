@@ -472,27 +472,26 @@ func (s *server) handleImportChromeAccounts(w http.ResponseWriter, r *http.Reque
 		writeAdminError(w, http.StatusBadRequest, "invalid_request", "需要有效的 Chrome 账号列表，一次最多 100 项")
 		return
 	}
+	ids := make([]string, len(input.Accounts))
 	task := AccountTask{Kind: "chrome", Items: make([]AccountTaskItem, len(input.Accounts))}
 	for index, account := range input.Accounts {
 		if strings.TrimSpace(account.ID) == "" {
 			writeAdminError(w, http.StatusBadRequest, "invalid_request", "Chrome 账号 ID 不能为空")
 			return
 		}
+		ids[index] = account.ID
 		task.Items[index] = AccountTaskItem{State: "pending"}
 	}
 	s.startAccountTask(w, r, task, func(ctx context.Context, update accountTaskUpdate) {
-		runAccountTaskItems(ctx, update, len(input.Accounts), func(ctx context.Context, index int) (AdminAccount, error) {
-			accounts, err := s.config.Admin.ImportChromeAccounts(ctx, ChromeImportInput{
-				AccountIDs: []string{input.Accounts[index].ID},
-				Proxy:      input.Proxy, Locale: input.Locale, Timezone: input.Timezone,
+		s.config.Admin.ImportChromeAccountBatch(ctx, ChromeImportInput{
+			AccountIDs: ids,
+			Proxy:      input.Proxy, Locale: input.Locale, Timezone: input.Timezone,
+		}, func(index int, change func(*AccountTaskItem)) {
+			update(func(task *AccountTask) {
+				if index >= 0 && index < len(task.Items) {
+					change(&task.Items[index])
+				}
 			})
-			if err != nil {
-				return AdminAccount{}, err
-			}
-			if len(accounts) != 1 {
-				return AdminAccount{}, errors.New("Chrome 账号导入未返回单个账户")
-			}
-			return accounts[0], nil
 		})
 	})
 }

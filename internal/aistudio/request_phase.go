@@ -38,16 +38,16 @@ func reportContinuationRound(ctx context.Context) {
 
 type upstreamCallContextKey struct{}
 
-type upstreamCallObserver func(accountLabel, channel string, parameters *UpstreamGenerationParameters) func(state string, rateLimited bool)
+type upstreamCallObserver func(accountLabel, model, channel string, parameters *UpstreamGenerationParameters) func(state string, rateLimited bool)
 
 // ContextWithUpstreamCallObserver 记录每次实际发往上游的生成调用和发送参数，返回在调用结束时写入终态与是否 429 的结算函数
 func ContextWithUpstreamCallObserver(ctx context.Context, observer upstreamCallObserver) context.Context {
 	return context.WithValue(ctx, upstreamCallContextKey{}, observer)
 }
 
-func beginUpstreamCall(ctx context.Context, accountLabel, channel string, rpc RPCRequest) func(state string, rateLimited bool) {
+func beginUpstreamCall(ctx context.Context, accountLabel, model, channel string, rpc RPCRequest) func(state string, rateLimited bool) {
 	if observer, ok := ctx.Value(upstreamCallContextKey{}).(upstreamCallObserver); ok && observer != nil {
-		return observer(accountLabel, channel, rpc.generationParameters())
+		return observer(accountLabel, model, channel, rpc.generationParameters())
 	}
 	return nil
 }

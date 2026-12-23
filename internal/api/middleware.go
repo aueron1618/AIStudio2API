@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -69,8 +70,20 @@ type accessLogMetadata struct {
 	authorized      bool
 	apiKey          string
 
-	clientParameters   map[string]any
-	upstreamParameters *aistudio.UpstreamGenerationParameters
+	clientParameters       map[string]any
+	upstreamParameters     *aistudio.UpstreamGenerationParameters
+	replyTool              bool
+	replyToolCalls         int
+	replyToolContinuations int
+	temperature            string
+	topP                   string
+	thinking               string
+	maxOutputTokens        string
+	modelGroup             string
+	outputImages           int
+	outputSongs            int
+	audioSeconds           int64
+	audioVideoSeconds      int64
 }
 
 type accessLogResponseWriter struct {
@@ -126,6 +139,8 @@ func (metadata *accessLogMetadata) start(force bool) {
 		Method: metadata.method, Path: metadata.path, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
 		RequestedModel: metadata.requestedModel, ResponseModel: metadata.responseModel,
 		Parameters: metadata.parameterSnapshot(), RequestID: metadata.requestID,
+		ModelGroup:  metadata.modelGroup,
+		Temperature: metadata.temperature, TopP: metadata.topP, Thinking: metadata.thinking, MaxOutputTokens: metadata.maxOutputTokens,
 		Generation:    metadata.generation,
 		InputMessages: metadata.inputMessages, InputTextChars: metadata.inputTextChars,
 		InputMedia: metadata.inputMedia, InputMediaBytes: metadata.inputMediaBytes, InputFiles: metadata.inputFiles,
@@ -152,7 +167,7 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 	// can start last, even on the same account and channel as the winner.
 	final := -1
 	for i, call := range calls {
-		if len(calls) == 1 || metadata.account != "" && call.Account == metadata.account && call.Channel == metadata.channel {
+		if len(calls) == 1 || metadata.account != "" && call.Account == metadata.account && call.Channel == metadata.channel && (call.Model == "" || call.Model == metadata.model) {
 			if final >= 0 {
 				final = -1
 				break
@@ -184,8 +199,14 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 		Parameters: metadata.parameterSnapshot(),
 		RequestID:  metadata.requestID, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
 		RequestedModel: metadata.requestedModel, ResponseModel: metadata.responseModel,
+		Temperature: metadata.temperature, TopP: metadata.topP, Thinking: metadata.thinking, MaxOutputTokens: metadata.maxOutputTokens,
+		ModelGroup: metadata.modelGroup,
+		ReplyTool:  metadata.replyTool, ReplyToolCalls: metadata.replyToolCalls, ReplyToolContinuations: metadata.replyToolContinuations,
 		FinishReason: metadata.finishReason, Error: metadata.err, Canceled: metadata.canceled, Generation: metadata.generation,
-		Attempts: slices.Clone(metadata.attempts), UpstreamCalls: calls, Searched: metadata.searched, Authorized: metadata.authorized, APIKey: metadata.apiKey,
+		Attempts: slices.Clone(metadata.attempts), UpstreamCalls: calls, Searched: metadata.searched,
+		OutputImages: metadata.outputImages, OutputSongs: metadata.outputSongs,
+		AudioSeconds: metadata.audioSeconds, AudioVideoSeconds: metadata.audioVideoSeconds,
+		Authorized: metadata.authorized, APIKey: metadata.apiKey,
 	}
 }
 
@@ -330,6 +351,43 @@ func logReasoningEffort(raw json.RawMessage) string {
 	return reasoning.Effort
 }
 
+// SetAccessLogGenerationConfig records resolved settings alongside the client snapshot.
+func SetAccessLogGenerationConfig(ctx context.Context, config aistudio.GenerationConfig) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.generation = true
+		metadata.temperature = formatLogFloat(config.Temperature)
+		metadata.topP = formatLogFloat(config.TopP)
+		metadata.thinking = formatLogThinking(config)
+		metadata.maxOutputTokens = formatLogInt(config.MaxOutputTokens)
+		metadata.mu.Unlock()
+	}
+}
+
+func formatLogFloat(value *float64) string {
+	if value == nil {
+		return "默认"
+	}
+	return strconv.FormatFloat(*value, 'f', -1, 64)
+}
+
+func formatLogInt(value *int64) string {
+	if value == nil {
+		return "默认"
+	}
+	return strconv.FormatInt(*value, 10)
+}
+
+func formatLogThinking(config aistudio.GenerationConfig) string {
+	if effort := strings.TrimSpace(config.ReasoningEffort); effort != "" {
+		return effort
+	}
+	if config.ThinkingBudget != nil {
+		return "预算" + strconv.FormatInt(*config.ThinkingBudget, 10)
+	}
+	return "默认"
+}
+
 // SetAccessLogGenerationInput 统计生成请求的输入消息、字符、媒体与文件数，并同步 requestID
 func SetAccessLogGenerationInput(ctx context.Context, request aistudio.GenerateRequest) {
 	metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata)
@@ -416,6 +474,36 @@ func SetAccessLogChannel(ctx context.Context, channel string) {
 		metadata.channel = strings.TrimSpace(channel)
 		metadata.mu.Unlock()
 	}
+}
+
+// SetAccessLogModelGroup 记录请求经由的模型组名（未经过模型组时为空）
+func SetAccessLogModelGroup(ctx context.Context, group string) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.modelGroup = strings.TrimSpace(group)
+		metadata.mu.Unlock()
+	}
+}
+
+// AccessLogModelGroup 返回请求经由的模型组名，未经过模型组时为空
+func AccessLogModelGroup(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		defer metadata.mu.Unlock()
+		return metadata.modelGroup
+	}
+	return ""
+}
+
+// responseModel 在请求经由模型组且已知实际回答模型时返回实际模型，其余返回原请求模型
+func responseModel(ctx context.Context, requested, provider string) string {
+	if AccessLogModelGroup(ctx) != "" && provider != "" {
+		return provider
+	}
+	return requested
 }
 
 // SetAccessLogError 记录请求最终错误并推算 failureStatus（context.Canceled 记为 499 并标记 canceled）
@@ -507,6 +595,58 @@ func SetAccessLogGenerationResult(ctx context.Context, usage *aistudio.Usage, to
 	}
 }
 
+// SetAccessLogReplyTool 记录本次生成尝试是否实际启用回复工具并重置 final 调用与续接轮数计数
+func SetAccessLogReplyTool(ctx context.Context, enabled bool) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.replyTool = enabled
+		metadata.replyToolCalls = 0
+		metadata.replyToolContinuations = 0
+		metadata.mu.Unlock()
+	}
+}
+
+// AddAccessLogReplyToolCall 累加本次生成解包的回复工具 final 调用次数
+func AddAccessLogReplyToolCall(ctx context.Context) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.replyToolCalls++
+		metadata.mu.Unlock()
+	}
+}
+
+// AddAccessLogReplyToolContinuation 累加本次生成回复工具 more=true 触发的自动续接轮数
+func AddAccessLogReplyToolContinuation(ctx context.Context) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.replyToolContinuations++
+		metadata.mu.Unlock()
+	}
+}
+
+// AddAccessLogOutputMedia 累加本次生成输出的图片张数与音频首数
+func AddAccessLogOutputMedia(ctx context.Context, images, songs int) {
+	if images <= 0 && songs <= 0 {
+		return
+	}
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.outputImages += images
+		metadata.outputSongs += songs
+		metadata.mu.Unlock()
+	}
+}
+
+// SetAccessLogLiveDuration 记录 Live 会话的纯音频与音视频整秒时长
+func SetAccessLogLiveDuration(ctx context.Context, audioSeconds, audioVideoSeconds int64) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.audioSeconds = audioSeconds
+		metadata.audioVideoSeconds = audioVideoSeconds
+		metadata.mu.Unlock()
+	}
+}
+
 // MarkAccessLogSearch 在上游事件带有 Google 搜索依据时记下本次请求执行了搜索
 func MarkAccessLogSearch(ctx context.Context, grounding *aistudio.GroundingMetadata) {
 	if grounding == nil || grounding.SearchEntryPoint == nil && len(grounding.WebSearchQueries) == 0 && len(grounding.ImageSearchQueries) == 0 {
@@ -520,11 +660,11 @@ func MarkAccessLogSearch(ctx context.Context, grounding *aistudio.GroundingMetad
 }
 
 // upstreamCallObserver 返回上游调用观察器：登记实际调用与参数，完成回调经 sync.Once 至多记录一次终态
-func (metadata *accessLogMetadata) upstreamCallObserver() func(account, channel string, parameters *aistudio.UpstreamGenerationParameters) func(state string, rateLimited bool) {
-	return func(account, channel string, parameters *aistudio.UpstreamGenerationParameters) func(state string, rateLimited bool) {
+func (metadata *accessLogMetadata) upstreamCallObserver() func(account, model, channel string, parameters *aistudio.UpstreamGenerationParameters) func(state string, rateLimited bool) {
+	return func(account, model, channel string, parameters *aistudio.UpstreamGenerationParameters) func(state string, rateLimited bool) {
 		metadata.mu.Lock()
 		index := len(metadata.upstreamCalls)
-		metadata.upstreamCalls = append(metadata.upstreamCalls, UpstreamCall{Account: account, Channel: channel})
+		metadata.upstreamCalls = append(metadata.upstreamCalls, UpstreamCall{Account: account, Model: model, Channel: channel})
 		if parameters != nil {
 			metadata.upstreamParameters = new(*parameters)
 		}

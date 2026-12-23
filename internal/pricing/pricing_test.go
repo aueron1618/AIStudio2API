@@ -41,8 +41,9 @@ func TestPricingSchedule(t *testing.T) {
 		{"3.8 Flash 12-31 PT 末尾", "gemini-3.8-flash", jan1.Add(-time.Millisecond), 1_000_000, 500_000, 100_000, 0.7875},
 		{"3.8 Flash 01-01 PT 零点", "gemini-3.8-flash", jan1, 1_000_000, 500_000, 100_000, 1.575},
 	} {
-		if got := TierCost(check.model, check.at, check.input > LongContext, check.input, check.cached, check.output); math.Abs(got-check.want) > 1e-9 {
-			t.Errorf("%s: TierCost = %v, 应为 %v", check.name, got, check.want)
+		got, unpriced := UsageCost(check.model, check.at, check.input > LongContext, Usage{Input: check.input, Cached: check.cached, Output: check.output})
+		if unpriced || math.Abs(got-check.want) > 1e-9 {
+			t.Errorf("%s: UsageCost = %v (unpriced=%v), 应为 %v", check.name, got, unpriced, check.want)
 		}
 	}
 	if got := Boundaries(dec1, jan1); len(got) != 0 {

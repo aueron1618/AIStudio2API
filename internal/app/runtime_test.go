@@ -479,7 +479,7 @@ func TestHedgeUsesGenerateContentAccountOverride(t *testing.T) {
 		service.workers.accounts[id] = worker
 	}
 	selection := aistudio.AccountSelection{ModelID: "shared", Method: "generateContent", Channel: aistudio.ChannelPlayground, AllowedAccountIDs: ids}
-	if lease, _ := service.tryHedgeLease(t.Context(), []aistudio.AccountSelection{selection}, selection.ModelID); lease != nil {
+	if lease, _ := service.tryHedgeLease(t.Context(), []hedgeSelection{{selection: selection}}, selection.ModelID); lease != nil {
 		_ = lease.Release()
 		t.Fatal("task-backed model should not spawn a hedge")
 	}
@@ -487,7 +487,7 @@ func TestHedgeUsesGenerateContentAccountOverride(t *testing.T) {
 	cfg := config.Default()
 	cfg.GenerateContentAccounts = chosen
 	service.ApplyHotConfig(cfg)
-	lease, _ := service.tryHedgeLease(t.Context(), []aistudio.AccountSelection{selection}, selection.ModelID)
+	lease, _ := service.tryHedgeLease(t.Context(), []hedgeSelection{{selection: selection}}, selection.ModelID)
 	if lease == nil {
 		t.Fatal("GenerateContent override should make its account eligible to hedge")
 	}
@@ -496,6 +496,110 @@ func TestHedgeUsesGenerateContentAccountOverride(t *testing.T) {
 	}
 	if err := lease.Release(); err != nil {
 		t.Fatal(err)
+	}
+	assertRetryLeasesReleased(t, service)
+}
+
+func TestModelGroupMembersPreserveChannelAndVisibility(t *testing.T) {
+	service := retryTestRuntime(t, nil)
+	service.models = []aistudio.Model{{ID: "shared", Methods: []string{"generateContent", "countTokens"}}}
+	cfg := config.Default()
+	cfg.HideModels = "shared"
+	service.ApplyHotConfig(cfg)
+	request := aistudio.GenerateRequest{Model: "fallback"}
+	if _, err := service.prepareMember(t.Context(), request, "shared", true); !errors.Is(err, aistudio.ErrModelNotFound) {
+		t.Fatalf("hidden group member was accepted: %v", err)
+	}
+	cfg.HideModels = ""
+	service.ApplyHotConfig(cfg)
+	ctx := aistudio.ContextWithChannel(t.Context(), aistudio.ChannelPlayground)
+	member, err := service.prepareMember(ctx, request, "shared", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection, _, _ := service.buildMemberSelection(ctx, member, "", "", "", nil, false, true, false)
+	if selection.Channel != aistudio.ChannelPlayground || selection.ModelID != "shared" {
+		t.Fatalf("member lost fixed route: %+v", selection)
+	}
+	service.SetModelGroups([]config.ModelGroup{{Name: "fallback", Models: []string{"shared"}}})
+	models := service.withAliases(slices.Clone(service.models), service.currentVisibility())
+	if !slices.ContainsFunc(models, func(model aistudio.Model) bool { return model.ID == "fallback" }) {
+		t.Fatalf("visible group missing: %+v", models)
+	}
+	cfg.HideModels = "shared"
+	service.ApplyHotConfig(cfg)
+	service.SetModelGroups([]config.ModelGroup{{Name: "fallback", Models: []string{"shared"}}})
+	models = service.withAliases(slices.Clone(service.models), service.currentVisibility())
+	if slices.ContainsFunc(models, func(model aistudio.Model) bool { return model.ID == "fallback" }) {
+		t.Fatalf("group exposed its only hidden member: %+v", models)
+	}
+}
+
+func TestHedgeSelectionDoesNotBypassModelAccountScope(t *testing.T) {
+	service := retryTestRuntime(t, nil)
+	ids := service.pool.EnabledAccounts()
+	primary := aistudio.AccountSelection{ModelID: "shared", AllowedAccountIDs: []string{ids[0]}}
+	selections := service.hedgeSelections(primary, ids[0], false, map[string]struct{}{ids[0]: {}})
+	if len(selections) != 2 || selections[1].selection.AccountID != "" ||
+		!slices.Equal(selections[1].selection.AllowedAccountIDs, []string{ids[0]}) ||
+		len(selections[0].selection.AllowedAccountIDs) != 0 || !selections[1].allowBusy {
+		t.Fatalf("hedge escaped its account scope: %+v", selections)
+	}
+}
+
+func TestModelGroupRetriesMemberOnSameAccount(t *testing.T) {
+	var calls []aistudio.GenerateRequest
+	service := retryTestRuntime(t, func(_ context.Context, request aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
+		calls = append(calls, request)
+		if request.Model == "shared" {
+			return nil, &aistudio.RPCError{StatusCode: 429, Message: "You have reached your usage limit, resets in 1 hour"}
+		}
+		events := make(chan aistudio.Event, 2)
+		events <- aistudio.Event{Kind: aistudio.EventText, Text: "completed"}
+		events <- aistudio.Event{Kind: aistudio.EventFinish}
+		close(events)
+		return events, nil
+	})
+	service.SetRequestPolicy(nil, 0)
+	service.pool.SetRoutingStrategy("fill-first")
+	for _, id := range service.pool.EnabledAccounts() {
+		if err := service.pool.SetCatalog(id, aistudio.BenefitTierFree, []aistudio.Model{
+			{ID: "shared", Methods: []string{"generateContent"}},
+			{ID: "second", Methods: []string{"generateContent"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(aistudio.ContextWithChannel(t.Context(), aistudio.ChannelPlayground), 5*time.Second)
+	defer cancel()
+	request := aistudio.GenerateRequest{ID: "group-fallback", Model: "fallback"}
+	var members []preparedMember
+	for _, model := range []string{"shared", "second"} {
+		member, err := service.prepareMember(ctx, request, model, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		members = append(members, member)
+	}
+	service.requests.start(request, cancel)
+	acquire := func(ctx context.Context, selection aistudio.AccountSelection, _ bool, _ *int, _ *time.Duration) (*aistudio.AccountLease, error) {
+		if selection.Channel != aistudio.ChannelPlayground {
+			return nil, errors.New("model group lost its fixed channel")
+		}
+		return service.pool.AcquireFor(ctx, selection)
+	}
+	events := make(chan aistudio.Event)
+	go service.generatePrepared(ctx, ctx, cancel, time.Now(), members, true, "", acquire, events)
+	for event := range events {
+		if event.Err != nil {
+			t.Fatal(event.Err)
+		}
+		if event.ProviderModel != "second" {
+			t.Fatalf("group response did not identify chosen member: %+v", event)
+		}
+	}
+	if len(calls) != 2 || calls[0].Model != "shared" || calls[1].Model != "second" || calls[0].AccountID != calls[1].AccountID {
+		t.Fatalf("member quota used a different account or request: %+v", calls)
 	}
 	assertRetryLeasesReleased(t, service)
 }

@@ -133,12 +133,19 @@ const config: ServiceConfig = {
   account_order: '',
   upstream_channels: ['playground', 'build'],
   model_mapping: '',
+  model_groups: '',
   model_channels: '',
   model_accounts: '',
   api_key_accounts: 'first-key:account-a',
   waa_backend: 'spidermonkey',
   camoufox_headed: false,
   camoufox_browser_mode: 'isolated',
+  camoufox_path: '',
+  camoufox_version: '',
+  camoufox_builtin_version: '',
+  camoufox_firefox_major: 158,
+  camoufox_active_version: '',
+  camoufox_version_warning: '',
   camoufox_display_available: false,
   strip_thought_signatures: false,
   media_output: 'inline',
@@ -165,7 +172,7 @@ describe('merged settings controls', () => {
     const props = { accounts: [], models: [], loading: false, error: '' }
     const inactive = await render(SettingsPanel, { ...props, config })
     expect(inactive).toContain(messages['settings.camoufoxOnlyHint'].replaceAll('&', '&amp;'))
-    expect(inactive.match(/<fieldset disabled\b/g)).toHaveLength(2)
+    expect(inactive.match(/<fieldset disabled\b/g)).toHaveLength(3)
 
     const noDisplay = await render(SettingsPanel, {
       ...props,
@@ -881,10 +888,12 @@ describe('merged configuration editors', () => {
         listing: PathListing
         failure: string
         load: (path: string) => Promise<void>
-      }>(PathPicker, { open: false, start: '' })
+      }>(PathPicker, { open: false, start: '', kind: 'camoufox' })
       cleanups.push(instance.unmount)
       const first = instance.state.load('D:\\old')
       await instance.state.load(latest.path)
+      expect(api.paths).toHaveBeenNthCalledWith(1, 'D:\\old', 'camoufox')
+      expect(api.paths).toHaveBeenNthCalledWith(2, latest.path, 'camoufox')
       if (fail) reject(new Error('old failure'))
       else resolve({ path: 'D:\\old', parent: '', entries: [] })
       await first

@@ -61,6 +61,22 @@ func TestPageDriveDenialIsKnownOnlyWhenConfirmed(t *testing.T) {
 	}
 }
 
+func TestBrowserlessProfileKeepsLegacyGeometryFallback(t *testing.T) {
+	config := map[string]any{
+		"window.outerWidth": 1200, "window.outerHeight": 900,
+		"window.screenX": 10, "window.screenY": 20,
+	}
+	profile, _, _ := profileFromFingerprint(config)
+	if profile.Window["innerWidth"] != float64(1200) || profile.Window["innerHeight"] != float64(815) || profile.Window["mozInnerScreenY"] != float64(105) {
+		t.Fatalf("legacy fingerprint lost browserless geometry: %v", profile.Window)
+	}
+	config["window.innerWidth"], config["window.innerHeight"] = 1182, 780
+	profile, _, _ = profileFromFingerprint(config)
+	if profile.Window["innerWidth"] != 1182 || profile.Window["innerHeight"] != 780 || profile.Window["mozInnerScreenY"] != float64(131) {
+		t.Fatalf("explicit fingerprint dimensions were overwritten: %v", profile.Window)
+	}
+}
+
 func TestQuotaCooldownForError(t *testing.T) {
 	now := time.Date(2026, 10, 19, 18, 17, 20, 0, time.UTC)
 	dailyDelay := time.Date(2026, 10, 20, 7, 0, 0, 0, time.UTC).Sub(now)

@@ -1,6 +1,9 @@
 package aistudio
 
-import "context"
+import (
+	"context"
+	"slices"
+)
 
 type requestChannelKey struct{}
 
@@ -17,10 +20,14 @@ func ChannelFromContext(ctx context.Context) Channel {
 
 func selectionWithChannel(ctx context.Context, selection AccountSelection) AccountSelection {
 	// 无模型的账户租约用于目录同步、文件和认证，不属于模型调用。
-	if selection.ModelID != "" {
+	if selection.ModelID != "" || len(selection.Models) > 0 {
 		if channel := ChannelFromContext(ctx); channel != "" {
 			selection.Channel = channel
 			selection.PreferredChannel = ""
+			selection.Models = slices.Clone(selection.Models)
+			for index := range selection.Models {
+				selection.Models[index] = selectionWithChannel(ctx, selection.Models[index])
+			}
 		}
 	}
 	return selection

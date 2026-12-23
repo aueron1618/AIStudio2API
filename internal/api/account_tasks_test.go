@@ -222,6 +222,14 @@ func (*taskEndpointAdmin) ImportChromeAccounts(context.Context, ChromeImportInpu
 	return []AdminAccount{{Label: "chrome@example.test"}}, nil
 }
 
+func (*taskEndpointAdmin) ImportChromeAccountBatch(_ context.Context, input ChromeImportInput, update func(int, func(*AccountTaskItem))) {
+	for index := range input.AccountIDs {
+		update(index, func(item *AccountTaskItem) {
+			item.Label, item.State = "chrome@example.test", "done"
+		})
+	}
+}
+
 func (*taskEndpointAdmin) Events(context.Context) (<-chan AdminEvent, error) {
 	return make(chan AdminEvent), nil
 }

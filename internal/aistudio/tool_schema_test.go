@@ -109,7 +109,7 @@ func TestToolSchemaKeepsFileTools(t *testing.T) {
 		{Name: "Write", Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`)},
 	}}
 	before, _ := json.Marshal(tools)
-	wire, _, err := encodeRequestedTools(tools)
+	wire, _, err := encodeRequestedToolsWithNames(tools, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,12 +131,39 @@ func TestToolSchemaLongNameCollision(t *testing.T) {
 	short := wireFunctionName(long)
 	for _, names := range [][]string{{long, short}, {short, long}} {
 		tools := Tools{Functions: []FunctionDeclaration{{Name: names[0]}, {Name: names[1]}}}
-		if _, _, err := encodeRequestedTools(tools); err == nil {
+		if _, _, err := encodeRequestedToolsWithNames(tools, nil); err == nil {
 			t.Fatal("ambiguous wire function names were accepted")
 		}
-		if _, err := EncodeCountTokensRequest(TokenCountRequest{Model: "test", Tools: tools}); err == nil {
-			t.Fatal("token count accepted ambiguous wire function names")
+		toWire, toOrig := buildFunctionNameMap(tools.Functions)
+		if toWire[long] == toWire[short] || toWire[short] != short || toOrig[toWire[long]] != long {
+			t.Fatalf("collision was not disambiguated: wire=%v originals=%v", toWire, toOrig)
 		}
+		if _, _, err := encodeRequestedToolsWithNames(tools, toWire); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := EncodeCountTokensRequest(TokenCountRequest{Model: "test", Tools: tools, Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "run"}}}}}); err != nil {
+			t.Fatalf("token count rejected disambiguated names: %v", err)
+		}
+	}
+}
+
+func TestRequiredToolPromptUsesCollisionSafeNames(t *testing.T) {
+	long := strings.Repeat("a", 64)
+	short := wireFunctionName(long)
+	userSystem := "User instruction." + requiredToolsLine([]string{long, short})
+	request := GenerateRequest{System: []string{userSystem}, Tools: Tools{
+		Functions:  []FunctionDeclaration{{Name: long}, {Name: short}},
+		ToolConfig: ToolConfig{Mode: "required"},
+	}}
+	prepared, _, err := prepareToolRequest(request, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toWire, _ := buildFunctionNameMap(prepared.Tools.Functions)
+	system := prepared.systemWithFunctionNames(toWire)
+	want := userSystem + requiredToolsLine([]string{toWire[long], short})
+	if len(system) != 1 || system[0] != want || request.System[0] != userSystem || prepared.System[0] != userSystem+requiredToolsLine([]string{long, short}) {
+		t.Fatalf("required tools changed user instructions or lost collision mapping: %q", system)
 	}
 }
 
@@ -148,7 +175,7 @@ func TestToolSchemaLongFunctionNames(t *testing.T) {
 	for _, name := range names {
 		functions = append(functions, FunctionDeclaration{Name: name, Parameters: json.RawMessage(`{"type":"object"}`)})
 	}
-	wire, _, err := encodeRequestedTools(Tools{Functions: functions})
+	wire, _, err := encodeRequestedToolsWithNames(Tools{Functions: functions}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +199,8 @@ func TestToolSchemaLongFunctionNames(t *testing.T) {
 		t.Fatalf("历史中的函数名与声明不一致: %s", history)
 	}
 	var received []string
-	emit := restoreFunctionNames(functions, func(event Event) error {
+	_, originals := buildFunctionNameMap(functions)
+	emit := restoreFunctionNamesMap(originals, func(event Event) error {
 		received = append(received, event.FunctionCall.Name)
 		return nil
 	})

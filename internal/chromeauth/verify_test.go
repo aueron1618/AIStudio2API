@@ -60,9 +60,12 @@ func TestVerifyHTTPIdentityAndRotatedCookies(t *testing.T) {
 			if err != nil || email != "Real@Example.com" {
 				t.Fatalf("verified identity = %q, error = %v", email, err)
 			}
-			models, err := verifyModels(t.Context(), client, &state, http.Header{"X-Goog-Authuser": {"0"}}, authUser)
+			models, cookies, err := fetchModels(t.Context(), client, &state, http.Header{"X-Goog-Authuser": {"0"}}, authUser)
 			if err != nil || models != 1 || calls != 2 {
 				t.Fatalf("verified models = %d, calls = %d, error = %v", models, calls, err)
+			}
+			if err := cookies.mergeInto(&state); err != nil {
+				t.Fatal(err)
 			}
 			if value, _ := state.CookieValue("__Secure-1PAPISID", aiStudioChatURL, time.Now()); value != "renewed-secret" {
 				t.Fatal("model verification did not retain rotated cookies")
@@ -131,7 +134,7 @@ func TestVerifyHTTPRejectsInvalidModelResponses(t *testing.T) {
 					Header: http.Header{"Content-Type": {test.contentType}},
 				}, nil
 			})}
-			if models, err := verifyModels(t.Context(), client, &state, make(http.Header), 0); err == nil || models != 0 {
+			if models, _, err := fetchModels(t.Context(), client, &state, make(http.Header), 0); err == nil || models != 0 {
 				t.Fatalf("invalid model verification succeeded: models=%d, error=%v", models, err)
 			}
 		})

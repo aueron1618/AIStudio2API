@@ -32,8 +32,9 @@ func TestSearchAccountingSurvivesRollupRebuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := time.Now().Add(-24 * time.Hour).Truncate(time.Hour)
-	store.Record(Row{ID: "searched", Time: at, Model: "flash", Searched: true})
-	store.Record(Row{ID: "searched", Time: at, Model: "flash", Searched: true})
+	row := Row{ID: "searched", Time: at, Model: "flash", Searched: true, HasBreakdown: true, InputAudioTokens: 2, OutputImageCount: 3, AudioSeconds: 4, AudioVideoSeconds: 5}
+	store.Record(row)
+	store.Record(row)
 	store.Record(Row{ID: "plain", Time: at, Model: "flash"})
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
@@ -46,12 +47,20 @@ func TestSearchAccountingSurvivesRollupRebuild(t *testing.T) {
 		day, end := localDay(at.UnixMilli())
 		for _, source := range []source{fromRequests, fromHours, fromDays} {
 			var requests, searches int64
+			var inputAudio, outputImages, audio, audioVideo int64
 			err := store.scan(t.Context(), segment{from: day, to: end, source: source}, nil, func(value *entry) {
 				requests += value.requests
 				searches += value.searches
+				inputAudio += value.inputAudioTokens
+				outputImages += value.outputImageCount
+				audio += value.audioSeconds
+				audioVideo += value.audioVideoSeconds
 			})
 			if err != nil || requests != 2 || searches != 1 {
 				t.Errorf("round=%d source=%d requests=%d searches=%d err=%v", round, source, requests, searches, err)
+			}
+			if inputAudio != 2 || outputImages != 3 || audio != 4 || audioVideo != 5 {
+				t.Errorf("round=%d source=%d lost modality/live usage: audioTokens=%d images=%d audio=%d audioVideo=%d", round, source, inputAudio, outputImages, audio, audioVideo)
 			}
 		}
 		if round == 0 {
@@ -496,7 +505,7 @@ func TestExportRecordsModelColumns(t *testing.T) {
 	now := time.Now().UTC()
 	calls := []api.UpstreamCall{{Account: "first", Channel: "build", State: "failed", RateLimited: true}}
 	if err := store.write([]write{
-		{row: &Row{ID: "new", Time: now.Add(time.Millisecond), Model: "resolved-model", RequestedModel: "=requested", ResponseModel: "+response", APIKey: maskedFixtureKey,
+		{row: &Row{ID: "new", Time: now.Add(time.Millisecond), Model: "resolved-model", RequestedModel: "=requested", ResponseModel: "+response", ModelGroup: "=group", ReplyTool: true, ReplyToolCalls: 2, ReplyToolContinuations: 1, APIKey: maskedFixtureKey,
 			Duration: time.Second, LastOutput: 950 * time.Millisecond, FirstOutputTokens: 2, OutputChunks: 4, ReasoningChunks: 2,
 			MaxChunkGap: 105 * time.Millisecond, NonStream: true, ReplyTokens: 3, ToolCalls: 1, AverageTokensPerSecond: 2.875, UpstreamCalls: calls}},
 		{row: &Row{ID: "old", Time: now, Model: "legacy-model", Duration: 500 * time.Millisecond, ReplyTokens: 3, ReasoningTokens: 2}},
@@ -511,7 +520,7 @@ func TestExportRecordsModelColumns(t *testing.T) {
 		t.Fatalf("record detail lost speed or call observations: %+v, %v", page, err)
 	}
 	if record := page.Items[0]; record.LastOutputMS != 950 || record.FirstOutputTokens != 2 || record.OutputChunks != 4 ||
-		record.ReasoningChunks != 2 || record.MaxChunkGapMS != 105 || !record.NonStream || record.ToolCalls != 1 {
+		record.ReasoningChunks != 2 || record.MaxChunkGapMS != 105 || !record.NonStream || record.ToolCalls != 1 || record.ModelGroup != "=group" || !record.ReplyTool || record.ReplyToolCalls != 2 || record.ReplyToolContinuations != 1 {
 		t.Fatalf("record detail lost stream or tool call measurements: %+v", record)
 	}
 	var output strings.Builder
@@ -529,6 +538,7 @@ func TestExportRecordsModelColumns(t *testing.T) {
 		"proof_ms", "proof_lock_ms", "proof_interaction_ms", "proof_refresh_ms", "proof_compute_ms",
 		"average_tokens_per_second", "upstream_calls",
 		"last_output_ms", "first_output_tokens", "output_chunks", "reasoning_chunks", "max_chunk_gap_ms", "non_stream",
+		"model_group", "reply_tool", "reply_tool_calls", "reply_tool_continuations",
 	}
 	if !slices.Equal(records[0], wantHeader) {
 		t.Fatalf("header=%v want=%v", records[0], wantHeader)
@@ -542,8 +552,8 @@ func TestExportRecordsModelColumns(t *testing.T) {
 	if records[1][28] != "2.875" || records[2][28] != "10" || !strings.Contains(records[1][29], `"rate_limited":true`) || records[2][29] != "" || records[3][29] != "[]" {
 		t.Fatalf("export lost stored/fallback speed or observed calls: %v", records)
 	}
-	if !slices.Equal(records[1][30:], []string{"950", "2", "4", "2", "105", "true"}) ||
-		!slices.Equal(records[2][30:], []string{"0", "0", "0", "0", "0", "false"}) || records[1][18] != "1" {
+	if !slices.Equal(records[1][30:], []string{"950", "2", "4", "2", "105", "true", "'=group", "true", "2", "1"}) ||
+		!slices.Equal(records[2][30:], []string{"0", "0", "0", "0", "0", "false", "", "false", "0", "0"}) || records[1][18] != "1" {
 		t.Fatalf("export lost stream or tool call measurements: %v", records)
 	}
 	if _, err := store.db.Exec(`UPDATE requests SET upstream_calls = '{}' WHERE id = 'new'`); err != nil {

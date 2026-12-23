@@ -21,9 +21,9 @@ func TestRequestRowModelFields(t *testing.T) {
 		{"no_resolved_model", "", "requested-alias", "response-json-model"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			entry := api.AccessLog{Model: tc.model, RequestedModel: tc.requested, ResponseModel: tc.response, APIKey: maskedKey, Authorized: true, Status: 200}
+			entry := api.AccessLog{Model: tc.model, ModelGroup: "fallback-group", RequestedModel: tc.requested, ResponseModel: tc.response, APIKey: maskedKey, Authorized: true, Status: 200}
 			row := requestRow(entry, time.Now())
-			if row.Model != tc.model || row.RequestedModel != tc.requested || row.ResponseModel != tc.response || row.APIKey != maskedKey {
+			if row.Model != tc.model || row.ModelGroup != entry.ModelGroup || row.RequestedModel != tc.requested || row.ResponseModel != tc.response || row.APIKey != maskedKey {
 				t.Fatalf("row=%+v", row)
 			}
 			if data := requestLogData(entry); data.Model != tc.model {

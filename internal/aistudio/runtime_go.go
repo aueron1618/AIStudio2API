@@ -33,14 +33,15 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/rhythm"
 )
 
-// WAA 与页面 RPC 常量；waaLifetime 为单次 VM 生命周期，firefoxInnerHeightDiff 为 Firefox 159 窗口边框高度差（CSS 像素）
+// WAA 与页面 RPC 常量；waaLifetime 为单次 VM 生命周期
 const (
-	waaCreateURL           = "https://waa-pa.clients6.google.com/$rpc/google.internal.waa.v1.Waa/Create"
-	waaRequestKey          = "lmnUSbltwc5ULv48iKLX"
-	waaAPIKey              = "AIzaSyBGb5fGAyC-pRcRU6MUHb__b_vKha71HRE"
-	waaLifetime            = 12 * time.Hour
-	makerSuiteRPCURL       = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/"
-	loggingContextURL      = makerSuiteRPCURL + "GetLoggingContext"
+	waaCreateURL      = "https://waa-pa.clients6.google.com/$rpc/google.internal.waa.v1.Waa/Create"
+	waaRequestKey     = "lmnUSbltwc5ULv48iKLX"
+	waaAPIKey         = "AIzaSyBGb5fGAyC-pRcRU6MUHb__b_vKha71HRE"
+	waaLifetime       = 12 * time.Hour
+	makerSuiteRPCURL  = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/"
+	loggingContextURL = makerSuiteRPCURL + "GetLoggingContext"
+	// Fallback for persisted fingerprints without inner window dimensions.
 	firefoxInnerHeightDiff = 85
 )
 

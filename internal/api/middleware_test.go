@@ -261,19 +261,19 @@ func (admin *modelLogAdmin) RecordAccessLog(entry AccessLog) {
 }
 
 func TestObservedCallsAtRequestFinish(t *testing.T) {
-	metadata := &accessLogMetadata{account: "final", channel: "build", failureStatus: http.StatusTooManyRequests}
+	metadata := &accessLogMetadata{account: "final", model: "answer", channel: "build", failureStatus: http.StatusTooManyRequests}
 	begin := metadata.upstreamCallObserver()
-	first := begin("first", "build", &aistudio.UpstreamGenerationParameters{MaxOutputTokens: new(int64(1024)), Temperature: new(0.9)})
+	first := begin("first", "initial", "build", &aistudio.UpstreamGenerationParameters{MaxOutputTokens: new(int64(1024)), Temperature: new(0.9)})
 	first("failed", false)
 	first("completed", false)
-	late := begin("final", "build", &aistudio.UpstreamGenerationParameters{MaxOutputTokens: new(int64(2048))})
-	begin("final", "playground", nil)
+	late := begin("final", "answer", "build", &aistudio.UpstreamGenerationParameters{MaxOutputTokens: new(int64(2048))})
+	begin("final", "answer", "playground", nil)
 	entry := metadata.finished(http.StatusOK, false)
 	late("completed", false)
 	want := []UpstreamCall{
-		{Account: "first", Channel: "build", State: "failed"},
-		{Account: "final", Channel: "build", State: "failed", RateLimited: true},
-		{Account: "final", Channel: "playground", State: "cancelled"},
+		{Account: "first", Model: "initial", Channel: "build", State: "failed"},
+		{Account: "final", Model: "answer", Channel: "build", State: "failed", RateLimited: true},
+		{Account: "final", Model: "answer", Channel: "playground", State: "cancelled"},
 	}
 	if entry.Status != http.StatusTooManyRequests || !slices.Equal(entry.UpstreamCalls, want) {
 		t.Fatalf("status=%d calls=%+v, want 429 and %+v", entry.Status, entry.UpstreamCalls, want)
@@ -282,7 +282,7 @@ func TestObservedCallsAtRequestFinish(t *testing.T) {
 		*parameters.Upstream.MaxOutputTokens != 2048 || parameters.Upstream.Temperature != nil {
 		t.Fatalf("upstream parameters must match the latest generation call without merging earlier fields: %+v", parameters)
 	}
-	begin("final", "build", nil)
+	begin("final", "answer", "build", nil)
 	if calls := metadata.finished(http.StatusOK, false).UpstreamCalls; calls[1].State != "completed" || calls[3].State != "cancelled" {
 		t.Fatalf("same-target hedge inherited an already observed result: %+v", calls)
 	}
@@ -292,6 +292,51 @@ type modelLogLedger struct {
 	RequestLedger
 	enabled bool
 	body    RequestBody
+}
+
+func TestModelGroupResponseAndLogs(t *testing.T) {
+	for _, route := range []struct{ path, body string }{
+		{"/v1/responses", `{"model":"group","input":"hi"}`},
+		{"/v1/responses", `{"model":"group","stream":true,"input":"hi"}`},
+		{"/v1/chat/completions", `{"model":"group","messages":[{"role":"user","content":"hi"}]}`},
+		{"/v1/chat/completions", `{"model":"group","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`},
+		{"/v1/messages", `{"model":"group","max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`},
+		{"/v1/messages", `{"model":"group","stream":true,"max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		t.Run(route.path+route.body, func(t *testing.T) {
+			admin := &modelLogAdmin{}
+			service := generationTestService{generate: func(ctx context.Context, _ aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
+				SetAccessLogModelGroup(ctx, "group")
+				SetAccessLogTarget(ctx, "actual-model", "account")
+				return testEventStream(
+					aistudio.Event{Kind: aistudio.EventText, Text: "answer", ProviderModel: "actual-model"},
+					aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "stop", ProviderModel: "actual-model", Usage: &aistudio.Usage{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}},
+				), nil
+			}}
+			handler := NewHandler(service, Config{Admin: admin})
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, route.path, strings.NewReader(route.body)))
+			if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"model":"actual-model"`) || strings.Contains(response.Body.String(), `"model":"group"`) {
+				t.Fatalf("model group leaked into response: %d %s", response.Code, response.Body)
+			}
+			if admin.entry.ModelGroup != "group" || admin.entry.RequestedModel != "group" || admin.entry.ResponseModel != "actual-model" || admin.entry.Model != "actual-model" {
+				t.Fatalf("merged log fields lost: %+v", admin.entry)
+			}
+		})
+	}
+}
+
+func TestAccessLogMergedGenerationAndLiveUsage(t *testing.T) {
+	metadata := &accessLogMetadata{}
+	ctx := context.WithValue(t.Context(), accessLogContextKey{}, metadata)
+	setAccessLogClientParameters(ctx, map[string]any{"temperature": new(0.7)})
+	SetAccessLogGenerationConfig(ctx, aistudio.GenerationConfig{Temperature: new(0.8), MaxOutputTokens: new(int64(32))})
+	AddAccessLogOutputMedia(ctx, 2, 3)
+	SetAccessLogLiveDuration(ctx, 4, 5)
+	entry := metadata.finished(http.StatusOK, false)
+	if !entry.Generation || entry.Temperature != "0.8" || entry.MaxOutputTokens != "32" || entry.Parameters == nil || entry.Parameters.Client["temperature"] != 0.7 || entry.OutputImages != 2 || entry.OutputSongs != 3 || entry.AudioSeconds != 4 || entry.AudioVideoSeconds != 5 {
+		t.Fatalf("merged generation/live measurements lost: %+v", entry)
+	}
 }
 
 func (ledger *modelLogLedger) BodyCapture() bool { return ledger.enabled }

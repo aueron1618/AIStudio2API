@@ -26,11 +26,12 @@ import (
 )
 
 // runtimeAdmin 实现单代生成服务的管理端操作、状态快照推送与账户生命周期协调
-// 锁归属（四把锁互不嵌套）：
+// 锁归属（五把锁互不嵌套）：
 //   - publishMu：串行化管理页 SSE 状态快照的生成与推送，保证先生成的快照先到达
 //   - proxyMu：保护 globalProxy 与 config.Proxy 的读写
 //   - probeMu：保护代理池后台探测协程取消函数 probeCancel，释锁后再调用 cancel
 //   - transitionMu：保护各账户进行中的后台收尾表 transitions，释锁后再取消或等待完成
+//   - verifyMu：保护各出口下次后台验证核对时刻表 verifyNext
 type runtimeAdmin struct {
 	publishMu          sync.Mutex
 	lifecycle          context.Context
@@ -56,6 +57,11 @@ type runtimeAdmin struct {
 	transitionMu sync.Mutex
 	// transitions 是各账户进行中的后台收尾：启停收尾与添加、导入、登录后的目录同步
 	transitions map[string]*accountTransition
+	verifyMu    sync.Mutex
+	// verifyNext 记录各出口下一次导入后后台验证核对的最早开始时刻
+	verifyNext map[string]time.Time
+	// verifyStagger 是同一出口上相邻两次导入后后台验证核对的最短间隔，单位为时间，默认 defaultVerifyStaggerInterval
+	verifyStagger time.Duration
 	// accountCommit 返回提交账户变更所用的当前管理接口与结束函数，结束前生成服务不换代
 	// 约束：持有期间不执行浏览器交互或后台目录同步，提交完成后立即释放
 	accountCommit func() (*runtimeAdmin, func())
@@ -102,8 +108,10 @@ func newRuntimeAdmin(
 ) *runtimeAdmin {
 	admin := &runtimeAdmin{
 		lifecycle: lifecycle, pool: pool, store: store, service: service, requests: registry, login: login,
-		workers:    workers,
-		configPath: ".env", config: cfg,
+		workers:       workers,
+		configPath:    ".env",
+		config:        cfg,
+		verifyStagger: defaultVerifyStaggerInterval,
 	}
 	admin.accountCommit = func() (*runtimeAdmin, func()) { return admin, func() {} }
 	return admin
@@ -645,7 +653,8 @@ func (admin *runtimeAdmin) ImportChromeAccounts(ctx context.Context, input api.C
 	if err := restrictedChromeSelection(discovered, input.AccountIDs, admin.accountIDs(), recorded); err != nil {
 		return nil, err
 	}
-	environment, err := admin.accountEnvironment(ctx, admin.effectiveProxy(accountProxy), input.Locale, timezone)
+	effectiveProxy := admin.effectiveProxy(accountProxy)
+	environment, err := admin.accountEnvironment(ctx, effectiveProxy, input.Locale, timezone)
 	if err != nil {
 		return nil, err
 	}
@@ -653,15 +662,30 @@ func (admin *runtimeAdmin) ImportChromeAccounts(ctx context.Context, input api.C
 	api.ReportTaskStep(ctx, api.TaskStepReading)
 	importChrome := admin.importChrome
 	if importChrome == nil {
-		importChrome = chromeauth.Import
+		importChrome = func(ctx context.Context, options chromeauth.ImportOptions) ([]chromeauth.ImportResult, error) {
+			session, err := chromeauth.OpenSession(options.ChromeRoot)
+			if err != nil {
+				return nil, err
+			}
+			selected, err := session.SelectAccounts(options)
+			if err != nil {
+				return nil, err
+			}
+			results := make([]chromeauth.ImportResult, 0, len(selected))
+			for _, account := range selected {
+				result, err := session.ImportAccount(ctx, options.Proxy, account)
+				if err != nil {
+					return nil, err
+				}
+				results = append(results, result)
+			}
+			return results, nil
+		}
 	}
-	results, err := importChrome(ctx, chromeauth.ImportOptions{
-		ChromeRoot: root, Proxy: admin.effectiveProxy(accountProxy), AccountIDs: input.AccountIDs,
-	})
+	results, err := importChrome(ctx, chromeauth.ImportOptions{ChromeRoot: root, Proxy: effectiveProxy, AccountIDs: input.AccountIDs})
 	if err != nil {
 		return nil, err
 	}
-	locale, timezone := environment.Locale, environment.Timezone
 	for _, result := range results {
 		emails = append(emails, strings.ToLower(strings.TrimSpace(result.Email)))
 	}
@@ -672,7 +696,7 @@ func (admin *runtimeAdmin) ImportChromeAccounts(ctx context.Context, input api.C
 	for index := range results {
 		result := &results[index]
 		email := strings.ToLower(strings.TrimSpace(result.Email))
-		verified, err := admin.verifyCookieState(ctx, &result.State, admin.effectiveProxy(accountProxy), 0)
+		verified, err := admin.verifyCookieState(ctx, &result.State, effectiveProxy, 0)
 		if err != nil {
 			return nil, cookieVerificationError(err, "http")
 		}
@@ -686,14 +710,14 @@ func (admin *runtimeAdmin) ImportChromeAccounts(ctx context.Context, input api.C
 		accountConfig := aistudio.DefaultAccountConfig(email)
 		accountConfig.Note = aistudio.TruncateAccountNote(result.DisplayName)
 		accountConfig.Proxy = accountProxy
-		accountConfig.Locale, accountConfig.Timezone = locale, timezone
+		accountConfig.Locale, accountConfig.Timezone = environment.Locale, environment.Timezone
 		if err := accountConfig.Validate(); err != nil {
 			return nil, invalidAccount(err)
 		}
 		if _, err := aistudio.NewSigner().Authorization(result.State); err != nil {
 			return nil, fmt.Errorf("认证状态无法用于 AI Studio: %w", err)
 		}
-		if err := admin.checkAccountAccess(ctx, email, &results[index].State, admin.effectiveProxy(accountProxy), 0); err != nil {
+		if err := admin.checkAccountAccess(ctx, email, &result.State, effectiveProxy, 0); err != nil {
 			return nil, err
 		}
 		configs[index] = accountConfig
@@ -721,6 +745,194 @@ func (admin *runtimeAdmin) ImportChromeAccounts(ctx context.Context, input api.C
 		accounts = append(accounts, synced)
 	}
 	return accounts, nil
+}
+
+// ImportChromeAccountBatch 在单次管理任务中复用一次账号发现、主密钥、出口环境与官网公共头，并发（最多 chromeauth.MaxImportConcurrency 路）导入所选 Chrome 账号
+// 单个账户失败仅标记对应条目为 failed，其余账户照常完成并保存
+func (admin *runtimeAdmin) ImportChromeAccountBatch(ctx context.Context, input api.ChromeImportInput, update func(index int, change func(*api.AccountTaskItem))) {
+	failAll := func(err error) {
+		code := apiErrorCode(err)
+		msg := err.Error()
+		for index := range input.AccountIDs {
+			update(index, func(item *api.AccountTaskItem) {
+				item.Step, item.Note = "", ""
+				item.State, item.Code, item.Error = "failed", code, msg
+			})
+		}
+	}
+	if len(input.AccountIDs) == 0 {
+		return
+	}
+	root, err := chromeauth.DefaultChromeRoot()
+	if err != nil {
+		failAll(err)
+		return
+	}
+	accountProxy := strings.TrimSpace(input.Proxy)
+	if err := config.ValidateProxy(accountProxy); err != nil {
+		failAll(invalidAccount(err))
+		return
+	}
+	timezone, err := accountTimezone(input.Timezone)
+	if err != nil {
+		failAll(invalidAccount(err))
+		return
+	}
+	effectiveProxy := admin.effectiveProxy(accountProxy)
+	session, err := chromeauth.OpenSession(root)
+	if err != nil {
+		failAll(err)
+		return
+	}
+	recorded, err := admin.store.RestrictedImports()
+	if err != nil {
+		failAll(err)
+		return
+	}
+	existing := admin.accountIDs()
+	environment := sync.OnceValues(func() (egress.Exit, error) {
+		return admin.accountEnvironment(ctx, effectiveProxy, input.Locale, timezone)
+	})
+	getVerifier := chromeauth.NewLazyVerifier(ctx, effectiveProxy)
+	var group sync.WaitGroup
+	jobs := make(chan int, len(input.AccountIDs))
+	for index := range input.AccountIDs {
+		jobs <- index
+	}
+	close(jobs)
+	var saveMu sync.Mutex
+	seen := make(map[string]struct{}, len(input.AccountIDs))
+	for range min(chromeauth.MaxImportConcurrency, len(input.AccountIDs)) {
+		group.Go(func() {
+			for index := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				startedAt := time.Now()
+				accountID := input.AccountIDs[index]
+				update(index, func(item *api.AccountTaskItem) {
+					item.State = "running"
+					item.Step = api.TaskStepReading
+				})
+				account, err := admin.importSingleChromeAccount(ctx, session, accountID, accountProxy, effectiveProxy, existing, recorded, environment, getVerifier, &saveMu, seen, func(step string) {
+					update(index, func(item *api.AccountTaskItem) { item.Step = step })
+				})
+				if err != nil {
+					admin.requests.logStage("auth", "ERROR", api.LogStage{Name: "账户导入", State: "failed"}, "账户导入失败", "duration", time.Since(startedAt), "error", err)
+					code := apiErrorCode(err)
+					update(index, func(item *api.AccountTaskItem) {
+						item.Step, item.Note = "", ""
+						item.State, item.Code, item.Error = "failed", code, err.Error()
+					})
+					continue
+				}
+				admin.requests.logStage(account.Label, "INFO", api.LogStage{Name: "账户导入", State: "completed"}, "Chrome 账户已导入", "duration", time.Since(startedAt))
+				update(index, func(item *api.AccountTaskItem) {
+					item.Step, item.Note = "", ""
+					item.State, item.Label = "done", account.Label
+				})
+			}
+		})
+	}
+	group.Wait()
+}
+
+func apiErrorCode(err error) string {
+	var coded interface{ ErrorCode() string }
+	if errors.As(err, &coded) {
+		return coded.ErrorCode()
+	}
+	return ""
+}
+
+func (admin *runtimeAdmin) importSingleChromeAccount(
+	ctx context.Context,
+	session *chromeauth.Session,
+	accountID string,
+	accountProxy string,
+	effectiveProxy string,
+	existing map[string]string,
+	recorded map[string]string,
+	environment func() (egress.Exit, error),
+	getVerifier func() (*chromeauth.Verifier, error),
+	saveMu *sync.Mutex,
+	seen map[string]struct{},
+	reportStep func(string),
+) (api.AdminAccount, error) {
+	if err := restrictedChromeSelection(session.Accounts(), []string{accountID}, existing, recorded); err != nil {
+		return api.AdminAccount{}, err
+	}
+	selected, err := session.SelectAccounts(chromeauth.ImportOptions{AccountIDs: []string{accountID}})
+	if err != nil {
+		return api.AdminAccount{}, err
+	}
+	result, err := session.ImportAccount(ctx, effectiveProxy, selected[0])
+	if err != nil {
+		return api.AdminAccount{}, err
+	}
+	email := strings.ToLower(strings.TrimSpace(result.Email))
+	saveMu.Lock()
+	_, duplicate := seen[email]
+	if !duplicate {
+		seen[email] = struct{}{}
+	}
+	saveMu.Unlock()
+	if duplicate {
+		return api.AdminAccount{}, invalidAccount(fmt.Errorf("Chrome 账号重复: %s", email))
+	}
+	reportStep(api.TaskStepChecking)
+	if _, err := aistudio.NewSigner().Authorization(result.State); err != nil {
+		return api.AdminAccount{}, fmt.Errorf("认证状态无法用于 AI Studio: %w", err)
+	}
+	verifier, err := getVerifier()
+	if err != nil {
+		return api.AdminAccount{}, err
+	}
+	verifyCtx, cancel := context.WithTimeout(ctx, admin.initTimeout())
+	verified, err := verifier.VerifyAndCheckAccess(verifyCtx, &result.State, 0)
+	cancel()
+	if denial := aistudio.RestrictionDenial(err); denial != nil {
+		saveMu.Lock()
+		defer saveMu.Unlock()
+		var stateErr error
+		if id := admin.accountID(email); id != "" {
+			stateErr = admin.pool.MarkRestricted(id, denial)
+		}
+		if errors.Is(denial, camoufoxnative.ErrServiceRestricted) {
+			stateErr = errors.Join(stateErr, admin.store.RecordRestrictedImport(email, denial.Error()))
+		}
+		return api.AdminAccount{}, errors.Join(accountRestricted(email, denial.Error()), stateErr)
+	}
+	if err != nil {
+		return api.AdminAccount{}, cookieVerificationError(err, "http")
+	}
+	if !strings.EqualFold(strings.TrimSpace(verified.Email), email) {
+		return api.AdminAccount{}, invalidAccount(fmt.Errorf("Chrome Cookie 登录邮箱与所选账户不一致"))
+	}
+	if err := admin.rejectRestrictedAccount(email); err != nil {
+		return api.AdminAccount{}, err
+	}
+	exit, err := environment()
+	if err != nil {
+		return api.AdminAccount{}, err
+	}
+	accountConfig := aistudio.DefaultAccountConfig(email)
+	accountConfig.Note = aistudio.TruncateAccountNote(result.DisplayName)
+	accountConfig.Proxy = accountProxy
+	accountConfig.Locale, accountConfig.Timezone = exit.Locale, exit.Timezone
+	if err := accountConfig.Validate(); err != nil {
+		return api.AdminAccount{}, invalidAccount(err)
+	}
+	reportStep(api.TaskStepSaving)
+	saveMu.Lock()
+	target, done := admin.accountCommit()
+	account, err := target.upsertAccount(ctx, accountConfig.Label, accountConfig, result.State, "")
+	done()
+	saveMu.Unlock()
+	if err != nil {
+		return api.AdminAccount{}, err
+	}
+	return target.verifiedAccount(account)
 }
 
 // ImportAccountState 导入远程配对上传或 Cookie 导入的认证状态与 Camoufox 指纹
@@ -1469,10 +1681,43 @@ func (admin *runtimeAdmin) checkAccountVerification(checkCtx context.Context, st
 	return needVerify, err
 }
 
-// verifiedAccount 在后台同步账户目录并核对一次验证状态，立即返回账户
+// defaultVerifyStaggerInterval 是同一出口上相邻两次导入后后台验证核对的最短间隔，单位为时间（默认 1.5 s）
+const defaultVerifyStaggerInterval = 1500 * time.Millisecond
+
+// reserveVerifySlot 为 egress 预约下一个后台验证核对时刻并返回需等待的时长
+func (admin *runtimeAdmin) reserveVerifySlot(egress string) time.Duration {
+	now := time.Now()
+	admin.verifyMu.Lock()
+	defer admin.verifyMu.Unlock()
+	if admin.verifyNext == nil {
+		admin.verifyNext = make(map[string]time.Time)
+	}
+	at := now
+	if next := admin.verifyNext[egress]; next.After(at) {
+		at = next
+	}
+	admin.verifyNext[egress] = at.Add(admin.verifyStagger)
+	return at.Sub(now)
+}
+
+// verifiedAccount 在后台同步账户目录并核对一次验证状态，立即返回账户；同一出口的多次核对按 admin.verifyStagger 错开进行
 func (admin *runtimeAdmin) verifiedAccount(account *aistudio.Account) (api.AdminAccount, error) {
+	egress := strings.TrimSpace(account.Config.Proxy)
+	if egress == "" {
+		egress = account.PoolProxy(admin.effectiveProxy(""))
+	}
+	delay := admin.reserveVerifySlot(egress)
 	admin.cancelTransition(account.ID)
 	admin.startTransition(account.ID, aistudio.AccountSyncing, func(ctx context.Context) {
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			}
+		}
 		verifyCtx := aistudio.ContextWithRefreshSteps(ctx, func(step aistudio.AccountStep, _, _ int) {
 			if step == aistudio.AccountStepWaiting {
 				admin.requests.log("auth", "INFO", refreshStepMessages[step], "account", account.ID)
@@ -2025,6 +2270,18 @@ func (admin *runtimeAdmin) saveRuntimeConfig(value api.RuntimeConfig) (config.Co
 		camoufoxHeaded = saved.CamoufoxHeaded
 		camoufoxBrowserMode = saved.CamoufoxBrowserMode
 	}
+	camoufoxPath := strings.TrimSpace(value.CamoufoxPath)
+	camoufoxVersion := strings.TrimSpace(value.CamoufoxVersion)
+	if camoufoxVersion != "" {
+		if _, err := camoufoxnative.ValidateReleaseVersion(camoufoxVersion); err != nil {
+			return config.Config{}, invalidConfigError(err)
+		}
+	}
+	if camoufoxPath != "" {
+		if _, _, err := camoufoxnative.ValidateExecutablePath(camoufoxPath); err != nil {
+			return config.Config{}, invalidConfigError(fmt.Errorf("CAMOUFOX_PATH: %w", err))
+		}
+	}
 	cfg := config.Config{
 		AutoStart:      value.AutoStart,
 		HideDockIcon:   value.HideDockIcon,
@@ -2054,12 +2311,15 @@ func (admin *runtimeAdmin) saveRuntimeConfig(value api.RuntimeConfig) (config.Co
 		FileSharingVideos:      value.FileSharingVideos,
 		UpstreamChannels:       value.UpstreamChannels,
 		ModelMapping:           strings.TrimSpace(value.ModelMapping),
+		ModelGroups:            strings.TrimSpace(value.ModelGroups),
 		ModelChannels:          strings.TrimSpace(value.ModelChannels),
 		ModelAccounts:          strings.TrimSpace(value.ModelAccounts),
 		APIKeyAccounts:         strings.TrimSpace(value.APIKeyAccounts),
 		WAABackend:             value.WAABackend,
 		CamoufoxHeaded:         camoufoxHeaded,
 		CamoufoxBrowserMode:    camoufoxBrowserMode,
+		CamoufoxPath:           camoufoxPath,
+		CamoufoxVersion:        camoufoxVersion,
 		MediaOutput:            strings.ToLower(strings.TrimSpace(value.MediaOutput)),
 		MediaBaseURL:           strings.TrimSpace(value.MediaBaseURL),
 		BuildChatModels:        value.BuildChatModels, BuildChatProtocol: buildChatProtocol, HideModels: strings.TrimSpace(value.HideModels),
@@ -2105,6 +2365,11 @@ func (admin *runtimeAdmin) Cooldowns(context.Context) ([]api.AdminCooldown, erro
 			if key == "*" || !cooldown.Active(now) {
 				continue
 			}
+			if key == aistudio.SearchCooldownScope {
+				effective[key] = cooldown
+				scopes[key] = key
+				continue
+			}
 			modelID, build := strings.CutPrefix(key, string(aistudio.ChannelBuild)+":")
 			if _, ok := models[modelID]; !ok && !build {
 				continue
@@ -2123,7 +2388,9 @@ func (admin *runtimeAdmin) Cooldowns(context.Context) ([]api.AdminCooldown, erro
 			cooldown := effective[key]
 			channel := string(aistudio.ChannelPlayground)
 			modelID, build := strings.CutPrefix(key, string(aistudio.ChannelBuild)+":")
-			if build {
+			if key == aistudio.SearchCooldownScope {
+				channel = aistudio.SearchCooldownScope
+			} else if build {
 				channel = string(aistudio.ChannelBuild)
 			} else if admin.pool.AssistantModel(modelID) {
 				channel = string(aistudio.ChannelAssistant)
@@ -2396,7 +2663,7 @@ func buildVersion() string {
 }
 
 func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
-	return api.RuntimeConfig{
+	dto := api.RuntimeConfig{
 		AutoStart:      cfg.AutoStart,
 		HideDockIcon:   cfg.HideDockIcon,
 		RequestBodyLog: cfg.RequestBodyLog,
@@ -2428,12 +2695,17 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		FileSharingVideos:        cfg.FileSharingVideos,
 		UpstreamChannels:         cfg.UpstreamChannels,
 		ModelMapping:             cfg.ModelMapping,
+		ModelGroups:              cfg.ModelGroups,
 		ModelChannels:            cfg.ModelChannels,
 		ModelAccounts:            cfg.ModelAccounts,
 		APIKeyAccounts:           cfg.APIKeyAccounts,
 		WAABackend:               cfg.WAABackend,
 		CamoufoxHeaded:           cfg.CamoufoxHeaded,
 		CamoufoxBrowserMode:      cfg.CamoufoxBrowserMode,
+		CamoufoxPath:             cfg.CamoufoxPath,
+		CamoufoxVersion:          cfg.CamoufoxVersion,
+		CamoufoxBuiltinVersion:   camoufoxnative.BuiltinVersion(),
+		CamoufoxFirefoxMajor:     camoufoxnative.FirefoxMajor(),
 		CamoufoxDisplayAvailable: camoufoxHasDisplay(),
 		MediaOutput:              cfg.MediaOutput,
 		MediaBaseURL:             cfg.MediaBaseURL,
@@ -2443,6 +2715,12 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		GenerateContentAccounts: cfg.GenerateContentAccounts, SillyTavernAPIKeys: cfg.SillyTavernAPIKeys,
 		BuildChatAccounts: cfg.BuildChatAccounts,
 	}
+	if build, ok := camoufoxnative.ResolveBuildNotice(); ok {
+		dto.CamoufoxActiveVersion = build.Version
+		dto.CamoufoxVersionWarning = build.Warning
+		dto.CamoufoxUnavailableFeatures = build.UnavailableFeatures
+	}
+	return dto
 }
 
 func invalidConfigDTO(values []config.InvalidValue) []api.InvalidConfigValue {

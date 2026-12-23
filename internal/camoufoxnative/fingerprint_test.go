@@ -46,6 +46,51 @@ func TestAccountFingerprintPersistsWithoutBrowser(t *testing.T) {
 	}
 }
 
+func windowsFonts(value any, locale string) bool {
+	fonts := fontList(value)
+	if len(fonts) == 0 {
+		return false
+	}
+	profile := windowsProfile()
+	for _, font := range fonts {
+		if slices.Contains(profile.Fonts, font) || slices.Contains(localeFonts(locale), font) {
+			continue
+		}
+		optional := false
+		for _, pack := range profile.OptionalFontPacks {
+			optional = optional || slices.Contains(pack.Fonts, font)
+		}
+		if !optional {
+			return false
+		}
+	}
+	return true
+}
+
+func TestPersistedWindowGeometryStaysWithinWorkArea(t *testing.T) {
+	config := map[string]any{
+		"screen.width": 1280, "screen.height": 720,
+		"window.outerWidth": 2000, "window.outerHeight": 1000,
+		"window.innerWidth": 2100, "window.innerHeight": 1100,
+		"window.screenX": 1500, "window.screenY": -100,
+	}
+	clampWindowDimensions(config)
+	clampWindowPosition(config)
+	border := windowBorder(config)
+	for axis, key := range map[string]string{"Width": "window.screenX", "Height": "window.screenY"} {
+		screen, _ := integer(config, "screen."+strings.ToLower(axis))
+		outer, _ := integer(config, "window.outer"+axis)
+		inner, _ := integer(config, "window.inner"+axis)
+		position, _ := integer(config, key)
+		if axis == "Height" {
+			screen -= windowsTaskbarMin
+		}
+		if inner <= 0 || inner > outer || outer > screen+2*border || position < -border || position+outer > screen+border {
+			t.Fatalf("invalid persisted %s geometry: %+v", axis, config)
+		}
+	}
+}
+
 func TestHardwareDistributionsKeepCoherentWindowsGeometry(t *testing.T) {
 	for range 100 {
 		config, err := buildCamoufoxConfig(camoufoxFirefoxMajor, "en-US", "UTC")

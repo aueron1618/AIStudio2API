@@ -38,6 +38,31 @@ func TestPlanLimitCooldown(t *testing.T) {
 	}
 }
 
+func TestSearchQuotaKeepsExplicitRetryAndOrdinaryGeneration(t *testing.T) {
+	now := time.Now().UTC()
+	cooldown, ok := QuotaCooldownForError(&RPCError{
+		StatusCode: http.StatusTooManyRequests,
+		Message:    "search_grounding_request_per_project_per_day_per_user, limit: 100",
+		RetryDelay: 17 * time.Second,
+	}, now)
+	if !ok || !cooldown.SearchOnly || cooldown.Global || cooldown.Kind != SearchLimitKind || !cooldown.explicitRetry || !cooldown.Until.Equal(now.Add(17*time.Second)) {
+		t.Fatalf("search quota lost scope or explicit retry: %+v", cooldown)
+	}
+	account := &Account{runtime: accountRuntimeState{Cooldowns: map[string]CooldownState{
+		SearchCooldownScope: {Until: cooldown.Until, Reason: cooldown.Reason},
+	}}}
+	if _, active := selectionCooldown(account, "shared", AccountSelection{}, now); active {
+		t.Fatal("search quota blocked ordinary generation")
+	}
+	opt := effectiveOption(AccountSelection{GoogleSearch: true, Method: "generateContent"}, AccountSelection{ModelID: "shared"})
+	if _, active := selectionCooldown(account, "shared", opt, now); !active {
+		t.Fatal("model group dropped its request-level search quota restriction")
+	}
+	if kind, _ := ClassifyDailyQuotaErrorText(cooldown.Reason); kind != "other" {
+		t.Fatalf("search quota classified as ordinary daily quota: %s", kind)
+	}
+}
+
 func TestQuotaCooldownConcurrent(t *testing.T) {
 	account := &Account{ID: "account", modelAccessGeneration: 1}
 	pool := NewAccountPool([]*Account{account}, 1)

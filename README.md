@@ -126,7 +126,7 @@ go build -tags desktop,production -ldflags="-H windowsgui" -o aistudio2api.exe .
 
 - 下载经 `PROXY` 的第一个代理发出，未设置时使用系统代理
 - 下载中断或连续 30 秒收不到数据时，管理页面显示原因并可重试，重试从已下载的部分继续
-- 环境变量 `CAMOUFOX_PATH` 可以指定已有的同版本可执行文件，版本不符时管理页面给出所需版本；Linux 与 macOS 在首次使用 Camoufox 登录、验证或启用 `WAA_BACKEND=camoufox` 时自动下载或复用 `runtime/camoufox-win-fonts/` 补齐 Windows 指纹字体
+- 可通过 `CAMOUFOX_PATH`（可执行文件本体或安装目录）或 `CAMOUFOX_VERSION`（`Mag1cFall/camoufox` 的浏览器 Release 标签）自定义 Camoufox，两项同时填写时以 `CAMOUFOX_PATH` 为准；账户指纹始终按内置版本生成，选用其他版本时管理页面与服务日志会提示版本不一致且不建议，缺失自建改动的功能在用到时报出原因；Linux 与 macOS 在首次使用 Camoufox 登录、验证或启用 `WAA_BACKEND=camoufox` 时自动下载或复用 `runtime/camoufox-win-fonts/` 补齐 Windows 指纹字体
 
 ### 方式二：macOS 与 Linux 桌面版
 
@@ -752,6 +752,7 @@ cp .env.example .env
 | `MODEL_MAPPING` | 空 | 客户端模型名到目录模型的映射，每项写成 `别名:模型 ID`，逗号分隔多项 |
 | `MODEL_CHANNELS` | 空 | 限定模型只走一个通道，每项写成 `模型 ID:playground` 或 `模型 ID:build`；也可在“模型目录”的模型详情中选择，保存后立即生效 |
 | `MODEL_ACCOUNTS` | 空 | 模型可用的账户，每项写成 `模型 ID:账户\|账户`，未列出的模型可用全部账户；也可在“模型目录”的模型详情中勾选，保存后立即生效 |
+| `MODEL_GROUPS` | 空 | 有序模型组，每项写成 `组名:模型 ID\|模型 ID`，逗号分隔多组；组名作为公开模型，当前账户依序尝试可用模型，组内用尽再换号，响应记录实际模型；保存后立即生效 |
 | `HIDE_MODELS` | 空 | 不对外提供的模型 ID，逗号分隔；从公开目录隐藏并拒绝调用，管理端仍可见，也可在“模型目录”中逐个切换，保存后立即生效 |
 | `GENERATE_CONTENT_ACCOUNTS` | 空 | 被 Google 迁到任务接口的模型在这些账户上改用 `GenerateContent`，账户 ID 逗号分隔；请求方式与官网不同，可能触发 Google 风控；保存后立即生效 |
 | `BUILD_NATIVE_NONSTREAM` | `true` | 自动路由的非流式请求优先使用 Build 原生调用；URL 固定通道优先 |
@@ -783,6 +784,8 @@ cp .env.example .env
 | `CAMOUFOX_HEADED` | `false` | 仅 Camoufox 后端生效：使用可见浏览器窗口调试；无图形界面时记录原因并按无头运行 |
 | `CAMOUFOX_BROWSER_MODE` | `isolated` | 仅 Camoufox 后端生效：`isolated` 为每账户独立浏览器，`shared` 为共用浏览器并隔离账户环境；两种方式均支持有头模式，保存后等受影响账户在途请求结束再切换 |
 | `MEDIA_OUTPUT` | `inline` | Chat Completions 与 Messages 正文中生成图片与音频的引用方式：`inline` 以 data URI 内联；`url` 按内容命名保存到 `runtime/media/`，以本服务的 `/media/<文件名>` URL 引用，该路径不校验 API key；目录总量超过 1 GiB 时从最久未使用的文件开始删除 |
+| `CAMOUFOX_PATH` | 空 | 自定义 Camoufox 可执行文件本体或安装目录（留空使用托管下载目录）；与 `CAMOUFOX_VERSION` 同时填写时以路径为准，停止再启动生成服务后生效 |
+| `CAMOUFOX_VERSION` | 空 | 指定自动下载的 `Mag1cFall/camoufox` 浏览器 Release 标签（下载到 `runtime/camoufox-versions/<版本>/`，留空使用内置版本）；停止再启动生成服务后生效 |
 | `MEDIA_BASE_URL` | 空 | 媒体 URL 使用的服务地址，例如 `https://ai.example.com`；留空时使用每个请求访问的地址，经反向代理时跟随 `X-Forwarded-Proto` |
 
 服务启动时载入全部账户元数据，但默认不创建常驻 Worker。四项容量设置保存后立即作用于后续调度；启动并发限制对 SpiderMonkey 和 Camoufox 都生效，峰值上限调低时关闭多出的空闲 Worker，常驻数调高时补足预热。低内存默认值不强制覆盖用户已保存的配置。
@@ -798,6 +801,8 @@ cp .env.example .env
 首字备用请求仅作用于 `FIRST_EVENT_HEDGE_MODELS`，也受空闲 Worker 与单账户并发预算约束；默认 `0/1/1/1` 不会为备用请求额外启动浏览器或突破容量上限。已有文件显式设置的请求超时与双通道值保留，不按旧默认值删除。API key 列表与账户绑定保存后同时热更新；删除或轮换的旧 key 不再接受新请求，已准入请求不会因轮换或收紧绑定扩大原有账户范围。
 
 用量页分别展示 `requested_model`（客户端请求模型）和 `response_model`（实际响应模型），保留模型映射可追踪性，API key 维度仅使用脱敏标识。未授权请求不展示模型、账户、正文或原始路径；日志大详情仅在展开时渲染，正文需要显式加载，折叠后释放格式化视图。`REQUEST_BODY_LOG=false` 仍是默认值。
+
+费用按请求时间对应的 Gemini API 与 Vertex AI 单价、长上下文档位和已采集的模态 token、图片/歌曲数量或音视频时长估算；缺少必要明细或没有单价的模型列为未定价，不把未知用量当作已知免费。Live 模型携带上下文压缩设置时可在上游单连接到期后以文字对话重建会话，客户端连接保持，历史音频与画面不带入新会话，详见 [Live 协议](docs/protocol.md)。
 
 `FIRST_EVENT_TIMEOUT` 收到首个语义事件即停止计时，响应头、网络字节与客户端心跳不等于首事件。没有可换账户或换号用尽时返回 504；不冷却账户、不改状态、不重建 Worker。它排除后台 Responses、后台 Interactions 与 `interaction_agent` 目标；走 Interactions 的普通模型和前台 `-build` 助手不会因此被排除。与对冲同开时两方各自计时，建议阈值大于对冲等待时间；慢思考可能在首事件前等待几分钟。连续无数据的 `REQUEST_TIMEOUT` 更早到期时结束整个请求，不作为首事件换号。
 

@@ -62,6 +62,30 @@ type toolContract struct {
 	serverSide bool
 }
 
+// requiredToolsLine 返回要求本轮先调用 names 中某个工具的系统指令句
+func requiredToolsLine(names []string) string {
+	return "\nUse one of these tools in this response: " + strings.Join(names, ", ") + ". Use the tool before answering."
+}
+
+// systemWithFunctionNames 按写入位置把服务追加工具提示句中的函数名换成 names 改写后的名字，不改写用户系统指令中的同文内容
+func (request GenerateRequest) systemWithFunctionNames(names map[string]string) []string {
+	if request.requiredToolsLine == "" || request.requiredToolsIndex < 0 || request.requiredToolsIndex >= len(request.System) {
+		return request.System
+	}
+	entry := request.System[request.requiredToolsIndex]
+	start, end := request.requiredToolsOffset, request.requiredToolsOffset+len(request.requiredToolsLine)
+	if start < 0 || end > len(entry) || entry[start:end] != request.requiredToolsLine {
+		return request.System
+	}
+	mapped := slices.Clone(request.requiredTools)
+	for index := range request.requiredFunctions {
+		mapped[index] = mapWireFunctionName(names, mapped[index])
+	}
+	system := slices.Clone(request.System)
+	system[request.requiredToolsIndex] = entry[:start] + requiredToolsLine(mapped) + entry[end:]
+	return system
+}
+
 // prepareToolRequest 将工具选择与约束转换为共同生成请求，compile 为 true 时编译严格函数的参数 Schema 供校验函数调用参数
 func prepareToolRequest(request GenerateRequest, compile bool) (GenerateRequest, *toolContract, error) {
 	config := request.Tools.ToolConfig
@@ -160,6 +184,7 @@ func prepareToolRequest(request GenerateRequest, compile bool) (GenerateRequest,
 		for _, declaration := range functions {
 			names = append(names, declaration.Name)
 		}
+		request.requiredFunctions = len(names)
 		if contract.serverSide {
 			names = append(names, request.Tools.Google...)
 			if request.Tools.GoogleSearch != nil && !slices.Contains(names, "google_search") {
@@ -171,7 +196,14 @@ func prepareToolRequest(request GenerateRequest, compile bool) (GenerateRequest,
 				}
 			}
 		}
-		request.System = appendSystem(request.System, "\nUse one of these tools in this response: "+strings.Join(names, ", ")+". Use the tool before answering.")
+		request.requiredTools, request.requiredToolsLine = names, requiredToolsLine(names)
+		if len(request.System) == 0 {
+			request.requiredToolsIndex, request.requiredToolsOffset = 0, 0
+		} else {
+			request.requiredToolsIndex = len(request.System) - 1
+			request.requiredToolsOffset = len(request.System[request.requiredToolsIndex])
+		}
+		request.System = appendSystem(request.System, request.requiredToolsLine)
 	}
 	if contract.parallel != nil {
 		request.System = appendSystem(request.System, "\nCall at most one function in this response.")

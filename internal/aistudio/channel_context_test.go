@@ -39,6 +39,49 @@ func TestContextChannelLease(t *testing.T) {
 	}
 }
 
+func TestModelGroupPreservesSnapshotAndURLChannel(t *testing.T) {
+	models := []Model{
+		{ID: "shared", Methods: []string{"generateContent"}},
+		{ID: "shared-build", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"assistant_route": true}},
+	}
+	accounts := []*Account{
+		{ID: "ordinary", Config: AccountConfig{Enabled: true}, State: AccountReady, Models: models},
+		{ID: "dedicated", Config: AccountConfig{Enabled: true}, State: AccountReady, Models: models},
+	}
+	pool := NewAccountPool(accounts, 1)
+	pool.SetUpstreamChannels([]Channel{ChannelPlayground, ChannelBuild})
+	pool.SetBuildChatAccounts([]string{"dedicated"})
+	pool.SetModelAccounts(map[string][]string{"shared": {"ordinary"}, "shared-build": {"dedicated"}})
+	pool.SetAPIKeyAccounts(map[string][]string{"key": {"ordinary", "dedicated"}})
+	for _, account := range accounts {
+		if err := pool.SetBuildCatalog(account.ID, models[:1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	selection := AccountSelection{ModelID: "shared-build", Models: []AccountSelection{
+		{ModelID: "shared-build"}, {ModelID: "shared", PreferredChannel: ChannelBuild},
+	}, Method: "generateContent"}
+	ctx := ContextWithAPIKey(t.Context(), "key")
+	snapshot := pool.ScopedSelectionSnapshot()
+	pool.SetAPIKeyAccounts(map[string][]string{"key": {"ordinary"}})
+	if got := snapshot(ctx, selection); !slices.Equal(got.AllowedAccountIDs, []string{"ordinary", "dedicated"}) {
+		t.Fatalf("group scope narrowed by its outer model or hot update: %+v", got)
+	}
+	for _, channel := range []Channel{ChannelPlayground, ChannelBuild} {
+		routed := ContextWithChannel(ctx, channel)
+		lease, _, err := pool.TryAcquireFor(routed, selection)
+		if err != nil || lease == nil || lease.Account().ID != "ordinary" || lease.ModelID() != "shared" || lease.Channel() != channel {
+			t.Fatalf("group escaped current key/model/URL scope: channel=%s lease=%v err=%v", channel, lease, err)
+		}
+		if err := lease.Release(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if selection.Models[1].PreferredChannel != ChannelBuild || selection.Models[1].Channel != "" {
+		t.Fatal("channel selection mutated the caller's model options")
+	}
+}
+
 func TestBuildOnlyRouteKeepsURLChannelBoundary(t *testing.T) {
 	model := Model{ID: "build-only", Methods: []string{"generateContent"}}
 	account := &Account{ID: "account", Config: AccountConfig{Enabled: true}, State: AccountReady,

@@ -21,7 +21,8 @@ const exportColumns = `r.id, r.time, r.protocol, r.path, r.model, r.account, r.c
  r.duration_ms, r.first_event_ms, r.queue_ms, r.input_tokens, r.cached_tokens, r.reasoning_tokens, r.reply_tokens, r.total_tokens,
  r.tool_calls, r.error, r.attempts, r.requested_model, r.response_model, r.average_tokens_per_second,
  r.proof_ms, r.proof_lock_ms, r.proof_interaction_ms, r.proof_refresh_ms, r.proof_compute_ms, r.upstream_calls,
- r.last_output_ms, r.first_output_tokens, r.output_chunks, r.reasoning_chunks, r.max_chunk_gap_ms, r.non_stream`
+ r.last_output_ms, r.first_output_tokens, r.output_chunks, r.reasoning_chunks, r.max_chunk_gap_ms, r.non_stream,
+ r.model_group, r.reply_tool, r.reply_tool_calls, r.reply_tool_continuations`
 
 const recordColumns = exportColumns + `,
  EXISTS(SELECT 1 FROM request_bodies b WHERE b.id = r.id)`
@@ -58,13 +59,14 @@ func recordWhere(query api.UsageRecordQuery, before *api.UsageCursor) (string, [
 
 // exportScanTargets shares the detail column order with CSV; reserve one slot for HasBody.
 func exportScanTargets(record *api.UsageRecord, at *int64, attempts, calls *string) []any {
-	return append(make([]any, 0, 37),
+	return append(make([]any, 0, 41),
 		&record.ID, at, &record.Protocol, &record.Path, &record.Model, &record.Account, &record.Channel, &record.APIKey,
 		&record.Status, &record.State, &record.DurationMS, &record.FirstEventMS, &record.QueueMS, &record.InputTokens, &record.CachedTokens,
 		&record.ReasoningTokens, &record.ReplyTokens, &record.TotalTokens, &record.ToolCalls, &record.Error, attempts,
 		&record.RequestedModel, &record.ResponseModel, &record.AverageTokensPerSecond,
 		&record.ProofMS, &record.ProofPhases.LockMS, &record.ProofPhases.InteractionMS, &record.ProofPhases.RefreshMS, &record.ProofPhases.ComputeMS, calls,
 		&record.LastOutputMS, &record.FirstOutputTokens, &record.OutputChunks, &record.ReasoningChunks, &record.MaxChunkGapMS, &record.NonStream,
+		&record.ModelGroup, &record.ReplyTool, &record.ReplyToolCalls, &record.ReplyToolContinuations,
 	)
 }
 
@@ -153,6 +155,7 @@ var csvHeader = []string{
 	"proof_ms", "proof_lock_ms", "proof_interaction_ms", "proof_refresh_ms", "proof_compute_ms",
 	"average_tokens_per_second", "upstream_calls",
 	"last_output_ms", "first_output_tokens", "output_chunks", "reasoning_chunks", "max_chunk_gap_ms", "non_stream",
+	"model_group", "reply_tool", "reply_tool_calls", "reply_tool_continuations",
 }
 
 func milliseconds(value float64) string {
@@ -231,6 +234,10 @@ func (store *Store) ExportRecords(ctx context.Context, query api.UsageRecordQuer
 		line[33] = strconv.Itoa(record.ReasoningChunks)
 		line[34] = strconv.FormatInt(record.MaxChunkGapMS, 10)
 		line[35] = strconv.FormatBool(record.NonStream)
+		line[36] = csvText(record.ModelGroup)
+		line[37] = strconv.FormatBool(record.ReplyTool)
+		line[38] = strconv.Itoa(record.ReplyToolCalls)
+		line[39] = strconv.Itoa(record.ReplyToolContinuations)
 		if err := writer.Write(line); err != nil {
 			return errors.Join(err, rows.Close())
 		}

@@ -98,6 +98,9 @@ func (service *specializedModelService) CreateDecision(ctx context.Context, requ
 
 func (service *specializedModelService) GenerateVideo(ctx context.Context, request aistudio.VideoRequest) (aistudio.VideoOperation, error) {
 	service.record(ctx, specializedModelCall{kind: "video", model: request.Model})
+	if request.Finished != nil {
+		request.Finished(&aistudio.Usage{InputTokens: 7, OutputTokens: 1, TotalTokens: 8}, nil)
+	}
 	return aistudio.VideoOperation{ID: "video-fixture", Model: request.Model, Prompt: request.Prompt, Seconds: "4", Size: "1280x720", CreatedAt: time.Unix(1, 0)}, nil
 }
 

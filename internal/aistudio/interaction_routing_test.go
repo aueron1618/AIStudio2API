@@ -107,7 +107,7 @@ func TestInteractionOrphanToolResultAndContinuation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := encodeInteractionFunctionResult(&result, "call_1", "lookup")
+	want, err := encodeInteractionFunctionResult(&result, "call_1", "lookup", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
