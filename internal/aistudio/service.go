@@ -325,7 +325,7 @@ func (t *WorkerProtectedTransport) doPreparedDigest(
 			if chosen := lease.ModelID(); chosen != "" {
 				callModel = chosen
 			}
-			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, callModel, string(lease.Channel()), preparedRPC)
+			settle = beginUpstreamCall(ctx, lease, callModel, preparedRPC)
 			callMu.Unlock()
 		}
 		if counted {
@@ -349,7 +349,7 @@ func (t *WorkerProtectedTransport) doPreparedDigest(
 			if chosen := lease.ModelID(); chosen != "" {
 				callModel = chosen
 			}
-			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, callModel, string(lease.Channel()), preparedRPC)
+			settle = beginUpstreamCall(ctx, lease, callModel, preparedRPC)
 		}
 		sendDone = true
 		callSettle := settle
@@ -378,7 +378,9 @@ func (t *WorkerProtectedTransport) doPreparedDigest(
 					slog.Warn("账户租约释放失败", "account", lease.Account().ID, "error", err)
 				}
 			}()
-			browserState, err := worker.BrowserStorageState(ctx)
+			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			browserState, err := worker.BrowserStorageState(saveCtx)
 			if err != nil {
 				saving.err = fmt.Errorf("导出浏览器 Cookie: %w", err)
 				return
@@ -393,7 +395,7 @@ func (t *WorkerProtectedTransport) doPreparedDigest(
 	return response, nil
 }
 
-// cookieSavingBody 是在后台写回响应 Cookie 的上游正文，关闭时等待写回完成并返回其错误
+// cookieSavingBody 在关闭正文时等待 Cookie 写回并结算上游调用。
 type cookieSavingBody struct {
 	io.ReadCloser
 	done     chan struct{}
@@ -908,13 +910,13 @@ func modelBoundRPCMethod(method string) bool {
 	}
 }
 
-// markRetryableFailure 记录可换号的失败：认证失败时确认账户会话，其余失败以收到失败的时刻为检查时刻按额度或 30 秒冷却该账户
+// markRetryableFailure 记录可换号的失败：认证失败时确认账户会话，发送前冷却与续签没有完成时账户状态不变，其余失败以收到失败的时刻为检查时刻按额度或 30 秒冷却该账户
 func (s *PooledService) markRetryableFailure(ctx context.Context, lease *AccountLease, modelAccessScope string, err error) error {
 	accountID := lease.Account().ID
 	if DefinitiveAuthenticationFailure(err) {
 		return lease.ConfirmAuthenticationFailure(ctx, err)
 	}
-	if errors.Is(err, ErrAccountCoolingDown) {
+	if errors.Is(err, ErrAccountCoolingDown) || errors.Is(err, ErrRenewalUnfinished) {
 		return nil
 	}
 	now := time.Now()
@@ -1028,6 +1030,9 @@ func (s *PooledService) CountTokens(ctx context.Context, request TokenCountReque
 	}
 	var droppedMedia *assistantMediaCountMap
 	request.Contents, droppedMedia = dropUnsupportedAssistantMedia(request.Contents, true)
+	if err := validateMediaParts(request.Contents); err != nil {
+		return TokenCount{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+	}
 	systemOnly := len(request.Contents) == 0
 	if systemOnly {
 		if strings.TrimSpace(SystemText(request.System)) == "" {
@@ -1037,9 +1042,6 @@ func (s *PooledService) CountTokens(ctx context.Context, request TokenCountReque
 	}
 	modelAccessScope := ModelAccessKey("count-tokens", modelID)
 	selection := AccountSelection{ModelID: modelID, ModelAccessScope: modelAccessScope, Method: "countTokens"}
-	if mixedMediaResolution(request.MediaResolution, request.Contents) {
-		selection.Channel = ChannelBuild
-	}
 	count, err := withAccountAttempts(ctx, s, selection, modelAccessScope, func(ctx context.Context, accountID string) (TokenCount, error) {
 		return s.client.CountTokensForAccount(ctx, accountID, request)
 	})
@@ -1229,7 +1231,7 @@ func retryableAccountError(err error) bool {
 	if driveAuthorizationMissing(err) {
 		return false
 	}
-	if errors.Is(err, ErrAccountCoolingDown) {
+	if errors.Is(err, ErrAccountCoolingDown) || errors.Is(err, ErrRenewalUnfinished) {
 		return true
 	}
 	var readError *ResponseReadError

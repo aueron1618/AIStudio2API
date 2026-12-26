@@ -2864,6 +2864,10 @@ extern "C" void mz_clear_kept_objects(mz_context* mz) { JS::ClearKeptObjects(mz-
 
 extern "C" bool mz_evaluate(mz_context* mz, uint32_t global, const char* source, size_t len, const char* filename,
                             uint32_t line, mz_value* out) {
+  if (mz->interrupt.load()) {
+    Capture(mz);
+    return false;
+  }
   JSContext* cx = mz->cx;
   JS::RootedObject target(cx, &Slot(mz, global).toObject());
   JSAutoRealm ar(cx, target);
@@ -2920,7 +2924,7 @@ extern "C" bool mz_evaluate(mz_context* mz, uint32_t global, const char* source,
   }
   JS::InstantiateOptions instantiate(options);
   JS::RootedScript script(cx, JS::InstantiateGlobalStencil(cx, instantiate, stencil));
-  if (!script || !JS_ExecuteScript(cx, script, &rval) || !FromJS(mz, cx, rval, out)) {
+  if (!script || mz->interrupt.load() || !JS_ExecuteScript(cx, script, &rval) || !FromJS(mz, cx, rval, out)) {
     Capture(mz);
     return false;
   }
@@ -2929,6 +2933,10 @@ extern "C" bool mz_evaluate(mz_context* mz, uint32_t global, const char* source,
 
 extern "C" bool mz_call_function(mz_context* mz, uint32_t fn, uint32_t thisv, const mz_value* args, int argc,
                                  mz_value* out) {
+  if (mz->interrupt.load()) {
+    Capture(mz);
+    return false;
+  }
   JSContext* cx = mz->cx;
   JS::RootedValue callee(cx, Slot(mz, fn));
   if (!callee.isObject()) {
@@ -2952,7 +2960,7 @@ extern "C" bool mz_call_function(mz_context* mz, uint32_t fn, uint32_t thisv, co
   }
   JS::RootedValue self(cx, Slot(mz, thisv));
   JS::RootedValue rval(cx);
-  if (!JS_WrapValue(cx, &self) || !JS::Call(cx, self, callee, argv, &rval) || !FromJS(mz, cx, rval, out)) {
+  if (!JS_WrapValue(cx, &self) || mz->interrupt.load() || !JS::Call(cx, self, callee, argv, &rval) || !FromJS(mz, cx, rval, out)) {
     Capture(mz);
     return false;
   }

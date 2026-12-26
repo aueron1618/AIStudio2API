@@ -330,10 +330,6 @@ func (c *Client) send(ctx context.Context, rpc RPCRequest) (*RPCResponse, error)
 	return validateRPCResponse(rpc.Method, response)
 }
 
-func (c *Client) doProtected(ctx context.Context, request GenerateRequest, body []byte, proofAt int) (*RPCResponse, error) {
-	return c.doProtectedParts(ctx, request, body, proofAt, nil, -1, nil)
-}
-
 func (c *Client) doProtectedParts(ctx context.Context, request GenerateRequest, body []byte, proofAt int, parts [][]byte, proofPart int, meta *GenerateBodyMeta) (*RPCResponse, error) {
 	if request.continuationRound > 0 || request.continuationToken != "" {
 		ctx = context.WithValue(ctx, continuationPolicyContextKey{}, &c.autoContinuationDisabled)

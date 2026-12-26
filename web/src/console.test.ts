@@ -62,6 +62,7 @@ beforeEach(() => {
     accounts: { total: 0, ready: 0, busy: 0, cooldown: 0, auth_required: 0 },
     camoufox: { ready: false, preparing: false },
     chrome_import: false,
+    android: false,
     time: new Date().toISOString(),
   })
   vi.mocked(api.accounts).mockResolvedValue([])

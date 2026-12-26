@@ -47,8 +47,12 @@ func (visibility modelVisibility) unavailable(model string) error {
 	if visibility.hidden[model] {
 		return &modelHiddenError{model: model}
 	}
-	for strings.HasSuffix(strings.ToLower(model), oneMillionContextSuffix) {
-		model = strings.TrimSpace(model[:len(model)-len(oneMillionContextSuffix)])
+	for {
+		base, found := aistudio.CutOneMillionContext(model)
+		if !found {
+			break
+		}
+		model = strings.TrimSpace(base)
 	}
 	if visibility.hidden[model] {
 		return &modelHiddenError{model: model}

@@ -127,7 +127,11 @@ func TestQuotaCooldownStaleResults(t *testing.T) {
 				until, changed, err := pool.MarkQuotaCooldownIfGeneration(account.ID, "shared", test.generation, now.Add(test.delay), QuotaCooldown{
 					Until: now.Add(2 * time.Hour), Reason: "stale", Escalate: escalate,
 				})
-				if err != nil || changed || !until.IsZero() || !reflect.DeepEqual(account.runtime, before) {
+				wantUntil := time.Time{}
+				if test.generation == account.modelAccessGeneration {
+					wantUntil = before.Cooldowns["shared"].Until
+				}
+				if err != nil || changed || !until.Equal(wantUntil) || !reflect.DeepEqual(account.runtime, before) {
 					t.Fatalf("until=%v err=%v runtime=%+v want=%+v", until, err, account.runtime, before)
 				}
 				if test.delay != 0 {

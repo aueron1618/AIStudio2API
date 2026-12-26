@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"math"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -287,7 +289,7 @@ func TestValidationErrorsKeepProtocolShape(t *testing.T) {
 		{"/v1/responses", `{"model":"test","reasoning":42}`, "openai"},
 		{"/v1/responses", `{"model":"test","previous_response_id":"missing"}`, "openai"},
 		{"/v1/images/generations", `{"model":"test","prompt":"draw","n":-1}`, "openai"},
-		{"/v1/messages", `{"model":"test","thinking":{"type":"enabled"}}`, "anthropic"},
+		{"/v1/messages", `{"model":"test","thinking":{"type":"invalid"}}`, "anthropic"},
 		{"/v1beta/models/test:generateContent", `{"generationConfig":{"candidateCount":99}}`, "gemini"},
 		{"/v1beta/models/test:generateContent", `{"contents":[{"role":"bad","parts":[{"text":"hi"}]}]}`, "gemini"},
 	} {
@@ -355,6 +357,14 @@ func TestPublicErrorReason(t *testing.T) {
 			name:   "资源绑定账户",
 			err:    fmt.Errorf("读取文件: %w", errors.New("资源 files/abc 已绑定账户 a@example.com")),
 			status: http.StatusBadGateway, contains: "files/abc", prefix: "Internal server error: ",
+		},
+		{
+			name: "代理连不上",
+			err: fmt.Errorf("发送 AI Studio GenerateContent: %w: %w", aistudio.ErrProtectedTransport, &url.Error{
+				Op: "Post", URL: "https://alkalimakersuite-pa.clients6.google.com/GenerateContent",
+				Err: &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 7890}, Err: errors.New("connection refused")},
+			}),
+			status: http.StatusBadGateway, contains: "dial tcp 127.0.0.1:7890: connection refused", prefix: "Internal server error: Network error: ",
 		},
 		{
 			name:   "参数无效",
@@ -483,18 +493,18 @@ func TestInlineMediaDriveRequiredErrorShapes(t *testing.T) {
 		quotaExceeded bool
 		wantReason    string
 	}{
-		{name: "inline_unsupported_non_image_auth", quotaExceeded: false, wantReason: "Google Drive authorization"},
-		{name: "inline_unsupported_non_image_quota", quotaExceeded: true, wantReason: "Google Drive storage quota is full"},
+		{name: "drive_only_type_auth", quotaExceeded: false, wantReason: "Google Drive authorization"},
+		{name: "drive_only_type_quota", quotaExceeded: true, wantReason: "Google Drive storage quota is full"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := &aistudio.InlineMediaDriveRequiredError{
-				SizeBytes:         1 << 20,
-				InlineLimit:       200 << 20,
-				QuotaExceeded:     tc.quotaExceeded,
-				InlineUnsupported: true,
+				SizeBytes:     1 << 20,
+				InlineLimit:   200 << 20,
+				QuotaExceeded: tc.quotaExceeded,
+				DriveOnlyMIME: "application/zip",
 			}
 			if strings.Contains(err.Error(), "exceeds inline limit") {
-				t.Fatalf("contradictory oversized message for 1 MiB PDF: %q", err.Error())
+				t.Fatalf("contradictory oversized message for 1 MiB zip: %q", err.Error())
 			}
 
 			t.Run("openai", func(t *testing.T) {
@@ -516,7 +526,7 @@ func TestInlineMediaDriveRequiredErrorShapes(t *testing.T) {
 				if body.Error.Type != "invalid_request_error" || body.Error.Code != "invalid_request" {
 					t.Fatalf("unexpected openai error: %+v", body.Error)
 				}
-				if !strings.Contains(body.Error.Message, "non-image attachment (1 MiB)") || !strings.Contains(body.Error.Message, tc.wantReason) {
+				if !strings.Contains(body.Error.Message, "application/zip") || !strings.Contains(body.Error.Message, tc.wantReason) {
 					t.Fatalf("unexpected message: %q", body.Error.Message)
 				}
 			})

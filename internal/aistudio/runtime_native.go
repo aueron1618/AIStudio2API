@@ -51,6 +51,7 @@ type NativeWorker struct {
 	openingDone   chan struct{}
 	openingCancel context.CancelFunc
 	openingPaused bool
+	spare         atomic.Bool
 	openErr       error
 	tabsChanged   chan struct{}
 }
@@ -488,8 +489,9 @@ func pageCountTokensDelay() time.Duration {
 	return pageCountTokensDelayMin + rand.N(pageCountTokensDelaySpan)
 }
 
-// pageSubmitCountDelay 是提交函数结果后伴随 CountTokens 的最短时延，实际在 [250, 400) ms 内抽样
-const pageSubmitCountDelay = 250 * time.Millisecond
+// pageSubmitCountDelay 是提交函数结果后伴随 CountTokens 的最短时延，实际在 [1800, 1950) ms 内抽样
+// 官网在粘贴结果约 2.25 s 后统计，页面粘贴后约 0.35 s 发出 GenerateContent
+const pageSubmitCountDelay = 1800 * time.Millisecond
 
 // SendProtected 经账户 WAA runtime 流式发送已准备的请求，响应带实际写入的 proof
 // Camoufox 后端未带 proof 的 GenerateContent 在页面界面运行，请求头、proof 与随后的 CountTokens 由页面应用产生
@@ -561,6 +563,9 @@ func (worker *NativeWorker) sendOnPage(ctx context.Context, runtime workerRuntim
 
 func (worker *NativeWorker) sendProtected(ctx context.Context, runtime workerRuntime, request ProtectedRequest) (*RPCResponse, error) {
 	request.Meta = request.bodyMeta()
+	if lease, ok := AccountLeaseFromContext(ctx); ok {
+		ctx = worker.reportSent(ctx, lease)
+	}
 	if generator, ok := pageGeneratorFor(ctx, runtime, request); ok {
 		return worker.generate(ctx, generator, request)
 	}
@@ -683,6 +688,20 @@ func (body *nativeResponseBody) startClose() <-chan struct{} {
 		}()
 	})
 	return body.done
+}
+
+// reportSent 让 ctx 中的受保护请求发完时调用 lease.Sent：SpiderMonkey 为 HTTP/2 正文写完，Camoufox 为页面已发出请求
+func (worker *NativeWorker) reportSent(ctx context.Context, lease *AccountLease) context.Context {
+	if worker.camoufox == nil {
+		return withRequestSent(ctx, lease.Sent)
+	}
+	onSent := camoufoxnative.ProtectedSent(ctx)
+	return camoufoxnative.WithProtectedSent(ctx, func() {
+		if onSent != nil {
+			onSent()
+		}
+		lease.Sent()
+	})
 }
 
 // generate 在页面界面运行 GenerateContent，proof 绑定 request.Digest 或 request.Prompt 的 SHA-256
@@ -830,6 +849,14 @@ func (worker *NativeWorker) RotateSessionCookies(ctx context.Context) (RotateCoo
 	return RotateCookiesResult{}, nil
 }
 
+// TakeReceivedCookies 取走 SpiderMonkey 页面收到而尚未写回账户的 Cookie，Camoufox 后端没有
+func (worker *NativeWorker) TakeReceivedCookies() []CookieBatch {
+	if rt, ok := worker.current().(*goWAARuntime); ok {
+		return rt.session.takeReceived()
+	}
+	return nil
+}
+
 // pageModelProvider 返回页面当前选中的模型短名（不含 models/ 前缀）
 type pageModelProvider interface {
 	PageModel() string
@@ -965,10 +992,15 @@ func (worker *NativeWorker) discardRuntime(runtime workerRuntime) error {
 }
 
 // State 返回账户 WAA runtime 状态
+// 有头窗口已被用户关掉或浏览器没有回应而结束时阶段为 WorkerFailed
 func (worker *NativeWorker) State() WorkerState {
 	worker.stateMu.RLock()
-	defer worker.stateMu.RUnlock()
-	return worker.state
+	state := worker.state
+	worker.stateMu.RUnlock()
+	if worker.camoufox != nil && (state.Phase == WorkerReady || state.Phase == WorkerBusy) && worker.camoufox.Abandoned() {
+		state.Phase = WorkerFailed
+	}
+	return state
 }
 
 // Retire 让 Camoufox 后端的页面在后台离开并关闭浏览器；Close 仍等待真实收尾，SpiderMonkey 后端不做操作
@@ -1018,6 +1050,7 @@ func (worker *NativeWorker) Close() (err error) {
 	worker.waitOpeningLocked()
 	runtimes := make(map[workerRuntime]bool, len(worker.tabs)+1)
 	for _, tab := range worker.tabs {
+		tab.stopIdle()
 		if tab.holder != nil {
 			leases[tab.holder] = true
 		}

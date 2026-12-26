@@ -98,7 +98,7 @@ func (runtime *goWAARuntime) runBackground(source context.Context, task func(con
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	task(ctx)
+	task(context.WithValue(ctx, backgroundKey{}, true))
 }
 
 func (runtime *goWAARuntime) stopTimer(timer *time.Timer) {

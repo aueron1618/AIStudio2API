@@ -34,21 +34,39 @@ const latest = computed(() => props.status?.latest ?? '')
 // The updater returns plain text. Keep paragraph breaks without interpreting release markup.
 const notes = computed(() => (props.status?.notes ?? '').split(/\r?\n\s*\r?\n/))
 const notesBox = useTemplateRef<HTMLElement>('notesBox')
+let hiddenParts: HTMLElement[] = []
 let revealFrame = 0
 
-// revealNotes 让更新说明的前两段随页面排版，其余段落每帧放出一段，首次排版中文时的字形读取与排版分散到多帧
-function revealNotes(): void {
+// reveal 逐帧放出 blocks，列表按项、表格按行，首次排版中文时的字形读取与排版分散到多帧
+function reveal(blocks: Element[]): void {
+  const parts = blocks.flatMap((block) => {
+    if (block.matches('ul, ol')) return Array.from(block.children)
+    return block.matches('table') ? Array.from(block.querySelectorAll('tr')) : [block]
+  }) as HTMLElement[]
+  for (const part of parts) part.hidden = true
+  hiddenParts.push(...parts)
   cancelAnimationFrame(revealFrame)
-  const blocks = Array.from(notesBox.value?.children ?? []) as HTMLElement[]
-  for (const block of blocks.slice(2)) block.hidden = true
-  const next = () => {
-    const block = blocks.find((item) => item.hidden)
-    if (block === undefined) return
-    block.hidden = false
-    revealFrame = requestAnimationFrame(next)
-  }
-  revealFrame = requestAnimationFrame(next)
+  revealFrame = requestAnimationFrame(showParts)
 }
+
+// showParts 在一帧内放出内容，排版用满 8 毫秒后留到下一帧
+function showParts(): void {
+  const deadline = performance.now() + 8
+  do {
+    const part = hiddenParts.shift()
+    if (part === undefined) return
+    part.hidden = false
+    void notesBox.value?.offsetHeight
+  } while (performance.now() < deadline)
+  revealFrame = requestAnimationFrame(showParts)
+}
+
+// revealNotes 让更新说明的前两段随页面排版，其余逐帧放出
+function revealNotes(): void {
+  hiddenParts = []
+  reveal(Array.from(notesBox.value?.children ?? []).slice(2))
+}
+
 watch(notes, revealNotes, { flush: 'post' })
 onMounted(revealNotes)
 onUnmounted(() => {
@@ -212,7 +230,7 @@ onDeactivated(() => {
       </div>
     </header>
     <div
-      class="page-x flex min-h-0 flex-1 flex-col py-4 md:overflow-hidden md:py-8 md:[scrollbar-gutter:stable]"
+      class="page-x flex min-h-0 flex-1 flex-col py-4 max-md:shrink-0 max-md:basis-auto md:overflow-hidden md:py-8 md:[scrollbar-gutter:stable]"
     >
       <article class="shrink-0 rounded-lg border border-line bg-panel p-4">
         <dl class="grid gap-4 sm:grid-cols-2">

@@ -114,7 +114,7 @@ func pageFixtureRoundTrip(t *testing.T, source string, observe func(*http.Reques
 		case strings.HasSuffix(request.URL.Path, "/m="+starterModule):
 			response.Header.Set("Cache-Control", "max-age=3600")
 			body = `var fixtureModels=["models/fixture"];var series={id:"fixture",type:"text",Ek:a=>fixtureModels.includes(a.getName()),yl:[{title:"Fixture"}]};`
-		case strings.HasSuffix(request.URL.Path, "/m="+starterDependency), strings.HasSuffix(request.URL.Path, "/m="+starterFollowup), request.URL.String() == feedbackScript:
+		case strings.HasSuffix(request.URL.Path, "/m="+starterDependency), request.URL.String() == feedbackScript:
 			body = "script"
 		case request.URL.String() == gapiLoaderScript:
 			body = `h:"m;/_/scs/abc-static/_/js/k=fixture/d=1/rs=fixture/m=__features__",le:["fixture"]`

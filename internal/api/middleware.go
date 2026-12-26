@@ -80,6 +80,9 @@ type accessLogMetadata struct {
 	thinking               string
 	maxOutputTokens        string
 	modelGroup             string
+	queuedUntil            time.Time
+	attemptStart           time.Duration
+	attemptFailedAt        time.Time
 	outputImages           int
 	outputSongs            int
 	audioSeconds           int64
@@ -192,7 +195,7 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 		Status: status, FirstEvent: metadata.firstEvent, FirstOutput: metadata.firstOutput,
 		LastOutput: metadata.lastOutput, OutputChunks: metadata.outputChunks, ReasoningChunks: metadata.reasoningChunks, MaxChunkGap: metadata.maxChunkGap,
 		NonStream:     metadata.nonStream,
-		TrailingError: metadata.trailingError, QueueWait: metadata.queueWait, Proof: metadata.proof,
+		TrailingError: metadata.trailingError, QueueWait: metadata.queueWait, AttemptStart: metadata.attemptStart, Proof: metadata.proof,
 		UpstreamBytes: metadata.upstreamBytes, Usage: metadata.usage, ToolCalls: metadata.toolCalls,
 		InputMessages: metadata.inputMessages, InputTextChars: metadata.inputTextChars,
 		InputMedia: metadata.inputMedia, InputMediaBytes: metadata.inputMediaBytes, InputFiles: metadata.inputFiles,
@@ -228,12 +231,22 @@ func (metadata *accessLogMetadata) id() string {
 	return metadata.requestID
 }
 
-// MarkAccessLogScheduled 记录请求从进入服务到取得本次执行账户的排队时间
+// MarkAccessLogScheduled 在取得本次执行账户时累计排队时间并记录尝试开始时刻：排队从进入服务或上一次尝试失败算起，不含失败尝试的执行时间
+// 一次多路的请求各路同时排队，同一段时间只计一次，queuedUntil 为已计入排队的截止时刻
 func MarkAccessLogScheduled(ctx context.Context) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
 		if !metadata.startedAt.IsZero() {
-			metadata.queueWait = time.Since(metadata.startedAt)
+			now := time.Now()
+			waitedFrom := metadata.startedAt
+			for _, at := range []time.Time{metadata.attemptFailedAt, metadata.queuedUntil} {
+				if at.After(waitedFrom) {
+					waitedFrom = at
+				}
+			}
+			metadata.queueWait += now.Sub(waitedFrom)
+			metadata.queuedUntil = now
+			metadata.attemptStart = now.Sub(metadata.startedAt)
 		}
 		metadata.mu.Unlock()
 	}
@@ -272,6 +285,7 @@ func AddAccessLogAttempt(ctx context.Context, attempt RequestAttempt) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
 		metadata.attempts = append(metadata.attempts, attempt)
+		metadata.attemptFailedAt = time.Now()
 		metadata.mu.Unlock()
 	}
 }
@@ -660,11 +674,11 @@ func MarkAccessLogSearch(ctx context.Context, grounding *aistudio.GroundingMetad
 }
 
 // upstreamCallObserver 返回上游调用观察器：登记实际调用与参数，完成回调经 sync.Once 至多记录一次终态
-func (metadata *accessLogMetadata) upstreamCallObserver() func(account, model, channel string, parameters *aistudio.UpstreamGenerationParameters) func(state string, rateLimited bool) {
-	return func(account, model, channel string, parameters *aistudio.UpstreamGenerationParameters) func(state string, rateLimited bool) {
+func (metadata *accessLogMetadata) upstreamCallObserver() func(account, model, channel string, search bool, parameters *aistudio.UpstreamGenerationParameters) func(state string, rateLimited bool) {
+	return func(account, model, channel string, search bool, parameters *aistudio.UpstreamGenerationParameters) func(state string, rateLimited bool) {
 		metadata.mu.Lock()
 		index := len(metadata.upstreamCalls)
-		metadata.upstreamCalls = append(metadata.upstreamCalls, UpstreamCall{Account: account, Model: model, Channel: channel})
+		metadata.upstreamCalls = append(metadata.upstreamCalls, UpstreamCall{Account: account, Model: model, Channel: channel, Search: search})
 		if parameters != nil {
 			metadata.upstreamParameters = new(*parameters)
 		}
@@ -876,9 +890,14 @@ func requestEncodingMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// sameOriginMiddleware 只放行同源页面与非浏览器的管理请求：浏览器以 Sec-Fetch-Site 写明同源时不看 Host，反向代理改写 Host 时照常可用；没有这个头时比较 Origin 与 Host
 func sameOriginMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+		switch r.Header.Get("Sec-Fetch-Site") {
+		case "same-origin":
+			next.ServeHTTP(w, r)
+			return
+		case "cross-site":
 			writeAdminError(w, http.StatusForbidden, "control_plane_origin_forbidden", "Control plane requires a same-origin browser request")
 			return
 		}

@@ -118,7 +118,7 @@ func TestOpenAIVideoContentParts(t *testing.T) {
 	}
 }
 
-// TestGeminiResponseFormatImageMIME 核对 responseFormat.image.mimeType 与 imageConfig.task 按 Discovery 枚举解析为规范值，非法 mimeType 返回错误
+// TestGeminiResponseFormatImageMIME 核对 responseFormat.image.mimeType 与 imageConfig.task 按 Discovery 枚举解析为规范值，WebP 不发给上游、由输出格式转换，非法 mimeType 返回错误
 func TestGeminiResponseFormatImageMIME(t *testing.T) {
 	for _, tc := range []struct {
 		name, config, wantMIME, wantTask, wantErr string
@@ -137,7 +137,8 @@ func TestGeminiResponseFormatImageMIME(t *testing.T) {
 		{"task unspecified", `"imageConfig":{"task":"TASK_UNSPECIFIED"}`, "", "", ""},
 		{"invalid task", `"imageConfig":{"task":"PAINT"}`, "", "", "task must be upscale or svg_layering"},
 		{"invalid compression", `"imageConfig":{"outputCompressionQuality":101}`, "", "", "outputCompressionQuality must be between 0 and 100"},
-		{"invalid mime", `"responseFormat":{"image":{"mimeType":"IMAGE_WEBP"}}`, "", "", `generationConfig.responseFormat.image.mimeType "IMAGE_WEBP" is not supported`},
+		{"WebP converted from upstream output", `"responseFormat":{"image":{"mimeType":"IMAGE_WEBP"}}`, "", "", ""},
+		{"invalid mime", `"responseFormat":{"image":{"mimeType":"IMAGE_BMP"}}`, "", "", `generationConfig.responseFormat.image.mimeType "IMAGE_BMP" is not supported`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var input geminiRequest
@@ -160,6 +161,19 @@ func TestGeminiResponseFormatImageMIME(t *testing.T) {
 			}
 			if gotMIME != tc.wantMIME || gotTask != tc.wantTask {
 				t.Fatalf("OutputMIME=%q Task=%q want %q %q", gotMIME, gotTask, tc.wantMIME, tc.wantTask)
+			}
+			wantFormat := tc.wantMIME
+			if strings.Contains(tc.config, "IMAGE_WEBP") {
+				wantFormat = "image/webp"
+			}
+			gotFormat := ""
+			if format, err := input.GenerationConfig.imageFormat(); err != nil {
+				t.Fatal(err)
+			} else if format != nil {
+				gotFormat = format.MIME
+			}
+			if gotFormat != wantFormat {
+				t.Fatalf("输出格式 %q，应为 %q", gotFormat, wantFormat)
 			}
 		})
 	}

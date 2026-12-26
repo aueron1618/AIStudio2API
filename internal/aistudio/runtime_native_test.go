@@ -128,6 +128,30 @@ func (*nativeTabFixture) StorageCookies(context.Context) ([]byte, error) {
 	return []byte(`[{"name":"SAPISID","value":"fixture","domain":".google.com","path":"/","expires":-1,"secure":true},{"name":"__Secure-1PAPISID","value":"fixture","domain":".google.com","path":"/","expires":-1,"secure":true},{"name":"__Secure-3PAPISID","value":"fixture","domain":".google.com","path":"/","expires":-1,"secure":true}]`), nil
 }
 
+func TestNativeIdlePageIgnoresStaleTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runtime := &nativeRuntimeFixture{name: "extra"}
+		tab := &pageTab{extra: &extraPage{runtime: runtime}, freed: time.Now()}
+		worker := &NativeWorker{tabs: []*pageTab{tab}, state: WorkerState{Phase: WorkerReady}}
+		tab.idle = time.AfterFunc(extraPageIdle, func() { worker.dropTab(tab, true) })
+		worker.dropTab(tab, true)
+		worker.tabsMu.Lock()
+		pages := len(worker.tabs)
+		worker.tabsMu.Unlock()
+		if runtime.closes.Load() != 0 || pages != 1 {
+			t.Fatal("stale idle callback closed a recently freed page")
+		}
+		time.Sleep(extraPageIdle)
+		synctest.Wait()
+		worker.tabsMu.Lock()
+		pages = len(worker.tabs)
+		worker.tabsMu.Unlock()
+		if runtime.closes.Load() != 1 || pages != 0 {
+			t.Fatal("idle page did not close after its full idle window")
+		}
+	})
+}
+
 func TestNativePageRPCDoesNotWaitForTabOpening(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		account := &Account{ID: "fixture", Config: AccountConfig{Enabled: true}, State: AccountReady}

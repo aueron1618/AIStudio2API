@@ -15,6 +15,7 @@ import type {
 } from '@/types'
 import AccountsPanel from './AccountsPanel.vue'
 import AccountExits from './AccountExits.vue'
+import AccountRow from './AccountRow.vue'
 
 vi.mock('@/desktop', () => ({ keepPage: () => () => {} }))
 vi.mock('@/api', async (original) => {
@@ -48,6 +49,7 @@ vi.mock('./AnchoredMenu.vue', () => ({
 
 type Candidate = CookieBrowser & { source: number }
 interface CookieState {
+  submittedCookies: { taskID: string; version: number; users: string[] } | undefined
   showCookieImport: boolean
   cookieHelpOpen: boolean
   cookieText: string
@@ -72,7 +74,6 @@ interface CookieState {
   openChromeImport: () => Promise<void>
   importChromeAccounts: () => Promise<void>
   toggleAllChromeProfiles: () => void
-  transitionText: (account: Account) => string
   refreshAccounts: (accounts: Account[]) => Promise<void>
   toggleAccountSelected: (id: string) => void
   bulkDelete: () => void
@@ -80,7 +81,6 @@ interface CookieState {
   accountPage: number
   pagedAccounts: Account[]
   selectedAccounts: Account[]
-  addedDateText: (account: Account) => string
   importCookieAccounts: (direct?: boolean) => Promise<void>
   discoverCookieAccounts: () => Promise<void>
   closeCookieImport: () => void
@@ -130,6 +130,7 @@ function mount() {
     loading: false,
     error: '',
     chromeImport: false,
+    android: false,
     camoufox: undefined,
     models: [],
     cooldowns: [],
@@ -148,6 +149,24 @@ function mount() {
   return { ...instance, props, taskEvents, refresh }
 }
 
+function row(account: Account) {
+  const instance = mountSetup<{ operationText: string; addedDate: string }>(AccountRow, {
+    account,
+    selected: false,
+    added: true,
+    pending: false,
+    refreshing: false,
+    queued: false,
+    toggling: false,
+    relogging: false,
+    verifying: false,
+    download: undefined,
+    failure: undefined,
+  })
+  cleanups.push(instance.unmount)
+  return instance.state
+}
+
 async function renderImport(
   browser = false,
   help = false,
@@ -159,6 +178,7 @@ async function renderImport(
     loading: false,
     error: '',
     chromeImport: false,
+    android: false,
     camoufox: undefined,
     models: [],
     cooldowns: [],
@@ -194,6 +214,7 @@ beforeEach(() => {
     isSecureContext: true,
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
+    innerHeight: 10000,
     setTimeout,
     clearTimeout,
     setInterval,
@@ -237,12 +258,12 @@ describe('account ordering', () => {
     expect(state.accountPage).toBe(1)
     expect(state.pagedAccounts[0]?.id).toBe('account-50')
     expect(state.selectedAccounts[0]?.id).toBe('account-50')
-    expect(state.addedDateText(state.pagedAccounts[0]!)).toContain('2026')
+    expect(row(state.pagedAccounts[0]!).addedDate).toContain('2026')
     state.toggleSort('added')
     await nextTick()
     expect(state.pagedAccounts[0]?.id).toBe('account-01')
     expect(state.pagedAccounts.at(-1)?.id).toBe('account-50')
-    expect(state.addedDateText(props.accounts[0]!)).toBe('')
+    expect(row(props.accounts[0]!).addedDate).toBe('')
     expect(preferences.get('accounts.sort')).toBe('{"key":"added","descending":false}')
     const reopened = mount()
     reopened.props.accounts = props.accounts
@@ -495,6 +516,7 @@ describe('background Cookie account tasks', () => {
       expect(refresh).toHaveBeenCalled()
       expect(props.tasks[0]!.state).toBe('running')
       expect(state.cookieText).toBe('fixture-cookie=offline')
+      expect(state.submittedCookies?.taskID).toBe('fixture-task')
       expect(api.importCookieAccounts).toHaveBeenCalledWith({
         items: [{ email: '', cookies: 'fixture-cookie=offline', cdp: '', auth_user: 0, method }],
         proxy: '',
@@ -504,6 +526,7 @@ describe('background Cookie account tasks', () => {
       props.tasks = [
         { ...queued(), state: 'done', items: [{ label: 'verified@example.test', state: 'done' }] },
       ]
+      await nextTick()
       await nextTick()
       expect(state.cookieText).toBe('')
       expect(api.dismissAccountTask).not.toHaveBeenCalled()
@@ -661,14 +684,14 @@ describe('background Cookie account tasks', () => {
     }
     const draining: Account = { ...account, id: 'draining', transition: 'draining' }
     const syncing: Account = { ...account, id: 'syncing', transition: 'syncing' }
-    expect(state.transitionText(draining)).toBe(
+    expect(row(draining).operationText).toBe(
       messages['accounts.drainingRequests'].replace('{count}', '2'),
     )
-    expect(state.transitionText({ ...draining, active_requests: 0 })).toBe(
+    expect(row({ ...draining, active_requests: 0 }).operationText).toBe(
       messages['accounts.draining'],
     )
-    expect(state.transitionText(syncing)).toBe(messages['accounts.syncing'])
-    expect(state.transitionText(account)).toBe('')
+    expect(row(syncing).operationText).toBe(messages['accounts.syncing'])
+    expect(row(account).operationText).toBe('')
     await state.refreshAccounts([draining, syncing])
     expect(api.refreshAccount).not.toHaveBeenCalled()
     props.accounts = [account, draining]
@@ -702,6 +725,7 @@ describe('background Cookie account tasks', () => {
         ],
       },
     ]
+    await nextTick()
     await nextTick()
     expect(state.cookieCandidates.map((item) => item.imported)).toEqual([true, false])
     expect(state.selectedCookieUsers).toEqual(['1:0'])

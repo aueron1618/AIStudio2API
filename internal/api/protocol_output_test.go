@@ -69,7 +69,7 @@ func (capture *responseStateCapture) Read(id string) ([]byte, bool) {
 	return nil, false
 }
 
-func (capture *responseStateCapture) Save(saved []SavedState, removed []string) error {
+func (capture *responseStateCapture) Save(saved []SavedState, removed []string, done func(error)) {
 	for _, state := range saved {
 		index := slices.IndexFunc(capture.saved, func(old SavedState) bool { return old.ID == state.ID })
 		if index < 0 {
@@ -79,7 +79,7 @@ func (capture *responseStateCapture) Save(saved []SavedState, removed []string) 
 		}
 	}
 	capture.saved = slices.DeleteFunc(capture.saved, func(state SavedState) bool { return slices.Contains(removed, state.ID) })
-	return nil
+	go done(nil)
 }
 
 func TestLegacyStatePayloadMigration(t *testing.T) {
@@ -740,7 +740,7 @@ func TestProtocolFinishReasons(t *testing.T) {
 					if got := chatCompletionChoice(0, result, nil, mediaOutput{})["finish_reason"]; got != chat {
 						t.Errorf("chat=%v want=%s", got, chat)
 					}
-					message := buildAnthropicResponse("test", "test", result, anthropicSearchCipher(""), false, mediaOutput{})
+					message := buildAnthropicResponse("test", "test", result, anthropicSearchCipher(""), false, mediaOutput{}, nil)
 					if message["stop_reason"] != anthropic {
 						t.Errorf("anthropic=%v want=%s", message["stop_reason"], anthropic)
 					}
@@ -750,7 +750,7 @@ func TestProtocolFinishReasons(t *testing.T) {
 							t.Error("stop sequence was lost")
 						}
 					}
-					response, err := buildResponsesObject("test", 0, responsesRequest{}, result, nil)
+					response, err := buildResponsesObjectWithContext(t.Context(), "test", 0, responsesRequest{}, result, nil)
 					if err != nil {
 						t.Fatal(err)
 					}

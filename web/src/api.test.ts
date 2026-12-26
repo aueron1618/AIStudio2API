@@ -132,7 +132,7 @@ describe('management API contracts', () => {
     expect(await api.accountTasks()).toEqual([task])
     await api.dismissAccountTask(task.id)
     expect(fetch.mock.calls).toEqual([
-      ['/api/accounts/tasks', undefined],
+      ['/api/accounts/tasks', {}],
       ['/api/accounts/tasks/fixture%2Ftask', { method: 'DELETE' }],
     ])
     expect('importCookieAccount' in api).toBe(false)
@@ -163,7 +163,7 @@ describe('management API contracts', () => {
     const fetch = vi.fn().mockResolvedValue(Response.json(listing))
     vi.stubGlobal('fetch', fetch)
     expect(await api.paths(listing.path)).toEqual(listing)
-    expect(fetch).toHaveBeenCalledWith('/api/paths?path=D%3A%5Cfixture%20accounts', undefined)
+    expect(fetch).toHaveBeenCalledWith('/api/paths?path=D%3A%5Cfixture%20accounts', {})
   })
 
   it('uploads prompt media as raw bytes with the declared MIME and no inference API key', async () => {

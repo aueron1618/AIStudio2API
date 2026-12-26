@@ -639,6 +639,7 @@ describe('merged configuration editors', () => {
       accounts: { total: 0, ready: 0, busy: 0, cooldown: 0, auth_required: 0 },
       camoufox: { ready: false, preparing: false },
       chrome_import: false,
+      android: false,
       time: new Date().toISOString(),
     })
     await state.restartService()
@@ -921,6 +922,9 @@ describe('Cookie import form', () => {
       vi.stubGlobal('window', {
         location: new URL('https://console.example.test'),
         isSecureContext: true,
+        innerHeight: 10000,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
         setTimeout,
         clearTimeout,
         setInterval,
@@ -930,6 +934,7 @@ describe('Cookie import form', () => {
         accounts: [],
         tasks: [],
         chromeImport: false,
+        android: false,
         loading: false,
         error: '',
         camoufox: undefined,

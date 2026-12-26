@@ -90,6 +90,8 @@ func (*budgetWorker) RotateSessionCookies(context.Context) (aistudio.RotateCooki
 	return aistudio.RotateCookiesResult{}, errors.New("offline worker does not rotate cookies")
 }
 
+func (*budgetWorker) TakeReceivedCookies() []aistudio.CookieBatch { return nil }
+
 func (worker *budgetWorker) ProtocolHeaders(ctx context.Context, _ string) (http.Header, error) {
 	if worker.probe.headers != nil {
 		if err := worker.probe.headers(ctx, worker.id); err != nil {
@@ -773,6 +775,29 @@ func TestWorkerResetAllCancelsTemporaryStartup(t *testing.T) {
 	}
 	if err := workerBudgetResult(t, result); !errors.Is(err, context.Canceled) {
 		t.Fatalf("reset left temporary startup running: %v", err)
+	}
+	assertWorkerBudget(t, manager, probe, 0)
+	assertRuntimeLeaseFree(t, "a@example.test")
+}
+
+func TestWorkerResetAllMarksActiveStartupReplaced(t *testing.T) {
+	manager, probe := newWorkerBudgetTest(t, 0, 1, 1, 1)
+	started := make(chan struct{})
+	probe.init = func(ctx context.Context, _ string) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	result := make(chan error, 1)
+	go func() { _, err := manager.Worker(t.Context(), "a@example.test", "shared"); result <- err }()
+	workerBudgetResult(t, started)
+	reset := make(chan error, 1)
+	go func() { reset <- manager.ResetAll() }()
+	if err := workerBudgetResult(t, reset); err != nil {
+		t.Fatal(err)
+	}
+	if err := workerBudgetResult(t, result); !errors.Is(err, errAccountWorkerReplaced) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("reset canceled the active request instead of replacing startup: %v", err)
 	}
 	assertWorkerBudget(t, manager, probe, 0)
 	assertRuntimeLeaseFree(t, "a@example.test")

@@ -12,7 +12,6 @@ import (
 //   - 任务在到期时刻与上一个任务结束时刻中较晚的 VM 时刻开始，晚于真实时间时真实等待，VM 时钟始终不超前于真实时间
 //   - heapIdx、heapReadyAt、heapSeq、tasks 与 closed 由 shard.mu 保护
 //   - activate、afterTask 与 cleanup 仅在分片线程调用
-//
 type eventLoop struct {
 	shard       *waaShard
 	vmID        uint64

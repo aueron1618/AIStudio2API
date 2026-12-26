@@ -19,8 +19,16 @@ func TestStateRoundTripAndLoadRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	store.Save([]api.SavedState{{ID: "response", Data: []byte(`{"text":"old"}`)}, {ID: "removed", Data: []byte(`{}`)}}, nil)
-	store.Save([]api.SavedState{{ID: "interaction", Data: []byte(`{"text":"next"}`)}, {ID: "response", Data: []byte(`{"text":"updated"}`)}}, []string{"removed"})
+	store.Save([]api.SavedState{{ID: "response", Data: []byte(`{"text":"old"}`)}, {ID: "removed", Data: []byte(`{}`)}}, nil, func(err error) {
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	store.Save([]api.SavedState{{ID: "interaction", Data: []byte(`{"text":"next"}`)}, {ID: "response", Data: []byte(`{"text":"updated"}`)}}, []string{"removed"}, func(err error) {
+		if err != nil {
+			t.Error(err)
+		}
+	})
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +66,11 @@ func TestStateSaveFailureRollsBack(t *testing.T) {
 	if err := store.save(invalid, []string{"keep"}); err == nil {
 		t.Fatal("NULL state unexpectedly passed the storage constraint")
 	}
-	store.Save(invalid, []string{"keep"})
+	done := make(chan error, 1)
+	store.Save(invalid, []string{"keep"}, func(err error) { done <- err })
+	if err := <-done; err == nil {
+		t.Fatal("asynchronous save unexpectedly succeeded")
+	}
 	got := storedStates(t, store)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("failed save changed existing states: %+v", got)

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, reactive, ref, useTemplateRef, watch } from 'vue'
+import { serviceFetch, serviceURL } from '@/base'
 import { capabilities, chatModel } from '@/access/capabilities'
 import { clients, protocolNames, type Client, type Protocol, type Shell } from '@/access/clients'
 import {
@@ -19,7 +20,7 @@ import { useI18n, type TranslationKey } from '@/i18n'
 import { truncateCodePoints } from '@/text'
 import type { IconName } from '@/icons'
 import { formatLogDuration, formatLogNumber } from '@/logs'
-import { useHorizontalNavFade } from '@/navScroll'
+import { useHorizontalNavFade, useRevealCurrent } from '@/navScroll'
 import { defaultChatModel } from '@/playground/catalog'
 import { useRunningClock } from '@/elapsed'
 import { errorMessage, publicAPIBase } from '@/playground/request'
@@ -41,8 +42,6 @@ const { serviceState } = useConsole()
 const sectionNav = useTemplateRef<HTMLElement>('sectionNav')
 const navFadeRight = useHorizontalNavFade(sectionNav)
 
-// origin 取浏览器当前访问地址作为客户端配置与示例代码的服务地址
-const origin = window.location.origin
 // loopback 表示服务地址为本机回环地址，在 Docker 中运行的客户端访问不到
 const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)
 
@@ -78,6 +77,7 @@ const section = useQueryParam<SectionID>(
   sections.map((item) => item.id),
   'start',
 )
+useRevealCurrent(sectionNav, section)
 const current = computed(() => sections.find((item) => item.id === section.value)!)
 
 const keys = computed(() => splitKeys(props.config?.active_proxy_api_key ?? ''))
@@ -106,14 +106,14 @@ const baseUrls = computed(() => [
   {
     name: 'OpenAI',
     hint: t('access.openaiHint'),
-    url: `${origin}${publicAPIBase(testModel.value)}`,
+    url: `${serviceURL}${publicAPIBase(testModel.value)}`,
   },
   {
     name: 'Anthropic',
     hint: t('access.rootHint'),
-    url: `${origin}${publicAPIBase(testModel.value).replace(/\/v1$/, '')}`,
+    url: `${serviceURL}${publicAPIBase(testModel.value).replace(/\/v1$/, '')}`,
   },
-  { name: 'Gemini', hint: t('access.rootHint'), url: origin },
+  { name: 'Gemini', hint: t('access.rootHint'), url: serviceURL },
 ])
 
 const shell = ref<Shell>(navigator.userAgent.includes('Windows') ? 'windows' : 'unix')
@@ -194,7 +194,7 @@ async function probe(
     return status === 'ok'
   }
   try {
-    const response = await fetch(init.path, { ...init, signal })
+    const response = await serviceFetch(init.path, { ...init, signal })
     if (!response.ok) return finish('error', `${response.status} ${await errorMessage(response)}`)
     const body = (await response.json()) as { error?: { message?: string } }
     if (body.error) return finish('error', body.error.message ?? '')
@@ -319,7 +319,7 @@ const tierLabels: { tier: Tier; label: TranslationKey }[] = [
   { tier: 'haiku', label: 'access.tierHaiku' },
 ]
 const clientInput = computed(() => ({
-  origin,
+  origin: serviceURL,
   key: key.value,
   model: chatModels.value.find((model) => model.id === clientModel.value),
   modelID: clientModel.value || modelPlaceholder,
@@ -446,7 +446,7 @@ const capabilityCode = computed(() => {
     file: option.file,
     highlight: option.highlight,
     code: capability.value.code({
-      origin,
+      origin: serviceURL,
       protocol: protocol.value,
       language: option.value,
       model: capabilityModels.value.find((model) => model.id === capabilityModel.value),
@@ -487,7 +487,7 @@ function endpointModel(path: string): string {
 }
 
 function endpointURL(endpoint: Endpoint): string {
-  return `${endpoint.socket ? origin.replace(/^http/, 'ws') : origin}${endpointPath(endpoint.path, endpointModel(endpoint.path))}`
+  return `${endpoint.socket ? serviceURL.replace(/^http/, 'ws') : serviceURL}${endpointPath(endpoint.path, endpointModel(endpoint.path))}`
 }
 
 const authLabels: Record<Exclude<Auth, 'none'>, string> = {
@@ -577,7 +577,7 @@ function methodClass(method: string): string {
                   <div class="col-span-2 text-sm text-gray-200 @lg:col-span-1">
                     {{ t('settings.apiKey') }}
                   </div>
-                  <div class="flex min-w-0 items-center gap-2">
+                  <div class="flex min-w-0 flex-wrap items-center gap-2">
                     <UiSelect
                       v-if="keys.length > 1"
                       v-model="keyIndex"
@@ -588,7 +588,7 @@ function methodClass(method: string): string {
                         {{ index + 1 }} · {{ maskKey(item) }}
                       </option>
                     </UiSelect>
-                    <code class="min-w-0 flex-1 truncate font-mono text-sm text-white">{{
+                    <code class="min-w-24 flex-1 truncate font-mono text-sm text-white">{{
                       displayKey
                     }}</code>
                   </div>
@@ -1236,7 +1236,12 @@ function methodClass(method: string): string {
                         </section>
                         <AccessCode
                           :code="
-                            endpointExample(origin, group, endpoint, endpointModel(endpoint.path))
+                            endpointExample(
+                              serviceURL,
+                              group,
+                              endpoint,
+                              endpointModel(endpoint.path),
+                            )
                           "
                           language="bash"
                           :label="endpoint.socket ? 'websocat' : 'curl'"

@@ -2,6 +2,7 @@ package camoufoxnative
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"io"
@@ -45,6 +46,31 @@ func saveStartupCache(profile, cacheDirectory string) {
 	}
 	_ = cache.RemoveAll(profileStartupDirectoryName)
 	_ = cache.Rename(staging, profileStartupDirectoryName)
+}
+
+// startupCacheFile 为启动缓存主文件在 profile 中的相对路径
+var startupCacheFile = filepath.Join("startupCache", "startupCache.8.little")
+
+// startupCachePlaceholder 为启动缓存主文件缺失时放入的无效内容
+const startupCachePlaceholder = "placeholder"
+
+// deferStartupCacheWrite 在 profile 缺少启动缓存主文件时放入占位文件，返回启动浏览器需要追加的环境变量
+// 缺少该文件时 Firefox 在启动途中持锁写出它，主线程等到写完为止；有占位文件时改在退出时写
+// 没有 compatibility.ini 的 profile 启动时会清空 startupCache 目录，占位文件放在目录外并由环境变量指定，这次运行不写缓存
+func deferStartupCacheWrite(profile string) []string {
+	target := filepath.Join(profile, startupCacheFile)
+	if _, err := os.Stat(target); err == nil {
+		return nil
+	}
+	var environment []string
+	if _, err := os.Stat(filepath.Join(profile, "compatibility.ini")); err != nil {
+		target = filepath.Join(profile, "startup-cache")
+		environment = []string{"MOZ_STARTUP_CACHE=" + target}
+	}
+	if os.MkdirAll(filepath.Dir(target), 0o700) != nil || os.WriteFile(target, []byte(startupCachePlaceholder), 0o600) != nil {
+		return nil
+	}
+	return environment
 }
 
 // sanitizeCacheToken 把版本或语言标识中的非目录安全字符替换为下划线
@@ -168,13 +194,16 @@ func restoreStartupCacheFor(cacheDirectory, profile, versionKey, locale string) 
 }
 
 // saveStartupCacheFor 在浏览器退出后将 profile 启动缓存按版本与语言写入共享目录
-// 写入时清理不匹配当前 versionKey 的旧桶及每账户副本；共享桶已存在或锁争用时跳过
+// 写入时清理不匹配当前 versionKey 的旧桶及每账户副本；共享桶完整且出自同一安装目录，或锁争用时跳过
 func saveStartupCacheFor(profile, cacheDirectory, versionKey, locale string) {
 	if _, err := os.Stat(cacheDirectory); err != nil {
 		return
 	}
 	if _, err := os.Stat(filepath.Join(profile, "startupCache")); err != nil {
 		return
+	}
+	if data, err := os.ReadFile(filepath.Join(profile, startupCacheFile)); err == nil && string(data) == startupCachePlaceholder {
+		_ = os.Remove(filepath.Join(profile, startupCacheFile))
 	}
 	legacy := filepath.Join(cacheDirectory, profileStartupDirectoryName)
 	if root := sharedStartupCacheRoot(cacheDirectory); root != "" {
@@ -208,7 +237,8 @@ func saveStartupCacheFor(profile, cacheDirectory, versionKey, locale string) {
 				_ = shared.RemoveAll(name)
 			}
 		}
-		if _, err := shared.Stat(filepath.Join(bucketName, "startupCache")); err == nil {
+		target := filepath.Join(root, bucketName)
+		if _, err := shared.Stat(filepath.Join(bucketName, startupCacheFile)); err == nil && sameStartupInstallation(target, profile) {
 			_ = os.RemoveAll(legacy)
 			return
 		}
@@ -237,7 +267,14 @@ func saveStartupCacheFor(profile, cacheDirectory, versionKey, locale string) {
 	saveStartupCache(profile, cacheDirectory)
 }
 
-// copyStartupCache 把 source 中存在的启动缓存条目复制到 target；allowLink 为真时对 startupCache 下的只读字节码优先同卷硬链接，compatibility.ini 始终复制
+// sameStartupInstallation 判断两份启动缓存是否出自同一安装目录的同一版本，Firefox 丢弃出自其他安装目录的启动缓存
+func sameStartupInstallation(bucket, profile string) bool {
+	saved, savedErr := os.ReadFile(filepath.Join(bucket, "compatibility.ini"))
+	current, currentErr := os.ReadFile(filepath.Join(profile, "compatibility.ini"))
+	return savedErr == nil && currentErr == nil && bytes.Equal(saved, current)
+}
+
+// copyStartupCache 复制启动缓存条目；allowLink 为真时 startupCache 优先硬链接，compatibility.ini 始终复制
 func copyStartupCache(source string, target *os.Root, allowLink bool) error {
 	for _, name := range startupCacheEntries {
 		if _, err := os.Stat(filepath.Join(source, name)); errors.Is(err, fs.ErrNotExist) {

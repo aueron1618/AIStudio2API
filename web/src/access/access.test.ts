@@ -37,6 +37,10 @@ const dialogSettings = {
 }
 
 vi.mock('@/desktop', () => ({ keepPage: () => () => {} }))
+vi.mock('@/base', async (original) => ({
+  ...(await original<typeof import('@/base')>()),
+  serviceURL: 'https://console.example.test',
+}))
 vi.mock('@/console', () => ({
   useConsole: () => ({
     models: catalog,

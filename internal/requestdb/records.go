@@ -79,7 +79,7 @@ func recordOutputRate(record *api.UsageRecord) float64 {
 		record.ReasoningChunks != 0 || record.MaxChunkGapMS != 0 || record.NonStream {
 		return api.ComputeRequestSpeed(api.RequestSpeedInput{
 			DurationMS: float64(record.DurationMS), FirstEventMS: float64(record.FirstEventMS), LastOutputMS: float64(record.LastOutputMS),
-			QueueMS: float64(record.QueueMS), ProofMS: float64(record.ProofMS), AttemptCount: len(record.Attempts),
+			AttemptStartMS: float64(record.QueueMS), ProofMS: float64(record.ProofMS), AttemptCount: len(record.Attempts),
 			ReasoningTokens: record.ReasoningTokens, ReplyTokens: record.ReplyTokens, FirstOutputTokens: record.FirstOutputTokens,
 			OutputChunks: record.OutputChunks, ReasoningChunks: record.ReasoningChunks, MaxChunkGapMS: float64(record.MaxChunkGapMS),
 			ToolCalls: record.ToolCalls, NonStream: record.NonStream,

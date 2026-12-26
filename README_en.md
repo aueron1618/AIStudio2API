@@ -102,7 +102,7 @@ The three projects connect to AI Studio, the Gemini web app and Antigravity, and
 - **Anti-Fingerprinting**: Each account keeps a stable Firefox fingerprint and network exit, and the official WAA runs in the Firefox page environment of SpiderMonkey or in a Camoufox page
 - **GUI Launcher**: Manage accounts, service controls, live logs, models, requests, usage (broken down by masked API key once several keys are in use), account pool quota by model or account, and configuration in the web UI. The UI supports dark and light themes and seven languages: 简体中文, 繁體中文, English, 日本語, 한국어, Français, and Deutsch
 - **Desktop App**: Windows, macOS, and Linux desktop apps show the management UI in a window and keep running after it closes when a system tray is available. On Linux without a tray host, closing the window exits the app
-- **Online Update**: The Version page reads releases from `aueron1618/AIStudio2API`, never the upstream repository. Desktop apps and Linux/macOS command-line builds can download, verify, and restart. Linux AppImages are replaced in place; deb updates request administrator authentication. If the new version has not started within a minute, the browser console reports how to reopen the app and where its logs are. Development builds require rebuilding; containers update with the image
+- **Online Update**: The Version page reads releases from `aueron1618/AIStudio2API`, never the upstream repository. Desktop apps and Linux/macOS/Android command-line builds can download, verify, and restart, preferring a version-matched binary delta patch and downloading the full release package when none fits. Linux AppImages are replaced in place; deb updates request administrator authentication. If the new version has not started within a minute, the browser console reports how to reopen the app and where its logs are. Development builds require rebuilding; containers update with the image
 - **Modular Architecture**: Go handles protocols, scheduling, APIs, and management; SpiderMonkey or Camoufox runs WAA, with Camoufox prepared on demand for browser login
 
 ## System Requirements
@@ -114,9 +114,10 @@ The three projects connect to AI Studio, the Gemini web app and Antigravity, and
 - **macOS Desktop App**: macOS 13 or later, universal for Apple silicon and Intel
 - **Linux Desktop App**: Built on Ubuntu 22.04 with GTK 3 and WebKit2GTK 4.1, for systems such as Ubuntu 22.04, Debian 12, or later. The deb installs these and the Camoufox libraries; the AppImage also needs the Camoufox libraries listed on the next line
 - **Linux Release Runtime**: Extract `aistudio2api-<version>-linux-<amd64-or-arm64>.tar.gz`, enter the matching directory, and run `./aistudio2api`. Camoufox needs the Firefox system libraries and Xvfb; on Debian/Ubuntu run `sudo apt-get update && sudo apt-get satisfy -y "libgtk-3-0, libasound2t64 | libasound2, libx11-xcb1, xvfb"`
-- **Source Build**: Go 1.27.4+, Node.js 24.15 with npm 11 recommended (Node.js 22.18+, 24.11+, or 26+ also supported), and CGO enabled. Use UCRT clang from [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) on Windows, Xcode Command Line Tools on macOS, or [Zig](https://ziglang.org/download/) 0.16 on Linux, plus the platform's SpiderMonkey and libwebp static libraries from the Releases of [Mag1cFall/firefox](https://github.com/Mag1cFall/firefox/releases) and [Mag1cFall/libwebp](https://github.com/Mag1cFall/libwebp/releases)
-- **Operating System**: Windows, macOS, Linux
+- **Source Build**: Go 1.27.5+, Node.js 24.15 with npm 11 recommended (Node.js 22.18+, 24.11+, or 26+ also supported), and CGO enabled. Use UCRT clang from [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) on Windows, Xcode Command Line Tools on macOS, [Zig](https://ziglang.org/download/) 0.16 on Linux, or NDK/Termux clang on Android, plus the platform's SpiderMonkey and libwebp static libraries from the Releases of [Mag1cFall/firefox](https://github.com/Mag1cFall/firefox/releases) and [Mag1cFall/libwebp](https://github.com/Mag1cFall/libwebp/releases)
+- **Operating System**: Windows, macOS, Linux, Android (Termux)
 - **Memory**: In-process SpiderMonkey with no resident Workers by default; cold starts and large contexts require extra memory. The native JS heap is not directly limited by Go's `GOMEMLIMIT`, so monitor process RSS. See [runtime memory](docs/memory.md) (Chinese).
+- **Android Release Runtime**: Android 8.0 or later on 64-bit ARM, running in Termux; see [Method 5](#method-5-android-termux)
 - **Network**: Stable internet connection to Google AI Studio
 
 The frontend's supported Node versions follow `web/package.json` `engines.node`; `npm run dev/build/test` use the local Vite+ `vp` runner. Native libraries must match: SpiderMonkey uses `v159.0-aistudio2api.7`, and libwebp remains `v1.6.0-aistudio2api.1`. The optional browser is `159.0-beta.44-stealth.2` from [Mag1cFall/camoufox](https://github.com/Mag1cFall/camoufox/releases), separate from this fork's application releases.
@@ -198,7 +199,7 @@ Run `setup` and other commands with the desktop executable in a terminal, such a
 
 #### 1. Install Dependencies
 
-- Go 1.27.4 or later
+- Go 1.27.5 or later
 - Node.js 24.15 with npm 11 is recommended; Node.js 22.18+, 24.11+ or 26+ is also supported
 - A C/C++ compiler: Xcode Command Line Tools on macOS, [Zig](https://ziglang.org/download/) 0.16 on Linux
 
@@ -294,6 +295,25 @@ Omitting `--target` still builds the bundled-browser variant.
 - `PROXY` and account proxies are reached from inside the container; when the proxy runs on the host, use the host's LAN address and allow LAN connections on the proxy.
 - The container defaults to UTC without a fixed `TZ`. Service logs and daily ledger totals use the server time zone. To change it, add `TZ: <IANA time zone>` under the existing `environment` mapping without replacing the authentication and API-key entries. Unspecified locale and time zone for new accounts follow the exit IP location; CDP imports first use the browser's region. Account time zones can also be set individually.
 - After editing the `.env` next to the Compose file or `docker-compose.yml`, run `docker compose up -d --force-recreate`; `restart` alone does not update container environment variables. Use `docker compose restart` after editing settings in `data/.env` that are not overridden by environment variables. Run `docker compose pull && docker compose up -d` to update the image, and `docker compose up -d --build` in the source directory to build from source.
+
+### Method 5: Android (Termux)
+
+Run these in the home directory of [Termux](https://github.com/termux/termux-app#installation); programs in the phone's shared storage cannot be executed:
+
+Use these commands when this fork's release includes an `android-arm64` asset. Otherwise build from source as described in the development guide, without replacing the program with another repository's release.
+
+```bash
+version=$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/aueron1618/AIStudio2API/releases/latest | sed 's#.*/##')
+curl -L https://github.com/aueron1618/AIStudio2API/releases/download/$version/aistudio2api-$version-android-arm64.tar.gz | tar -xz
+cd aistudio2api-$version-android-arm64
+./aistudio2api
+```
+
+- Open `http://127.0.0.1:2048` in the phone's browser; run `termux-wake-lock` to keep the service running while the screen is locked
+- After you switch to another app, the phone may pause Termux and the page stops responding; allow Termux to run in the background in the phone's battery or app settings
+- Add accounts with "Paste cookies", or copy `auth/<Google email>/` from a computer into `auth/` in the program folder and restart the program; browser sign-in and the Camoufox backend are not available on Android
+
+For building from source, see [Development and contribution](docs/development.md#1-环境首次配置与启动).
 
 ## Quick Start
 
@@ -774,7 +794,7 @@ The table lists program defaults when settings are omitted. `.env.example` expli
 | `ADMIN_AUTH_ENABLED` | `false` | Enable username/password login for the console |
 | `ADMIN_USERNAME` | `admin` | Administrator username |
 | `ADMIN_PASSWORD` | empty | Administrator password, required when login is enabled |
-| `PROXY` | empty | HTTP, HTTPS, or SOCKS5 proxy used by Chrome import, login, and accounts without an override; separate several proxies with commas to form a proxy pool; the system proxy is used when empty |
+| `PROXY` | empty | HTTP, HTTPS, or SOCKS5 proxy used by Chrome import, login, and accounts without an override; separate several proxies with commas to form a proxy pool; when empty, the system proxy is used and changes to it are picked up automatically |
 | `INIT_TIMEOUT` | `2m` | Per-account WAA initialization timeout |
 | `REQUEST_TIMEOUT` | `30m` | Maximum continuous upstream inactivity, including the wait from request start to first data; each upstream data arrival resets it, with no total duration limit while data continues |
 | `WARM_WORKER_LIMIT` | `0` | Resident warm accounts; 0 starts on demand and releases all Workers after 30 idle seconds |
@@ -794,7 +814,7 @@ The table lists program defaults when settings are omitted. `.env.example` expli
 | `MODEL_GROUPS` | empty | Ordered model groups, each item `group:model ID\|model ID`, comma-separated. Group names are public models; try available members in order on the current account before switching accounts, and record the actual response model. Applied on save |
 | `HIDE_MODELS` | empty | Comma-separated model IDs to omit from public catalogs and reject on request. They remain visible in the management catalog, where visibility can be toggled per model; applied on save |
 | `GENERATE_CONTENT_ACCOUNTS` | empty | Comma-separated account IDs that route models Google moved to the task API through `GenerateContent` instead. This differs from AI Studio and may trigger Google's risk controls; applied on save |
-| `BUILD_NATIVE_NONSTREAM` | `true` | Prefer native Build unary calls for automatically routed non-streaming requests; fixed URL routing takes priority |
+| `BUILD_NATIVE_NONSTREAM` | `true` (`false` in `.env.example`) | Prefer native Build unary calls for automatically routed non-streaming requests; fixed URL routing takes priority |
 | `BUILD_CHAT_MODELS` | `true` | Offer `-build` chat models; disabling hides them from public catalogs and rejects their requests with 404, without affecting the regular Build proxy. Applied on save |
 | `BUILD_CHAT_PROTOCOL` | `auto` | Upstream protocol for the `-build` chat models: `auto` follows flag `45831005` in the account's page bootstrap data, `agency` always uses the new `StreamRunAgentTask`, `legacy` always uses the old `CodeAssistantOffline`; applied to the next request after saving |
 | `BUILD_CHAT_ACCOUNTS` | empty | Comma-separated accounts dedicated to `-build` chat models. When the list includes existing pool accounts and Build chat models are enabled, automatic routing reserves them for `-build` models and excludes them from other models, intersecting model/API key account bindings. Explicit accounts, bound files, and operations without a model are unaffected; applied on save |
@@ -806,9 +826,9 @@ The table lists program defaults when settings are omitted. `.env.example` expli
 | `FILE_SHARING_UPLOADS` | `true` | With `FILE_SHARING=true`, also share uploads that do not set `share` |
 | `FILE_SHARING_VIDEOS` | `true` | With `FILE_SHARING=true`, also share the result of video jobs that do not set `share` |
 | `STRIP_THOUGHT_SIGNATURES` | `false` | Remove thought signatures from conversation history before sending upstream |
-| `SEARCH_MODEL_ALIASES` | `true` | Offer `-search` variants of search-capable models; requests using these variants enable Google Search |
+| `SEARCH_MODEL_ALIASES` | `true` | Offer `-search` variants of search-capable models; requests using these variants enable Google Search, and each one counts toward the daily search limit of the account |
 | `DISCOVER_HIDDEN_MODELS` | `false` | When syncing account model catalogs, find models that AI Studio hasn't made public yet and add them to the catalog |
-| `GOOGLE_SEARCH` | `false` | Enable Google Search for OpenAI, Anthropic, Gemini, and Interactions generation requests, including ordinary model IDs and requests with function tools |
+| `GOOGLE_SEARCH` | `false` | Enable Google Search for OpenAI, Anthropic, Gemini, and Interactions generation requests, including ordinary model IDs and requests with function tools; Google limits searches per account per day (commonly 100), and every request counts even when the model does not actually search |
 | `ANTI_TRUNCATION` | `false` | Expose anti-truncation model variants; saving applies to subsequent catalogs and requests. Specialized endpoints resolve aliases only, while text generation uses function transport, independently of auto-continuation |
 | `CONTINUATION_REWRITE` | `true` | Rewrite requests ending with an assistant message as continuation requests on models without native continuation; when off, every model receives them unchanged and an upstream rejection is returned as is |
 | `AUTO_CONTINUATION` | `true` | Playground output continuation. Disabling immediately prevents further rounds, even on explicit upstream continuation or output-limit signals. Already-sent rounds and assistant-prefix rewriting are unaffected |
@@ -825,7 +845,7 @@ The table lists program defaults when settings are omitted. `.env.example` expli
 | `MEDIA_OUTPUT` | `inline` | How Chat Completions and Messages include generated images and audio: `inline` embeds a data URI; `url` saves the file under `runtime/media/`, named by its content, and links to it at `/media/<file>` on this service, a path that does not check the API key; when the directory exceeds 1 GiB, the least recently used files are deleted first |
 | `CAMOUFOX_PATH` | empty | Custom Camoufox executable file or installation directory (empty uses the managed directory); takes precedence over `CAMOUFOX_VERSION`, takes effect after stopping and starting the generation service |
 | `CAMOUFOX_VERSION` | empty | Browser release tag from `Mag1cFall/camoufox` to download into `runtime/camoufox-versions/<version>/` (empty uses the built-in version); takes effect after stopping and starting the generation service |
-| `MEDIA_BASE_URL` | empty | Service address used in media URLs, such as `https://ai.example.com`; empty uses the address of each request and follows `X-Forwarded-Proto` behind a reverse proxy |
+| `MEDIA_BASE_URL` | empty | Service address used in media URLs, such as `https://ai.example.com`; empty uses the address of each request and follows `X-Forwarded-Proto` and `X-Forwarded-Prefix` behind a reverse proxy |
 
 The service loads all account metadata without creating resident workers by default. Saving the four capacity settings applies them to subsequent scheduling immediately. Startup concurrency limits both SpiderMonkey and Camoufox; lowering the peak limit closes extra idle workers, and raising the resident count prewarms more. Low-memory defaults do not overwrite saved user settings.
 
@@ -858,6 +878,28 @@ The console allows passwordless loopback access by default. For remote managemen
 Public APIs use the separate `PROXY_API_KEY`.
 
 Use an HTTPS reverse proxy that preserves `Host` and sets `X-Forwarded-Proto: https`. Console login settings saved from the Settings page take effect immediately (disabling login is only allowed from loopback). With console login disabled, the console accepts only direct access on the local machine, and forwarded requests carrying `X-Forwarded-For`, `X-Real-IP`, or `Forwarded` are rejected; a reverse proxy that adds none of these headers and rewrites `Host` to a local address (the default nginx `proxy_pass` configuration) cannot be told apart from local access, so enable console login for that setup.
+
+The service can also run under a subpath and share a domain with other sites. For example, with nginx serving it at `https://example.com/ais/`, open the console at that address and include the subpath in client Base URLs (`https://example.com/ais/v1`):
+
+```nginx
+location /ais/ {
+    proxy_pass http://127.0.0.1:2048/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-Prefix /ais;
+    proxy_read_timeout 1h;
+    client_max_body_size 0;
+}
+```
+
+- The trailing `/` in `proxy_pass` makes nginx strip the subpath when forwarding
+- `X-Forwarded-Prefix` is the subpath itself. Addresses returned to clients include it, such as Gemini SDK upload URLs, video download URLs, and media URLs
+- `Upgrade` and `Connection` are needed for Live and the in-page sign-in window; `client_max_body_size` lifts the attachment limit (1 MB by default in nginx)
+- Several instances can share one domain, each with its own sign-in and interface settings
 
 HTML previews in the API playground run on a separate origin served at `PREVIEW_LISTEN_ADDR`, and the page opens them at the current host name with that port:
 
@@ -924,7 +966,8 @@ Account actions depend on state. Click the state in an account row to set the ac
 
 Reading the benefit tier and model catalog:
 
-- Refresh all reads the benefit tier and model catalog of every enabled account immediately; it runs on the server and keeps going after the console is closed or reloaded, and reopening the console shows its progress and the queued accounts; the service also reads them every 24 hours, and when a request names a model missing from the catalog and the last read was more than 10 minutes ago, the service reads them first and then handles the request
+- Refresh all reads the benefit tier and model catalog of every enabled account immediately; it runs on the server and keeps going after the console is closed or reloaded, and reopening the console shows its progress and the queued accounts
+- The service also reads them every 24 hours; when a request names a model missing from the catalog, the service reads one account's catalog first and then handles the request
 - An account whose catalog has never been read shows an unknown tier and the reason for the last failed read; an account with an existing catalog keeps working when a read fails, and its row shows "Model sync failed" with the reason
 - When a read reports that AI Studio does not support the current egress region, accounts with an existing catalog show that reason as well
 - When a generation request reports an unsupported egress region, the account enters the “Region not supported” cooldown and the request moves to another account

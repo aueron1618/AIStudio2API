@@ -63,7 +63,7 @@
 - **反指纹检测**: 为每个账户固定 Firefox 指纹与出口，官方 WAA 在 SpiderMonkey 的 Firefox 页面环境或 Camoufox 页面中运行
 - **图形界面启动器**: 通过网页管理账户、服务启停、实时日志、模型、请求、用量统计（用过多把 API key 时可按脱敏 key 拆分）、按模型或账户查看的号池额度和配置。界面提供深色与浅色两种配色，以及简体中文、繁體中文、English、日本語、한국어、Français 与 Deutsch 七种语言
 - **桌面版**: Windows、macOS 与 Linux 桌面应用在窗口中显示管理页面；有系统托盘时关闭窗口后继续运行，Linux 桌面环境没有托盘宿主时关闭窗口即退出
-- **在线更新**: 管理端“版本”页读取 `aueron1618/AIStudio2API` 的发行版本，不会更新回上游。桌面版与 Linux、macOS 命令行版可下载、校验并重启；Linux AppImage 原地替换，deb 通过系统管理员认证安装。新版本 1 分钟内没有启动时，浏览器中的管理页面提示重新打开程序与日志位置。源码开发版重新构建，容器随镜像更新
+- **在线更新**: 管理端“版本”页读取 `aueron1618/AIStudio2API` 的发行版本，不会更新回上游。桌面版与 Linux、macOS、安卓命令行版可下载、校验并重启，优先使用对应版本的二进制差分补丁，没有合适补丁时下载完整发行包；Linux AppImage 原地替换，deb 通过系统管理员认证安装。新版本 1 分钟内没有启动时，浏览器中的管理页面提示重新打开程序与日志位置。源码开发版重新构建，容器随镜像更新
 - **模块化架构**: Go 负责协议、调度、API 与管理端，SpiderMonkey 或 Camoufox 执行 WAA，Camoufox 按需处理浏览器登录
 
 ## 系统要求
@@ -75,9 +75,10 @@
 - **macOS 桌面版**: macOS 13 或更高版本，Apple 芯片与 Intel 通用
 - **Linux 桌面版**: 基于 Ubuntu 22.04 构建，使用 GTK 3 与 WebKit2GTK 4.1，例如 Ubuntu 22.04、Debian 12 或更新版本；deb 安装这些依赖与 Camoufox 运行库，AppImage 另需下一行的 Camoufox 运行库
 - **Linux Release 运行**: 解压 `aistudio2api-<版本>-linux-<amd64或arm64>.tar.gz`，进入同名目录后运行 `./aistudio2api`；选择 Camoufox 时需要 Firefox 系运行库与 Xvfb，Debian/Ubuntu 执行 `sudo apt-get update && sudo apt-get satisfy -y "libgtk-3-0, libasound2t64 | libasound2, libx11-xcb1, xvfb"`
-- **源码运行**: Go 1.27.4+，推荐 Node.js 24.15 与 npm 11（也支持 Node.js 22.18+、24.11+ 或 26+）；启用 CGO，Windows 使用 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) 的 UCRT clang，macOS 使用 Xcode Command Line Tools，Linux 使用 [Zig](https://ziglang.org/download/) 0.16；当前平台的 SpiderMonkey 与 libwebp 静态库分别从 [Mag1cFall/firefox](https://github.com/Mag1cFall/firefox/releases) 与 [Mag1cFall/libwebp](https://github.com/Mag1cFall/libwebp/releases) 的 Releases 下载
-- **操作系统**: Windows、macOS、Linux
+- **源码运行**: Go 1.27.5+，推荐 Node.js 24.15 与 npm 11（也支持 Node.js 22.18+、24.11+ 或 26+）；启用 CGO，Windows 使用 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) 的 UCRT clang，macOS 使用 Xcode Command Line Tools，Linux 使用 [Zig](https://ziglang.org/download/) 0.16，安卓使用 NDK 或 Termux clang；当前平台的 SpiderMonkey 与 libwebp 静态库分别从 [Mag1cFall/firefox](https://github.com/Mag1cFall/firefox/releases) 与 [Mag1cFall/libwebp](https://github.com/Mag1cFall/libwebp/releases) 的 Releases 下载
+- **操作系统**: Windows、macOS、Linux、安卓（Termux）
 - **内存**: 默认进程内 SpiderMonkey、零常驻 Worker；首次请求和大上下文仍需要额外内存。原生 JS 堆不由 Go 的 `GOMEMLIMIT` 直接约束，需观察进程 RSS。配置取舍见 [运行时内存](docs/memory.md)
+- **安卓 Release 运行**: Android 8.0 或更高版本、64 位 ARM，在 Termux 中运行，见 [方式五](#方式五安卓termux)
 - **网络**: 稳定的互联网连接访问 Google AI Studio
 
 前端版本范围以 `web/package.json` 的 `engines.node` 为准，`npm run dev/build/test` 使用本地 Vite+ `vp` runner。原生依赖必须匹配：SpiderMonkey 使用 `v159.0-aistudio2api.7`，libwebp 仍为 `v1.6.0-aistudio2api.1`。可选浏览器为 [Mag1cFall/camoufox](https://github.com/Mag1cFall/camoufox/releases) 的 `159.0-beta.44-stealth.2`，不是应用自身的 fork 发行源。
@@ -159,7 +160,7 @@ sudo apt install ./aistudio2api-<版本>-linux-amd64.deb
 
 #### 1. 安装依赖
 
-- Go 1.27.4 或更高版本
+- Go 1.27.5 或更高版本
 - 推荐 Node.js 24.15 与 npm 11；也支持 Node.js 22.18+、24.11+ 或 26+
 - C/C++ 编译器：macOS 为 Xcode Command Line Tools，Linux 为 [Zig](https://ziglang.org/download/) 0.16
 
@@ -255,6 +256,25 @@ docker build --target slim -t aistudio2api:slim .
 - `PROXY` 与账户代理从容器内访问，代理运行在宿主机时填写宿主机的局域网地址，并允许代理接受局域网连接
 - 容器默认使用 UTC，不固定 `TZ`。服务日志与按日账本统计使用服务器时区；需要其他时区时，在已有 `environment` 下追加 `TZ: <IANA 时区>`，不要替换管理认证与 API 密钥条目。新账户未指定的语言与时区按出口 IP 的地理位置填写，CDP 导入优先沿用浏览器地区，也可在账户页单独设置
 - 修改 Compose 同目录的 `.env` 或 `docker-compose.yml` 后执行 `docker compose up -d --force-recreate`，仅 `restart` 不会更新容器环境变量；修改 `data/.env` 中未被环境变量覆盖的配置后可执行 `docker compose restart`。更新镜像执行 `docker compose pull && docker compose up -d`；在源码目录中执行 `docker compose up -d --build` 从源码构建
+
+### 方式五：安卓（Termux）
+
+在 [Termux](https://github.com/termux/termux-app#installation) 的主目录中执行，手机共享存储中的程序不能运行：
+
+本 fork 的 Release 含 `android-arm64` 资产时使用以下命令；没有该资产时按开发文档从源码构建，不从其他仓库替换程序。
+
+```bash
+version=$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/aueron1618/AIStudio2API/releases/latest | sed 's#.*/##')
+curl -L https://github.com/aueron1618/AIStudio2API/releases/download/$version/aistudio2api-$version-android-arm64.tar.gz | tar -xz
+cd aistudio2api-$version-android-arm64
+./aistudio2api
+```
+
+- 在手机浏览器中打开 `http://127.0.0.1:2048`；执行 `termux-wake-lock` 后服务在锁屏时继续运行
+- 切到其他应用后手机系统可能暂停 Termux，页面没有回应；在手机的电池或应用设置中允许 Termux 在后台运行
+- 添加账户用“粘贴 Cookie”，或把电脑上的 `auth/<Google 邮箱>/` 复制到程序目录的 `auth/` 后重新启动程序；浏览器登录与 Camoufox 后端没有安卓版
+
+从源码构建的步骤见 [开发与贡献](docs/development.md#1-环境首次配置与启动)。
 
 ## 快速开始
 
@@ -735,7 +755,7 @@ cp .env.example .env
 | `ADMIN_AUTH_ENABLED` | `false` | 管理控制台账号密码登录开关 |
 | `ADMIN_USERNAME` | `admin` | 管理员账号 |
 | `ADMIN_PASSWORD` | 空 | 管理员密码，开启登录时必填 |
-| `PROXY` | 空 | Chrome 导入、登录和账户默认使用的 HTTP、HTTPS 或 SOCKS5 代理，多个代理用逗号分隔组成代理池；留空时使用系统代理 |
+| `PROXY` | 空 | Chrome 导入、登录和账户默认使用的 HTTP、HTTPS 或 SOCKS5 代理，多个代理用逗号分隔组成代理池；留空时使用系统代理，系统代理更换后自动换用 |
 | `INIT_TIMEOUT` | `2m` | 单账户 WAA 初始化超时 |
 | `REQUEST_TIMEOUT` | `30m` | 上游连续没有数据的最长时间，从请求开始到首个数据同样计入；每次上游数据到达重新计时，持续输出时不限制总时长 |
 | `WARM_WORKER_LIMIT` | `0` | 常驻预热账户数；0 为按需启动，空闲 30 秒后回收全部 Worker |
@@ -755,7 +775,7 @@ cp .env.example .env
 | `MODEL_GROUPS` | 空 | 有序模型组，每项写成 `组名:模型 ID\|模型 ID`，逗号分隔多组；组名作为公开模型，当前账户依序尝试可用模型，组内用尽再换号，响应记录实际模型；保存后立即生效 |
 | `HIDE_MODELS` | 空 | 不对外提供的模型 ID，逗号分隔；从公开目录隐藏并拒绝调用，管理端仍可见，也可在“模型目录”中逐个切换，保存后立即生效 |
 | `GENERATE_CONTENT_ACCOUNTS` | 空 | 被 Google 迁到任务接口的模型在这些账户上改用 `GenerateContent`，账户 ID 逗号分隔；请求方式与官网不同，可能触发 Google 风控；保存后立即生效 |
-| `BUILD_NATIVE_NONSTREAM` | `true` | 自动路由的非流式请求优先使用 Build 原生调用；URL 固定通道优先 |
+| `BUILD_NATIVE_NONSTREAM` | `true`（`.env.example` 为 `false`） | 自动路由的非流式请求优先使用 Build 原生调用；URL 固定通道优先 |
 | `BUILD_CHAT_MODELS` | `true` | 提供 `-build` 对话模型；关闭后公开目录不列出、请求返回 404，不影响普通 Build 代理；保存后立即生效 |
 | `BUILD_CHAT_PROTOCOL` | `auto` | `-build` 对话模型使用的上游协议：`auto` 按账户页面启动数据标志 `45831005` 自适应选择，`agency` 固定走新版 `StreamRunAgentTask`，`legacy` 固定走旧版 `CodeAssistantOffline`；保存后下一次请求生效 |
 | `BUILD_CHAT_ACCOUNTS` | 空 | 专用于 `-build` 对话模型的账户，账户 ID 逗号分隔；配置包含号池现有账户且 Build 对话模型开启时，自动选号将这些账户留给 `-build` 模型，其余模型排除它们，并与模型/API key 账户绑定取交集；指定账户、绑定文件和无模型操作不受此限制；保存后立即生效 |
@@ -767,9 +787,9 @@ cp .env.example .env
 | `FILE_SHARING_UPLOADS` | `true` | `FILE_SHARING=true` 时没有指定 `share` 的上传也分享 |
 | `FILE_SHARING_VIDEOS` | `true` | `FILE_SHARING=true` 时没有指定 `share` 的视频任务也分享结果视频 |
 | `STRIP_THOUGHT_SIGNATURES` | `false` | 发往上游前去掉对话历史中的思考签名 |
-| `SEARCH_MODEL_ALIASES` | `true` | 提供支持搜索的模型的 `-search` 型号，使用该型号时启用 Google 搜索 |
+| `SEARCH_MODEL_ALIASES` | `true` | 提供支持搜索的模型的 `-search` 型号，使用该型号时启用 Google 搜索，每个请求计入账户的每日搜索次数 |
 | `DISCOVER_HIDDEN_MODELS` | `false` | 同步账户模型目录时找出 AI Studio 官网尚未公开的模型并加入目录 |
-| `GOOGLE_SEARCH` | `false` | 为 OpenAI、Anthropic、Gemini 与 Interactions 的生成请求启用 Google 搜索，包含普通型号与携带函数工具的请求 |
+| `GOOGLE_SEARCH` | `false` | 为 OpenAI、Anthropic、Gemini 与 Interactions 的生成请求启用 Google 搜索，包含普通型号与携带函数工具的请求；Google 按账户限制每天的搜索次数（常见为 100 次），启用后每个请求都算一次，模型没有实际搜索也算 |
 | `ANTI_TRUNCATION` | `false` | 公开抗截断模型变体开关，保存立即影响后续目录与请求；专用接口仅解析别名，文本生成启用函数包装，独立于自动续写 |
 | `CONTINUATION_REWRITE` | `true` | 以 assistant 消息结尾的请求在不支持原生续写的模型上改写为续写请求；关闭时所有模型原样发送，上游拒绝时返回其错误 |
 | `AUTO_CONTINUATION` | `true` | Playground 分轮自动续写；关闭后不再发送下一轮，即使上游明确要求续写或达到输出上限。管理页保存立即生效，不中断已发出的轮次，与输入前缀改写无关 |
@@ -786,7 +806,7 @@ cp .env.example .env
 | `MEDIA_OUTPUT` | `inline` | Chat Completions 与 Messages 正文中生成图片与音频的引用方式：`inline` 以 data URI 内联；`url` 按内容命名保存到 `runtime/media/`，以本服务的 `/media/<文件名>` URL 引用，该路径不校验 API key；目录总量超过 1 GiB 时从最久未使用的文件开始删除 |
 | `CAMOUFOX_PATH` | 空 | 自定义 Camoufox 可执行文件本体或安装目录（留空使用托管下载目录）；与 `CAMOUFOX_VERSION` 同时填写时以路径为准，停止再启动生成服务后生效 |
 | `CAMOUFOX_VERSION` | 空 | 指定自动下载的 `Mag1cFall/camoufox` 浏览器 Release 标签（下载到 `runtime/camoufox-versions/<版本>/`，留空使用内置版本）；停止再启动生成服务后生效 |
-| `MEDIA_BASE_URL` | 空 | 媒体 URL 使用的服务地址，例如 `https://ai.example.com`；留空时使用每个请求访问的地址，经反向代理时跟随 `X-Forwarded-Proto` |
+| `MEDIA_BASE_URL` | 空 | 媒体 URL 使用的服务地址，例如 `https://ai.example.com`；留空时使用每个请求访问的地址，经反向代理时跟随 `X-Forwarded-Proto` 与 `X-Forwarded-Prefix` |
 
 服务启动时载入全部账户元数据，但默认不创建常驻 Worker。四项容量设置保存后立即作用于后续调度；启动并发限制对 SpiderMonkey 和 Camoufox 都生效，峰值上限调低时关闭多出的空闲 Worker，常驻数调高时补足预热。低内存默认值不强制覆盖用户已保存的配置。
 
@@ -819,6 +839,28 @@ cp .env.example .env
 公开 API 使用独立的 `PROXY_API_KEY`。
 
 反向代理使用 HTTPS，并保留原始 `Host`、设置 `X-Forwarded-Proto: https`。管理页“服务配置”可调整登录开关及凭据，保存后立即生效（关闭登录仅限本机访问操作）。管理登录关闭时管理页面只接受本机直接访问，带 `X-Forwarded-For`、`X-Real-IP` 或 `Forwarded` 头的转发请求会被拒绝；不加这些头并把 `Host` 改写为本机地址的反向代理（nginx `proxy_pass` 的默认配置）与本机访问无法区分，这样部署时开启管理登录。
+
+也可以放在子目录下，与其他站点共用一个域名。例如用 nginx 放到 `https://example.com/ais/`，管理页面从该地址打开，客户端的 Base URL 也带上子目录（`https://example.com/ais/v1`）：
+
+```nginx
+location /ais/ {
+    proxy_pass http://127.0.0.1:2048/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-Prefix /ais;
+    proxy_read_timeout 1h;
+    client_max_body_size 0;
+}
+```
+
+- `proxy_pass` 末尾的 `/` 让 nginx 转发时去掉子目录
+- `X-Forwarded-Prefix` 写子目录本身。返回给客户端的地址据此带上子目录，包括 Gemini SDK 上传文件的地址、视频下载地址与媒体 URL
+- `Upgrade` 与 `Connection` 用于 Live 与页内登录窗口，`client_max_body_size` 放开附件大小（nginx 默认 1 MB）
+- 同一域名可以放多个实例，登录与界面设置各自独立
 
 API 试用页的 HTML 预览运行在 `PREVIEW_LISTEN_ADDR` 提供的独立来源，页面以当前访问的主机名加该端口打开预览：
 
@@ -885,7 +927,8 @@ API 试用页的 HTML 预览运行在 `PREVIEW_LISTEN_ADDR` 提供的独立来�
 
 权益与模型目录的读取：
 
-- “刷新全部”立即读取全部启用账户的权益与模型目录，在服务端运行，关闭或刷新管理页后继续，重新打开时显示进度与排队的账户；后台每 24 小时也会读取一次；请求的模型不在目录中且距上次读取超过 10 分钟时，服务先读取一次再处理该请求
+- “刷新全部”立即读取全部启用账户的权益与模型目录，在服务端运行，关闭或刷新管理页后继续，重新打开时显示进度与排队的账户
+- 后台每 24 小时也会读取一次；请求的模型不在目录中时，服务先读取一个账户的目录再处理该请求
 - 从未读取成功的账户权益显示为未知，并显示最近一次失败原因；已有目录的账户读取失败时照常使用，账户行显示“目录同步失败”与原因
 - 读取报告 AI Studio 不支持当前出口地区时，已有目录的账户同样显示该原因
 - 生成请求报告出口地区不受支持时，该账户进入“地区不支持”冷却，请求换到其他账户

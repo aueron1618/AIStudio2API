@@ -263,15 +263,15 @@ func (admin *modelLogAdmin) RecordAccessLog(entry AccessLog) {
 func TestObservedCallsAtRequestFinish(t *testing.T) {
 	metadata := &accessLogMetadata{account: "final", model: "answer", channel: "build", failureStatus: http.StatusTooManyRequests}
 	begin := metadata.upstreamCallObserver()
-	first := begin("first", "initial", "build", &aistudio.UpstreamGenerationParameters{MaxOutputTokens: new(int64(1024)), Temperature: new(0.9)})
+	first := begin("first", "initial", "build", true, &aistudio.UpstreamGenerationParameters{MaxOutputTokens: new(int64(1024)), Temperature: new(0.9)})
 	first("failed", false)
 	first("completed", false)
-	late := begin("final", "answer", "build", &aistudio.UpstreamGenerationParameters{MaxOutputTokens: new(int64(2048))})
-	begin("final", "answer", "playground", nil)
+	late := begin("final", "answer", "build", false, &aistudio.UpstreamGenerationParameters{MaxOutputTokens: new(int64(2048))})
+	begin("final", "answer", "playground", false, nil)
 	entry := metadata.finished(http.StatusOK, false)
 	late("completed", false)
 	want := []UpstreamCall{
-		{Account: "first", Model: "initial", Channel: "build", State: "failed"},
+		{Account: "first", Model: "initial", Channel: "build", State: "failed", Search: true},
 		{Account: "final", Model: "answer", Channel: "build", State: "failed", RateLimited: true},
 		{Account: "final", Model: "answer", Channel: "playground", State: "cancelled"},
 	}
@@ -282,7 +282,7 @@ func TestObservedCallsAtRequestFinish(t *testing.T) {
 		*parameters.Upstream.MaxOutputTokens != 2048 || parameters.Upstream.Temperature != nil {
 		t.Fatalf("upstream parameters must match the latest generation call without merging earlier fields: %+v", parameters)
 	}
-	begin("final", "answer", "build", nil)
+	begin("final", "answer", "build", false, nil)
 	if calls := metadata.finished(http.StatusOK, false).UpstreamCalls; calls[1].State != "completed" || calls[3].State != "cancelled" {
 		t.Fatalf("same-target hedge inherited an already observed result: %+v", calls)
 	}
@@ -673,5 +673,58 @@ func TestDynamicAPIKeyHotReload(t *testing.T) {
 	}
 	if code := send(map[string]string{"Origin": "https://evil.example"}); code != http.StatusUnauthorized {
 		t.Fatalf("cleared key cross-origin: code=%d want 401", code)
+	}
+}
+
+// TestSameOriginRequests 验证管理接口只放行同源页面与非浏览器请求，反向代理改写 Host 时以浏览器写明的来源为准
+func TestSameOriginRequests(t *testing.T) {
+	handler := sameOriginMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	for _, item := range []struct {
+		name, host, origin, site string
+		want                     int
+	}{
+		{"直接访问", "127.0.0.1:2048", "http://127.0.0.1:2048", "same-origin", http.StatusNoContent},
+		{"没有来源头", "127.0.0.1:2048", "", "", http.StatusNoContent},
+		{"代理改写 Host", "127.0.0.1:2048", "https://example.com", "same-origin", http.StatusNoContent},
+		{"代理保留 Host", "example.com", "https://example.com", "", http.StatusNoContent},
+		{"其他站点", "example.com", "https://attacker.example", "cross-site", http.StatusForbidden},
+		{"同一主域名的其他站点", "a.example.com", "https://b.example.com", "same-site", http.StatusForbidden},
+		{"旧浏览器中的其他站点", "example.com", "https://attacker.example", "", http.StatusForbidden},
+	} {
+		request := httptest.NewRequest(http.MethodPost, "http://"+item.host+"/api/config", nil)
+		if item.origin != "" {
+			request.Header.Set("Origin", item.origin)
+		}
+		if item.site != "" {
+			request.Header.Set("Sec-Fetch-Site", item.site)
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != item.want {
+			t.Errorf("%s 返回 %d，应为 %d", item.name, recorder.Code, item.want)
+		}
+	}
+}
+
+// TestRequestOrigin 验证返回给客户端的绝对地址带上反向代理声明的协议与子目录
+func TestRequestOrigin(t *testing.T) {
+	for _, item := range [][3]string{
+		{"", "", "http://example.com"},
+		{"https", "", "https://example.com"},
+		{"https", "/ais", "https://example.com/ais"},
+		{"https", "/ais/", "https://example.com/ais"},
+		{"https", "/", "https://example.com"},
+		{"https", "/outer, /inner", "https://example.com/outer"},
+	} {
+		request := httptest.NewRequest(http.MethodGet, "http://example.com/v1beta/files", nil)
+		if item[0] != "" {
+			request.Header.Set("X-Forwarded-Proto", item[0])
+		}
+		if item[1] != "" {
+			request.Header.Set("X-Forwarded-Prefix", item[1])
+		}
+		if got := requestOrigin(request); got != item[2] {
+			t.Errorf("X-Forwarded-Proto %q、X-Forwarded-Prefix %q 得到 %s，应为 %s", item[0], item[1], got, item[2])
+		}
 	}
 }

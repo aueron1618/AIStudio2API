@@ -85,6 +85,69 @@ func TestRuntimeCanceledInitialization(t *testing.T) {
 	}
 }
 
+func TestRuntimeCanceledInitializationJoinsSharedShard(t *testing.T) {
+	useSingleShard(t)
+	sibling := testRealmHost(t, `Promise.resolve(true)`)
+	defer sibling.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started := make(chan struct{})
+	finished := make(chan error, 1)
+	go func() {
+		vm, err := NewRuntime(ctx, Options{
+			Challenge:   Challenge{Program: "test", GlobalName: "fixture"},
+			Interpreter: `new Image().src = '/initializing'; for (;;) {}`,
+			Profile:     Profile{Locale: "en-US", TimeZone: "UTC", PageURL: "https://aistudio.google.com/"},
+			LoadImage:   func(string) bool { close(started); return true },
+		})
+		if vm != nil {
+			vm.Close()
+			err = errors.Join(err, errors.New("canceled initialization returned a runtime"))
+		}
+		finished <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initializer did not enter its busy script")
+	}
+	shard := sibling.loop.shard
+	shard.mu.Lock()
+	var initializing *eventLoop
+	for loop := range shard.vms {
+		if loop != sibling.loop {
+			initializing = loop
+		}
+	}
+	shard.mu.Unlock()
+	if initializing == nil {
+		t.Fatal("initializer did not share the sibling shard")
+	}
+	cancel()
+	select {
+	case err := <-finished:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled init = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled initializer did not return")
+	}
+	select {
+	case <-initializing.exited:
+	default:
+		t.Fatal("canceled initialization left its JS thread running")
+	}
+	shard.mu.Lock()
+	_, retained := shard.vms[initializing]
+	shard.mu.Unlock()
+	if retained {
+		t.Fatal("canceled initialization retained its shard registration")
+	}
+	if got := realmResult(t, sibling); got != "true" {
+		t.Fatalf("sibling runtime stopped after canceled initialization: %s", got)
+	}
+}
+
 func TestRuntimeReadyCallbackDoesNotHideCanceledInitialization(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -188,8 +251,13 @@ func TestRuntimeCanceledProofStopsBusyScript(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("RunProof did not enter the snapshot script")
 	}
-	if err := <-finished; !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("canceled proof = %v", err)
+	select {
+	case err := <-finished:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("canceled proof = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled proof did not stop the busy JS script")
 	}
 	select {
 	case <-vm.loop.exited:
@@ -206,6 +274,107 @@ func TestRuntimeCanceledProofStopsBusyScript(t *testing.T) {
 	case <-stale:
 		t.Fatal("canceled VM's microtask ran in the sibling VM's checkpoint")
 	default:
+	}
+}
+
+func TestRuntimeCanceledProofJoinsCleanup(t *testing.T) {
+	started := make(chan struct{})
+	vm, err := NewRuntime(t.Context(), Options{
+		Challenge:   Challenge{Program: "test", GlobalName: "fixture"},
+		Interpreter: `var fixture = {a(program, ready) { ready(() => { new Image().src = '/snapshot'; for (;;) {} }, () => {}); }};`,
+		Profile:     Profile{Locale: "en-US", TimeZone: "UTC", PageURL: "https://aistudio.google.com/"},
+		LoadImage:   func(string) bool { close(started); return true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vm.Close()
+	cleanupStarted := make(chan struct{})
+	release := make(chan struct{})
+	finishCleanup := sync.OnceFunc(func() { close(release) })
+	defer finishCleanup()
+	installed := make(chan struct{})
+	vm.loop.postHost(func() {
+		cleanup := vm.loop.cleanup
+		vm.loop.cleanup = func() {
+			close(cleanupStarted)
+			<-release
+			cleanup()
+		}
+		close(installed)
+	})
+	<-installed
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() { _, err := vm.RunProof(ctx, "digest", "hello"); finished <- err }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("proof did not enter its busy script")
+	}
+	cancel()
+	select {
+	case <-cleanupStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancellation did not interrupt JS and start cleanup")
+	}
+	select {
+	case err := <-finished:
+		t.Fatalf("cancellation returned before cleanup completed: %v", err)
+	case <-time.After(1100 * time.Millisecond):
+	}
+	finishCleanup()
+	select {
+	case err := <-finished:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled proof = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled proof did not join completed cleanup")
+	}
+	select {
+	case <-vm.loop.exited:
+	default:
+		t.Fatal("canceled proof returned before the JS thread exited")
+	}
+}
+
+func TestRuntimeCancellationDoesNotInterruptBusySibling(t *testing.T) {
+	useSingleShard(t)
+	vm := testRealmHost(t, "true")
+	defer vm.Close()
+	sibling := testRealmHost(t, "true")
+	defer sibling.Close()
+	if vm.loop.shard != sibling.loop.shard {
+		t.Fatal("runtimes did not share a shard")
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	sibling.loop.post(func() { close(started); <-release })
+	<-started
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	finished := make(chan error, 1)
+	go func() { _, err := vm.RunProof(ctx, "digest", "hello"); finished <- err }()
+	select {
+	case err := <-finished:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled proof = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancellation waited indefinitely on a sibling VM")
+	}
+	unblock()
+	select {
+	case <-vm.loop.exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("closed VM was not cleaned up after the sibling finished")
+	}
+	if got := realmResult(t, sibling); got != "true" {
+		t.Fatalf("cancellation interrupted the sibling VM: %s", got)
 	}
 }
 

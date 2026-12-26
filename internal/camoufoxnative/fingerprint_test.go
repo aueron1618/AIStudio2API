@@ -93,7 +93,7 @@ func TestPersistedWindowGeometryStaysWithinWorkArea(t *testing.T) {
 
 func TestHardwareDistributionsKeepCoherentWindowsGeometry(t *testing.T) {
 	for range 100 {
-		config, err := buildCamoufoxConfig(camoufoxFirefoxMajor, "en-US", "UTC")
+		config, _, err := buildCamoufoxConfigAndProfile(camoufoxFirefoxMajor, "en-US", "UTC")
 		if err != nil {
 			t.Fatal(err)
 		}

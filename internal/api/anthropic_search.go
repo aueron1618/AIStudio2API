@@ -41,8 +41,8 @@ func anthropicSearchCipher(apiKey string) cipher.AEAD {
 }
 
 // anthropicSearchBlocks 将上游搜索调用步骤与 grounding 投影为服务端工具块
-// 返回按首次出现顺序去重的查询列表，以及各查询对应的 server_tool_use 与 web_search_tool_result 块组
-func anthropicSearchBlocks(events []aistudio.Event, aead cipher.AEAD) ([]string, map[string][]anthropicContentBlock) {
+// 返回按首次出现顺序去重的查询列表，以及各查询对应的 server_tool_use（名字为 toolName）与 web_search_tool_result 块组
+func anthropicSearchBlocks(events []aistudio.Event, aead cipher.AEAD, toolName string) ([]string, map[string][]anthropicContentBlock) {
 	queries := make([]string, 0)
 	sources := make([]aistudio.GroundingChunk, 0)
 	seenQueries := make(map[string]bool)
@@ -88,7 +88,7 @@ func anthropicSearchBlocks(events []aistudio.Event, aead cipher.AEAD) ([]string,
 		id := newID("srvtoolu")
 		input, _ := json.Marshal(map[string]string{"query": query})
 		blocks[query] = []anthropicContentBlock{
-			{Type: "server_tool_use", ID: id, Name: "web_search", Input: input},
+			{Type: "server_tool_use", ID: id, Name: toolName, Input: input},
 			{Type: "web_search_tool_result", ToolUseID: id, Content: content},
 		}
 	}
@@ -104,8 +104,12 @@ type anthropicSearchHead struct {
 	ToolUseID string `json:"tool_use_id"`
 }
 
-// decodeAnthropicSearchHistory 将搜索历史改写为文本块，查询与其结果合并到同一块
+// decodeAnthropicSearchHistory 将搜索历史改写为文本块，查询与其结果合并到同一块；server_tool_use 中客户端自己声明的名字换回规定的名字
 func (s *server) decodeAnthropicSearchHistory(request *anthropicRequest) error {
+	standard := map[string]string{}
+	for name, declared := range anthropicServerToolNames(request.Tools) {
+		standard[declared] = name
+	}
 	for index := range request.Messages {
 		message := &request.Messages[index]
 		trimmed := bytes.TrimSpace(message.Content)
@@ -132,6 +136,10 @@ func (s *server) decodeAnthropicSearchHistory(request *anthropicRequest) error {
 			}
 			switch block.Type {
 			case "server_tool_use":
+				if name := standard[block.Name]; name != "" {
+					block.Name = name
+					raw, _ = json.Marshal(block)
+				}
 				var input struct {
 					Query string `json:"query"`
 				}

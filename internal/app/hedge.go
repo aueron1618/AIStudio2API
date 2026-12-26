@@ -158,9 +158,7 @@ func (service *trackedService) hedgeSelections(primary aistudio.AccountSelection
 	same := primary
 	same.AllowedAccountIDs = nil
 	if fixed {
-		if same.ResourceID == "" {
-			same.AccountID = accountID
-		}
+		same.AccountID = accountID
 		return []hedgeSelection{{selection: same, allowBusy: true}}
 	}
 	same.AllowedAccountIDs = []string{accountID}
@@ -266,6 +264,9 @@ func (service *trackedService) awaitFirstEvent(
 				waited := time.Since(primary.startedAt)
 				if primaryDone != nil {
 					service.requests.firstEvents.observe(modelID, string(primary.lease.Channel()), time.Now(), waited)
+					if media, stalled := primary.unansweredMedia(time.Now()); media != nil && (hedge.lease.Account().ID == primary.lease.Account().ID || stalled >= service.mediaStallWait(modelID, primary.lease.Channel())) {
+						go service.expireMedia(requestCtx, request.ID, primary, media.files, stalled)
+					}
 					service.supersede(requestCtx, request.ID, primary, "备用请求先返回首事件")
 				}
 				service.requests.logRequestProgress(request.ID, hedge.accountLabel, "INFO", "备用请求胜出", "primary_waited", waited, "model", modelID)

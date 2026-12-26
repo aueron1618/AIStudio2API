@@ -17,8 +17,8 @@ func TestUpstreamGenerationParameters(t *testing.T) {
 	}
 	check := func(t *testing.T, rpc RPCRequest, want string) {
 		t.Helper()
-		ctx := ContextWithUpstreamCallObserver(t.Context(), func(account, model, channel string, parameters *UpstreamGenerationParameters) func(string, bool) {
-			if account != "fixture" || model != "selected-model" || channel != "test" {
+		ctx := ContextWithUpstreamCallObserver(t.Context(), func(account, model, channel string, search bool, parameters *UpstreamGenerationParameters) func(string, bool) {
+			if account != "fixture" || model != "selected-model" || channel != "test" || !search {
 				t.Fatalf("observed upstream target = %q/%q/%q", account, model, channel)
 			}
 			got, err := json.Marshal(parameters)
@@ -27,7 +27,8 @@ func TestUpstreamGenerationParameters(t *testing.T) {
 			}
 			return func(string, bool) {}
 		})
-		if beginUpstreamCall(ctx, "fixture", "selected-model", "test", rpc) == nil {
+		lease := &AccountLease{account: &Account{Config: AccountConfig{Label: "fixture"}}, channel: Channel("test"), googleSearch: true}
+		if beginUpstreamCall(ctx, lease, "selected-model", rpc) == nil {
 			t.Fatal("upstream call was not observed")
 		}
 	}

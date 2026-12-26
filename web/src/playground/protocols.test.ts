@@ -7,7 +7,8 @@ import {
   loadAttachmentBlob,
   attachmentURL,
   copyAttachmentBlob,
-  useAttachmentPreview,
+  viewer,
+  viewAttachment,
 } from './attachment'
 import { driveFileExists } from './drive'
 import { createOpenAIVideo, waitOpenAIVideo } from './media/api'
@@ -32,6 +33,8 @@ vi.mock('@/i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 
 vi.mock('@/console', () => ({
   useConsole: () => ({
+    closeNotice: vi.fn(),
+    showNotice: vi.fn(),
     models: {
       value: [
         { id: 'build-only', name: 'Build', methods: ['generateContent'], channels: ['build'] },
@@ -763,13 +766,11 @@ describe('merged media previews', () => {
     expect(attachmentURL({ inlineData: clone })).toBe('blob:fixture-copy')
     expect(createURL).toHaveBeenCalledTimes(2)
     expect(apiPart(part)).toEqual({ fileData: part.fileData })
-    const { preview, show } = useAttachmentPreview()
-    await show(part)
-    expect(preview.src).toBe('blob:fixture-original')
-    preview.open = false
+    await viewAttachment([{ part, name: 'fixture.mp4' }], part)
+    expect(viewer.open).toBe(true)
+    expect(attachmentURL(viewer.items[viewer.index]!.part)).toBe('blob:fixture-original')
+    viewer.open = false
     await nextTick()
-    expect(preview.src).toBe('')
-    expect(preview.part).toBeUndefined()
     expect(revokeURL).not.toHaveBeenCalled()
   })
 

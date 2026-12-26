@@ -35,7 +35,7 @@ const descriptionParts = computed(
     <div
       class="flex min-w-0 flex-col gap-3 has-[[role=switch]]:flex-row has-[[role=switch]]:items-center has-[[role=switch]]:justify-between @xl:xl:flex-row @xl:xl:items-start @xl:xl:justify-between @xl:xl:gap-10 @xl:xl:has-[[role=switch]]:items-start"
     >
-      <div class="min-w-0 flex-1 @xl:xl:max-w-md @xl:xl:pt-2">
+      <div class="min-w-0 flex-1 @xl:xl:max-w-md @xl:xl:min-w-40 @xl:xl:pt-2">
         <div class="flex flex-wrap items-center gap-2">
           <span
             v-if="groupId"

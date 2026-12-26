@@ -1,5 +1,6 @@
 import { ParseError } from 'eventsource-parser'
 import { EventSourceParserStream } from 'eventsource-parser/stream'
+import { serviceFetch } from '@/base'
 import type { Model } from '@/types'
 import { base64Bytes } from './bytes'
 import { isAgent } from './catalog'
@@ -1372,7 +1373,7 @@ export async function generate(options: GenerateOptions): Promise<void> {
     options.agent,
     options.previous,
   )
-  const response = await fetch(call.path, {
+  const response = await serviceFetch(call.path, {
     method: 'POST',
     headers: call.headers,
     body: call.body instanceof FormData ? call.body : JSON.stringify(call.body),
@@ -1387,6 +1388,14 @@ export async function generate(options: GenerateOptions): Promise<void> {
     options.onUpdate(call.decoder.event({ ...value, type: value.type ?? '' }))
     return
   }
+  for await (const value of eventValues(response)) {
+    options.onUpdate(call.decoder.event(value))
+    if (call.decoder.done(value)) return
+  }
+}
+
+// eventValues 依次给出 SSE 响应中的 JSON 事件，遇到错误事件时抛出上游说明
+export async function* eventValues(response: Response): AsyncGenerator<Record<string, unknown>> {
   // bare 是流中不带 data: 前缀的整行 JSON，Gemini 流内错误以这种形式写出
   let bare: string | undefined
   const events = response.body!.pipeThrough(new TextDecoderStream()).pipeThrough(
@@ -1406,8 +1415,7 @@ export async function generate(options: GenerateOptions): Promise<void> {
     const value = record(JSON.parse(data))
     const error = errorOf(value)
     if (error !== undefined) throw new Error(error)
-    options.onUpdate(call.decoder.event(value))
-    if (call.decoder.done(value)) return
+    yield value
   }
   const error = bare === undefined ? undefined : errorOf(record(JSON.parse(bare)))
   if (error !== undefined) throw new Error(error)

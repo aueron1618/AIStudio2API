@@ -1,0 +1,47 @@
+name: Go Setup
+description: 安装 Go 与静态库，按操作系统和目标复用模块、编译及 Zig 缓存，PR 只恢复缓存
+inputs:
+  cache:
+    description: 缓存名；空为不用缓存
+    default: ""
+  target:
+    description: 静态库目标，逗号分隔多个；单个时设置 cgo 环境变量
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v7
+      id: go
+      with:
+        go-version-file: go.mod
+        cache: false
+    - id: paths
+      shell: bash
+      run: |
+        echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+        echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v6
+      if: github.event_name != 'pull_request' && inputs.cache != ''
+      with:
+        path: |
+          ${{ steps.paths.outputs.modules }}
+          ${{ steps.paths.outputs.build }}
+          ~/.cache/zig
+        key: go-${{ runner.os }}-${{ inputs.target }}-${{ inputs.cache }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+        restore-keys: |
+          go-${{ runner.os }}-${{ inputs.target }}-${{ inputs.cache }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+          go-${{ runner.os }}-${{ inputs.target }}-${{ inputs.cache }}-${{ steps.go.outputs.go-version }}-
+    - uses: actions/cache/restore@v6
+      if: github.event_name == 'pull_request' && inputs.cache != ''
+      with:
+        path: |
+          ${{ steps.paths.outputs.modules }}
+          ${{ steps.paths.outputs.build }}
+          ~/.cache/zig
+        key: go-${{ runner.os }}-${{ inputs.target }}-${{ inputs.cache }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+        restore-keys: |
+          go-${{ runner.os }}-${{ inputs.target }}-${{ inputs.cache }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+          go-${{ runner.os }}-${{ inputs.target }}-${{ inputs.cache }}-${{ steps.go.outputs.go-version }}-
+    - uses: ./.github/actions/static-libraries
+      with:
+        target: ${{ inputs.target }}

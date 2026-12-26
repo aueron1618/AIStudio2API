@@ -9,10 +9,11 @@ import {
 } from 'reka-ui'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { useConsole } from '@/console'
+import { serviceURL } from '@/base'
 import { useI18n } from '@/i18n'
 import UiDialog from '@/playground/ui/UiDialog.vue'
 import UiIcon from '@/playground/ui/UiIcon.vue'
-import AddImageButton from './AddImageButton.vue'
+import AddMediaButton from './AddMediaButton.vue'
 import FrameButton from './FrameButton.vue'
 import ApiKeyButton from '../ApiKeyButton.vue'
 import CodeDialog from '../CodeDialog.vue'
@@ -148,7 +149,7 @@ async function useSuggestion(item: Suggestion): Promise<void> {
 
 function code(language: MediaCodeLanguage): string {
   return videoCode(language, {
-    baseURL: window.location.origin,
+    baseURL: serviceURL,
     prompt: state.draft,
     settings: state.settings,
     start: state.start,
@@ -376,7 +377,9 @@ watch(
           </div>
         </template>
         <template #left>
-          <AddImageButton
+          <AddMediaButton
+            :image="true"
+            :audio="false"
             icon="addCircle"
             :multiple="referenceInputs"
             :label="
@@ -387,7 +390,7 @@ watch(
                   : t('pg.addImageToPrompt')
             "
             :disabled="imageDisabled"
-            @images="addImages"
+            @files="addImages"
           />
           <ApiKeyButton />
           <button

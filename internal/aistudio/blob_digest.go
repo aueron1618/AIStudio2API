@@ -373,11 +373,14 @@ func bodyMetaFrom(ctx context.Context) *GenerateBodyMeta {
 }
 
 // buildGenerateBodyMeta 在编码 GenerateContent 时直接从结构体构造轻量元数据，不扫描或保留大媒体 Base64 字节
-func buildGenerateBodyMeta(request GenerateRequest, wire []any) *GenerateBodyMeta {
+// turns 是各轮在已编码正文中的字节，不含附件的轮次直接引用，为 nil 时逐轮编码
+func buildGenerateBodyMeta(request GenerateRequest, wire []any, turns []json.RawMessage) *GenerateBodyMeta {
 	meta := &GenerateBodyMeta{
 		Model: wireModelName(request.Model),
 		Turns: make([]generateTurnMeta, 0, len(request.Contents)),
 	}
+	config, _ := valueAt(wire, 3).([]any)
+	meta.parameters = encodedGenerationParameters(config, false)
 	if len(wire) > 3 {
 		if config, ok := wire[3].([]any); ok && len(config) > 16 {
 			if thinking, ok := config[16].([]any); ok && len(thinking) > 3 {
@@ -411,7 +414,11 @@ func buildGenerateBodyMeta(request GenerateRequest, wire []any) *GenerateBodyMet
 				srcContent = &request.Contents[srcIdx]
 				srcIdx++
 			}
-			contentsRaw = append(contentsRaw, compactContentFingerprint(srcContent, item))
+			if turns != nil && srcContent != nil && !slices.ContainsFunc(srcContent.Parts, func(part Part) bool { return part.InlineData != nil || part.File != nil }) {
+				contentsRaw = append(contentsRaw, turns[i])
+			} else {
+				contentsRaw = append(contentsRaw, compactContentFingerprint(srcContent, item))
+			}
 			content, ok := item.([]any)
 			if !ok {
 				meta.Turns = append(meta.Turns, generateTurnMeta{})
@@ -652,6 +659,14 @@ func parseGenerateBodyMeta(body []byte) *GenerateBodyMeta {
 		SystemRaw:     rawField(fields, 5),
 		ToolsRaw:      rawField(fields, 6),
 	}
+	parameters := &UpstreamGenerationParameters{Thinking: strings.ToLower(buildThinkingLevels[meta.ThinkingLevel])}
+	config, _ := wireArray(rawAt(fields, 3))
+	_ = json.Unmarshal(rawAt(config, 3), &parameters.MaxOutputTokens)
+	_ = json.Unmarshal(rawAt(config, 4), &parameters.Temperature)
+	_ = json.Unmarshal(rawAt(config, 5), &parameters.TopP)
+	thinking, _ := wireArray(rawAt(config, 16))
+	_ = json.Unmarshal(rawAt(thinking, 1), &parameters.ThinkingBudget)
+	meta.parameters = parameters
 	_ = json.Unmarshal(fields[0], &meta.Model)
 	contents, ok := wireArray(fields[1])
 	if !ok {

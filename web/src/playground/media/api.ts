@@ -1,3 +1,4 @@
+import { serviceFetch } from '@/base'
 import { useI18n } from '@/i18n'
 import { fileMIME } from '@/playground/file-types'
 import { base64Bytes, bytesToBase64, pcmToWav } from '../bytes'
@@ -36,7 +37,7 @@ function headers(json = true): Headers {
 
 // post 以 JSON 调用本服务公开接口，非 2xx 或保活 200 返回错误体时抛出上游说明
 async function post<T>(path: string, body: unknown, signal: AbortSignal): Promise<T> {
-  const response = await fetch(path, {
+  const response = await serviceFetch(path, {
     method: 'POST',
     headers: headers(),
     body: JSON.stringify(body),
@@ -102,7 +103,7 @@ export async function createOpenAIVideo(form: FormData, signal: AbortSignal): Pr
   const model = form.get('model')
   const modelID = typeof model === 'string' ? model : ''
   const base = publicAPIBase(modelID)
-  const response = await fetch(`${base}/videos`, {
+  const response = await serviceFetch(`${base}/videos`, {
     method: 'POST',
     headers: headers(false),
     body: form,
@@ -135,7 +136,7 @@ export async function waitOpenAIVideo(video: OpenAIVideo, signal: AbortSignal): 
   const base = video.base ?? publicAPIBase(video.model)
   while (current.status !== 'completed' && current.status !== 'failed') {
     await pollDelay(signal)
-    const response = await fetch(`${base}/videos/${encodeURIComponent(video.id)}`, {
+    const response = await serviceFetch(`${base}/videos/${encodeURIComponent(video.id)}`, {
       headers: headers(false),
       signal,
     })
@@ -161,7 +162,10 @@ export async function waitVideo(operation: VideoOperation, signal: AbortSignal):
   let current = operation
   while (current.done !== true) {
     await pollDelay(signal)
-    const response = await fetch(`/v1beta/${current.name}`, { headers: headers(false), signal })
+    const response = await serviceFetch(`/v1beta/${current.name}`, {
+      headers: headers(false),
+      signal,
+    })
     if (!response.ok) throw new Error(await errorMessage(response))
     current = (await response.json()) as VideoOperation
   }

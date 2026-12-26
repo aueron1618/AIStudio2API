@@ -1,15 +1,21 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from '@/i18n'
 import UiIcon from '@/playground/ui/UiIcon.vue'
-import MediaViewDialog from './MediaViewDialog.vue'
+import { attachmentURL, conversationMedia, downloadAttachment, viewAttachment } from '../attachment'
+import { usePlayground } from '../session'
+import type { Part } from '../types'
 
-const props = defineProps<{ src: string }>()
+const props = withDefaults(defineProps<{ part?: Part | undefined; src?: string }>(), {
+  part: undefined,
+  src: '',
+})
 const { t } = useI18n()
+const { session } = usePlayground()
 const element = ref<HTMLVideoElement>()
 const playing = ref(false)
-const largeView = ref(false)
 const portrait = ref(false)
+const source = computed(() => (props.part ? attachmentURL(props.part) : props.src))
 
 function toggle(): void {
   const video = element.value!
@@ -19,14 +25,24 @@ function toggle(): void {
 
 function openLargeView(): void {
   element.value!.pause()
-  largeView.value = true
+  if (!props.part) {
+    void element.value!.requestFullscreen()
+    return
+  }
+  void viewAttachment(conversationMedia(session.turns, props.part), props.part)
 }
 
 function save(): void {
-  const link = document.createElement('a')
-  link.href = props.src
-  link.download = 'video.mp4'
-  link.click()
+  if (!props.part) {
+    const link = document.createElement('a')
+    link.href = source.value
+    link.download = 'video.mp4'
+    link.click()
+    return
+  }
+  downloadAttachment(
+    conversationMedia(session.turns, props.part).find((item) => item.part === props.part)!,
+  )
 }
 </script>
 
@@ -36,7 +52,7 @@ function save(): void {
       <video
         ref="element"
         class="video"
-        :src="src"
+        :src="source"
         loop
         playsinline
         @loadedmetadata="portrait = element!.videoHeight > element!.videoWidth"
@@ -78,12 +94,6 @@ function save(): void {
         </button>
       </div>
     </div>
-    <MediaViewDialog
-      v-model:open="largeView"
-      :title="t('pg.generatedVideo')"
-      :src="src"
-      @download="save"
-    />
   </div>
 </template>
 

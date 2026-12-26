@@ -15,6 +15,7 @@ import (
 // TestAnthropicServerToolChoice 核对 tool_choice 指定 server tool 时只开启该工具对应的 Google 工具与它的选项，指定客户端函数时仍只允许该函数
 func TestAnthropicServerToolChoice(t *testing.T) {
 	const search = `{"type":"web_search_20250305","name":"web_search","max_uses":1}`
+	const customSearch = `{"type":"web_search_20250305","name":"custom_search","max_uses":1}`
 	const tools = search + `,{"type":"web_fetch_20250910","name":"web_fetch","allowed_domains":["example.com"]},{"name":"Read","input_schema":{"type":"object"}}`
 	for _, test := range []struct {
 		name, tools, choice string
@@ -23,6 +24,7 @@ func TestAnthropicServerToolChoice(t *testing.T) {
 		search, fetch       bool
 	}{
 		{"web_search", search, "web_search", []string{"google_search"}, nil, nil, true, false},
+		{"custom web_search", customSearch, "custom_search", []string{"google_search"}, nil, nil, true, false},
 		{"web_search with functions", tools, "web_search", []string{"google_search"}, nil, nil, true, false},
 		{"web_fetch with functions", tools, "web_fetch", []string{"url_context"}, nil, nil, false, true},
 		{"function", tools, "Read", []string{"google_search", "url_context"}, []string{"Read"}, []string{"Read"}, true, true},
@@ -70,7 +72,7 @@ func TestAnthropicSearchUsesAdmittedKeySnapshot(t *testing.T) {
 			}})
 			send := func(key, messages string) []byte {
 				t.Helper()
-				r := httptest.NewRequest(http.MethodPost, prefix+"/messages", strings.NewReader(`{"model":"test","max_tokens":16,"messages":`+messages+`,"tools":[{"type":"web_search_20250305","name":"web_search"}]}`))
+				r := httptest.NewRequest(http.MethodPost, prefix+"/messages", strings.NewReader(`{"model":"test","max_tokens":16,"messages":`+messages+`,"tools":[{"type":"web_search_20250305","name":"custom_search"}]}`))
 				r.Header.Set("X-API-Key", key)
 				w := httptest.NewRecorder()
 				handler.ServeHTTP(w, r)
@@ -83,7 +85,7 @@ func TestAnthropicSearchUsesAdmittedKeySnapshot(t *testing.T) {
 			if err := json.Unmarshal(send("second", `[{"role":"user","content":"hi"}]`), &result); err != nil {
 				t.Fatal(err)
 			}
-			if reads != 1 || !strings.Contains(string(result.Content), `"encrypted_content"`) || strings.Contains(string(result.Content), snippet) {
+			if reads != 1 || !strings.Contains(string(result.Content), `"encrypted_content"`) || !strings.Contains(string(result.Content), `"name":"custom_search"`) || strings.Contains(string(result.Content), snippet) {
 				t.Fatalf("search result did not seal with the admission snapshot: reads=%d content=%s", reads, result.Content)
 			}
 			previous := `[{"role":"assistant","content":` + string(result.Content) + `},{"role":"user","content":"next"}]`

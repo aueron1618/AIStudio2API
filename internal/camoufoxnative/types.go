@@ -103,17 +103,19 @@ type Options struct {
 	Proxy            string
 	ProxyBypass      string
 	Headless         bool
-	// SharedBrowser 为 true 且 Headless 为 true 时多账户共用一个无头浏览器进程；默认 false（每账户独立进程），有头模式始终按独立进程运行
-	SharedBrowser    bool
-	AuthUser         int
-	CacheDirectory   string
-	ReadyTimeout     time.Duration
-	Log              io.Writer
-	StartupProgress  func(StartupStage)
+	// SharedBrowser 为 true 时多账户共用一个浏览器进程，每个账户各用一个窗口；默认 false，每个账户独立进程
+	SharedBrowser   bool
+	AuthUser        int
+	CacheDirectory  string
+	ReadyTimeout    time.Duration
+	Log             io.Writer
+	StartupProgress func(StartupStage)
 	// PageReady 在 SpiderMonkey 后端页面就绪（公共协议头与目录可用、WAA 尚未就绪）时调用一次，调用前账户页面已登记到页面注册表
 	PageReady func()
 	// RefreshCookies 在重建 WAA VM 前刷新即将到期的 DBSC 绑定 Cookie
 	RefreshCookies func(context.Context) error
+	// CookiesChanged 在浏览器中的登录 Cookie 变化后调用，参数与 StorageCookies 的返回值相同；同一 Worker 的调用依次进行
+	CookiesChanged func([]byte)
 	// liveView 表示无头画面实时显示在管理页登录窗口，页面保持 Firefox 默认刷新帧率
 	liveView bool
 }
@@ -145,8 +147,8 @@ func (options Options) reportStartup(stage StartupStage) {
 
 // State 记录原生 runtime 的当前页面与 bootstrap 结果
 type State struct {
-	PID         int
-	PageURL     string
+	PID     int
+	PageURL string
 	// PageModel 是页面载入后实际选中的对话模型 ID（不含 models/ 前缀）
 	PageModel   string
 	UserAgent   string

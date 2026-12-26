@@ -1,0 +1,23 @@
+name: Web Install
+description: 安装 Node 与前端依赖
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version: "24.15.0"
+        package-manager-cache: false
+    - id: npm-cache
+      uses: actions/cache/restore@v5
+      with:
+        path: ~/.npm
+        key: npm-linux-${{ hashFiles('web/package-lock.json') }}
+        restore-keys: npm-linux-
+    - shell: bash
+      working-directory: web
+      run: npm ci --no-audit --no-fund --prefer-offline
+    - uses: actions/cache/save@v5
+      if: github.event_name != 'pull_request' && steps.npm-cache.outputs.cache-hit != 'true'
+      with:
+        path: ~/.npm
+        key: npm-linux-${{ hashFiles('web/package-lock.json') }}

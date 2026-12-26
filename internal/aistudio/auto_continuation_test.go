@@ -233,7 +233,7 @@ func TestContinuationGuardRechecksAfterPreparation(t *testing.T) {
 		client.SetAutoContinuation(false)
 		return nil, checkContinuation(ctx)
 	})})
-	_, err := client.doProtected(t.Context(), GenerateRequest{continuationRound: 1, continuationToken: "next"}, nil, 0)
+	_, err := client.doProtectedParts(t.Context(), GenerateRequest{continuationRound: 1, continuationToken: "next"}, nil, 0, nil, -1, nil)
 	if !errors.Is(err, errAutoContinuationDisabled) {
 		t.Fatalf("continuation guard did not survive preparation: %v", err)
 	}

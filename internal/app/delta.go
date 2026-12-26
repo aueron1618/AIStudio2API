@@ -17,30 +17,30 @@ import (
 )
 
 const (
-	// updateManifestAsset 是随发行版本上传的更新清单文件名，列出各目标的高压缩整包与跨版本差分补丁
+	// updateManifestAsset 是更新清单文件名，列出各目标的跨版本差分补丁
 	updateManifestAsset = "update-manifest.json"
 	// binaryDeltaMagic 标识采用 zstd 压缩三流（ctrl/diff/extra）的二进制差分补丁格式
 	binaryDeltaMagic = "AISBSD01"
 	maxDeltaControls = 32 << 20
 )
 
-// updateManifest 描述单个发行版本可下载的高压缩整包与跨版本差分补丁
+// updateManifest 描述版本 Tag 可下载的跨版本差分补丁
 type updateManifest struct {
 	Tag     string                        `json:"tag"`
 	Targets map[string]updateTargetAssets `json:"targets"`
 }
 
-// updateTargetAssets 列出同一平台架构目标的高压缩整包与来自历史版本的差分补丁
+// updateTargetAssets 列出同一平台架构目标的新可执行文件摘要与来自历史版本的差分补丁
 type updateTargetAssets struct {
 	Full   *updateFullAsset   `json:"full,omitempty"`
-	Deltas []updateDeltaAsset `json:"deltas,omitempty"`
+	Deltas []updateDeltaAsset `json:"deltas"`
 }
 
-// updateFullAsset records the compressed asset size and the uncompressed binary's SHA-256.
+// updateFullAsset supports digest-only manifests and optional compressed full binaries.
 type updateFullAsset struct {
-	Asset  string `json:"asset"`
+	Asset  string `json:"asset,omitempty"`
 	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
+	Size   int64  `json:"size,omitempty"`
 }
 
 // updateDeltaAsset 描述从历史版本 From 重建目标文件的差分补丁
@@ -165,8 +165,7 @@ func (d *releaseDownload) fetchUpdateManifest(ctx context.Context) (*updateManif
 }
 
 // resolveUpdateStream 按更新清单获取目标可执行文件流与未压缩字节数
-// 命中 targetKey 时先试 .bsz 差分补丁，未命中或校验失败改用同目标 .zst 整包；.zst 失败或 ctx 取消直接报错
-// 清单缺失、未含 targetKey 或缺少 .zst 条目时下载 fallbackAsset（archiveBinary 非空时解包）
+// 清单中有 targetKey 时先试 .bsz 差分补丁，再试可选 .zst 整包，否则下载 fallbackAsset（archiveBinary 非空时解包）
 func (u *selfUpdater) resolveUpdateStream(
 	ctx context.Context,
 	release *githubRelease,

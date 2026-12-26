@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Mag1cFall/AIStudio2API/internal/bindelta"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -45,7 +46,7 @@ func makeTestDeltaPatch(t *testing.T, oldData, newData []byte) []byte {
 	extraZ := enc.EncodeAll(extra, nil)
 
 	var out bytes.Buffer
-	out.WriteString(binaryDeltaMagic)
+	out.WriteString(bindelta.Magic)
 	var hdr [32]byte
 	binary.LittleEndian.PutUint64(hdr[0:8], uint64(len(newData)))
 	binary.LittleEndian.PutUint64(hdr[8:16], uint64(len(ctrlZ)))
@@ -113,10 +114,10 @@ func TestResolveUpdatePayloadDeltaFullAndFallback(t *testing.T) {
 	enc.Close()
 	fallbackZip := makeTestZipArchive(t, "aistudio2api-"+tag+"-windows-amd64/aistudio2api.exe", newBin)
 
-	// 验证 applyBinaryDelta 逐字节精确重建
-	rebuilt, err := applyBinaryDelta(oldBin, patch)
+	// 验证 bindelta.Apply 逐字节精确重建
+	rebuilt, err := bindelta.Apply(oldBin, patch)
 	if err != nil || !bytes.Equal(rebuilt, newBin) {
-		t.Fatalf("applyBinaryDelta failed: err=%v equal=%v", err, bytes.Equal(rebuilt, newBin))
+		t.Fatalf("bindelta.Apply failed: err=%v equal=%v", err, bytes.Equal(rebuilt, newBin))
 	}
 
 	for _, tc := range []struct {
@@ -128,9 +129,14 @@ func TestResolveUpdatePayloadDeltaFullAndFallback(t *testing.T) {
 		wrongBase   bool
 		badPatch    bool
 		badChecksum bool
+		digestOnly  bool
+		noFull      bool
 		wantErr     bool
 	}{
 		{name: "delta_hit", want: []string{updateManifestAsset, deltaName}},
+		{name: "digest_only_manifest_delta_hit", digestOnly: true, want: []string{updateManifestAsset, deltaName}},
+		{name: "digest_only_manifest_falls_back_to_zip", digestOnly: true, wrongBase: true, want: []string{updateManifestAsset, fallbackName}},
+		{name: "missing_full_falls_back_to_zip", noFull: true, want: []string{updateManifestAsset, fallbackName}},
 		{name: "corrupt_delta_falls_back_to_zst", corrupt: deltaName, want: []string{updateManifestAsset, deltaName, fullName}},
 		{name: "invalid_delta_falls_back_to_zst", badPatch: true, want: []string{updateManifestAsset, deltaName, fullName}},
 		{name: "unmatched_baseline_uses_zst", wrongBase: true, want: []string{updateManifestAsset, fullName}},
@@ -155,8 +161,14 @@ func TestResolveUpdatePayloadDeltaFullAndFallback(t *testing.T) {
 				candidate = patch[:40]
 			}
 			full := &updateFullAsset{Asset: fullName, SHA256: sha256Hex(newBin), Size: int64(len(fullZst))}
+			if tc.digestOnly {
+				full.Asset, full.Size = "", 0
+			}
 			if tc.badChecksum {
 				full.SHA256 = sha256Hex(oldBin)
+			}
+			if tc.noFull {
+				full = nil
 			}
 			manifest := updateManifest{Tag: tag, Targets: map[string]updateTargetAssets{
 				"windows-amd64": {Full: full, Deltas: []updateDeltaAsset{{

@@ -21,7 +21,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// TestSetupRemoteOrigin 验证远程地址只接受 HTTPS origin 与本机 HTTP
+// TestSetupRemoteOrigin 验证远程地址只接受 HTTPS 与本机 HTTP，可带反向代理的子目录
 func TestSetupRemoteOrigin(t *testing.T) {
 	for raw, want := range map[string]string{
 		"https://example.com":       "https://example.com",
@@ -31,7 +31,7 @@ func TestSetupRemoteOrigin(t *testing.T) {
 		"http://[::1]:2048":         "http://[::1]:2048",
 		"http://192.168.1.2:2048":   "",
 		"http://example.com":        "",
-		"https://example.com/api":   "",
+		"https://example.com/ais/":  "https://example.com/ais",
 		"https://u:p@example.com":   "",
 		"https://example.com?a=1":   "",
 		"example.com":               "",

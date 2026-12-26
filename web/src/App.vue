@@ -32,6 +32,7 @@ import { waitsForCamoufox } from '@/camoufox'
 import { useConsole } from '@/console'
 import { useI18n, type TranslationKey } from '@/i18n'
 import { elapsedText, serverTime, useSecondClock } from '@/elapsed'
+import { hostPaused } from '@/hostPause'
 import type { ServiceTransition, TabID } from '@/types'
 import AutoDismissRow from '@/components/AutoDismissRow.vue'
 import CamoufoxBanner from '@/components/CamoufoxBanner.vue'
@@ -43,8 +44,10 @@ import UiIcon from '@/components/UiIcon.vue'
 import { useNoticeClamp } from '@/clamp'
 import { editable } from '@/keyboard'
 import { cachedLoader } from '@/lazy'
+import { appURL } from '@/base'
+import { useRevealCurrent } from '@/navScroll'
 import { periodicTableLoader, prefetchStudioEntry } from '@/playground/preload'
-import { readPreference, writePreference } from '@/preference'
+import { preference, readPreference, writePreference } from '@/preference'
 import { readTab, useTabParam } from '@/url'
 import { pauseWarmup, schedulePrefetchQueue } from '@/warmup'
 import { useRoute, useRouter } from 'vue-router'
@@ -163,6 +166,8 @@ function openTab(tab: TabID): void {
 const navigationBar = ref<HTMLElement | null>(null)
 const mainEl = useTemplateRef<HTMLElement>('mainEl')
 
+useRevealCurrent(navigationBar, currentTab)
+
 function focusCurrentTab(event: Event): void {
   const item = navigationBar.value?.querySelector<HTMLElement>('[aria-current="page"]')
   if (!item) return
@@ -170,17 +175,20 @@ function focusCurrentTab(event: Event): void {
   item.focus()
 }
 
-// defaultSidebarWidth 是宽屏侧栏的默认宽度，双击拖动条恢复
+// defaultSidebarWidth 是宽屏侧栏的默认宽度，双击拖动条恢复；侧栏宽度以默认字号下的像素记录，随浏览器字号缩放
 const defaultSidebarWidth = 256
 const minSidebarWidth = 176
 const maxSidebarWidth = 360
-const sidebarWidth = ref(
-  readPreference('app.sidebarWidth', defaultSidebarWidth, (value) => typeof value === 'number'),
+const sidebarWidth = preference(
+  'app.sidebarWidth',
+  defaultSidebarWidth,
+  (value) => typeof value === 'number',
 )
 const resizingSidebar = ref(false)
 let sidebarResizeStartX = 0
 let sidebarResizeStartWidth = 0
-watch(sidebarWidth, (value) => writePreference('app.sidebarWidth', value))
+// sidebarResizeScale 是浏览器字号与默认字号 16 px 的比值
+let sidebarResizeScale = 1
 
 function clampSidebarWidth(value: number): number {
   return Math.round(Math.min(maxSidebarWidth, Math.max(minSidebarWidth, value)))
@@ -193,6 +201,7 @@ function startSidebarResize(event: PointerEvent): void {
   handle.setPointerCapture(event.pointerId)
   sidebarResizeStartX = event.clientX
   sidebarResizeStartWidth = sidebarWidth.value
+  sidebarResizeScale = parseFloat(getComputedStyle(document.documentElement).fontSize) / 16
   resizingSidebar.value = true
   event.preventDefault()
 }
@@ -200,7 +209,7 @@ function startSidebarResize(event: PointerEvent): void {
 function moveSidebarResize(event: PointerEvent): void {
   if (!resizingSidebar.value) return
   sidebarWidth.value = clampSidebarWidth(
-    sidebarResizeStartWidth + event.clientX - sidebarResizeStartX,
+    sidebarResizeStartWidth + (event.clientX - sidebarResizeStartX) / sidebarResizeScale,
   )
 }
 
@@ -227,6 +236,7 @@ const {
   loading,
   errors,
   notice,
+  noticeAction,
   floatBottomOffset,
   settingsUnsaved,
   disconnected,
@@ -292,20 +302,26 @@ const camoufoxInTask = computed(
 const switching = computed(
   () => serviceState.value === 'launching' || serviceState.value === 'stopping',
 )
+// unreachable 表示服务没有回应或事件流已断开
+const unreachable = computed(() => hostPaused.value || disconnected.value)
 const statusColor = computed(() => {
-  if (disconnected.value) return 'bg-amber-400 animate-pulse'
+  if (unreachable.value) return 'bg-amber-400 animate-pulse'
   if (serviceState.value === 'running') return 'bg-green-500'
   if (switching.value) return 'bg-cyan-400 animate-pulse'
   return 'bg-gray-600'
 })
 const statusTextColor = computed(() => {
-  if (disconnected.value) return 'text-amber-300'
+  if (unreachable.value) return 'text-amber-300'
   if (serviceState.value === 'running') return 'text-green-400'
   if (switching.value) return 'text-cyan-300'
   return 'text-gray-500'
 })
 const serviceStateLabel = computed(() =>
-  disconnected.value ? t('app.reconnecting') : t(`state.${serviceState.value}`),
+  hostPaused.value
+    ? t('app.hostPaused')
+    : disconnected.value
+      ? t('app.reconnecting')
+      : t(`state.${serviceState.value}`),
 )
 // serviceStates 是状态区可能显示的服务状态，各状态文案叠放在同一格，宽度取最长的一项
 const serviceStates = ['running', 'launching', 'stopping', 'stopped', 'unavailable'] as const
@@ -340,6 +356,16 @@ function handleStartService(): void {
   }
   void startService()
 }
+
+// 首次载入账户后没有账户且地址未指定页面时，首屏从日志换成账户页
+watch(
+  () => loading.accounts,
+  () => {
+    if (route.name !== 'console' || window.location.search !== '' || errors.accounts !== '') return
+    if (accounts.value.length === 0) selectTab('accounts')
+  },
+  { once: true },
+)
 
 // logout 交由根组件在确认未保存设置后提交待删账户并退出登录
 function logout(): void {
@@ -408,7 +434,7 @@ onUnmounted(() => {
           </button>
         </DialogTrigger>
         <span class="relative shrink-0" :title="`${t('app.status')}: ${serviceStateLabel}`">
-          <img src="/favicon.svg" alt="" class="size-6" />
+          <img :src="appURL('/favicon.svg')" alt="" class="size-6" />
           <span
             class="absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-panel"
             :class="statusColor"
@@ -426,7 +452,7 @@ onUnmounted(() => {
           :aria-describedby="undefined"
           class="app-sidebar relative grid min-h-0 min-w-0 shrink-0 border-r border-line bg-panel outline-none"
           :class="{ 'is-collapsed': sidebarCollapsed }"
-          :style="{ '--sidebar-width': `${sidebarWidth}px` }"
+          :style="{ '--sidebar-width': `${sidebarWidth / 16}rem` }"
           @open-auto-focus="focusCurrentTab"
           @close-auto-focus="!isMobile && $event.preventDefault()"
         >
@@ -456,7 +482,7 @@ onUnmounted(() => {
               v-tooltip="`${t('app.status')}: ${serviceStateLabel}`"
               class="sidebar-label relative shrink-0"
             >
-              <img src="/favicon.svg" alt="" class="h-6 w-6" />
+              <img :src="appURL('/favicon.svg')" alt="" class="h-6 w-6" />
               <span
                 class="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-panel"
                 :class="statusColor"
@@ -569,12 +595,12 @@ onUnmounted(() => {
           >
             <div v-if="switching" class="launching-scan" aria-hidden="true"></div>
             <div
-              v-if="disconnected"
+              v-if="unreachable"
               class="sidebar-label mb-2 flex min-w-0 items-center gap-2 text-sm text-amber-300"
               role="status"
             >
-              <span v-tooltip.overflow="t('app.reconnecting')" class="truncate">{{
-                t('app.reconnecting')
+              <span v-tooltip.overflow="serviceStateLabel" class="truncate">{{
+                serviceStateLabel
               }}</span>
             </div>
             <div
@@ -603,12 +629,15 @@ onUnmounted(() => {
                 {{ status?.version || '—' }}
               </span>
             </div>
+            <p v-if="hostPaused" class="sidebar-label mb-2 text-xs text-gray-400">
+              {{ t('app.hostPausedHelp') }}
+            </p>
             <button
-              v-if="serviceState === 'stopped' || serviceState === 'unavailable' || disconnected"
-              :class="{ invisible: serviceState === 'unavailable' || disconnected }"
+              v-if="serviceState === 'stopped' || serviceState === 'unavailable' || unreachable"
+              :class="{ invisible: serviceState === 'unavailable' || unreachable }"
               class="flex min-h-11 w-full items-center justify-center gap-2 rounded bg-green-600 py-2 font-bold text-white shadow transition hover:bg-green-500 disabled:opacity-50 md:min-h-0"
               type="button"
-              :disabled="startPending || stopPending || disconnected"
+              :disabled="startPending || stopPending || unreachable"
               :aria-label="t('app.start')"
               @click="handleStartService"
             >
@@ -696,6 +725,7 @@ onUnmounted(() => {
             :loading="loading.accounts"
             :error="errors.accounts"
             :chrome-import="status?.chrome_import ?? false"
+            :android="status?.android ?? false"
             :camoufox="status?.camoufox"
             :models="catalogModels"
             :cooldowns="cooldowns"
@@ -770,13 +800,13 @@ onUnmounted(() => {
         "
       >
         <CamoufoxBanner
-          v-if="status && !camoufoxInTask"
+          v-if="status && !status.android && !camoufoxInTask"
           :camoufox="status.camoufox"
           @retry="retryCamoufox"
         />
         <Transition name="notice">
           <AutoDismissRow
-            v-if="notice.message"
+            v-if="notice.message && !noticeAction?.keep"
             tag="div"
             :active="notice.tone !== 'error'"
             :duration="3200"

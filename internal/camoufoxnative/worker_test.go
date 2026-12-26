@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,7 +20,7 @@ import (
 func TestReloadFailureReleasesPageSetupAndClosesInvalidRuntime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, peer, commands := newBiDiTestClient(t)
-		worker := &Worker{client: client, connection: client.connection, contextID: "old", page: "old-page", tabs: map[string]*tabUse{"old": {}}, chats: []*chatTab{{contextID: "old", page: "old-page"}}}
+		worker := &Worker{client: client, connection: client.connection, contextID: "old", selected: "old", page: "old-page", chromeCtxID: "chrome", chromeSubscribed: true, chromeBridgeReady: true, tabs: map[string]*tabUse{"old": {}}, chats: []*chatTab{{contextID: "old", page: "old-page"}}}
 		worker.syncReadyPages()
 		if worker.ReadyPages() != 1 {
 			t.Fatal("initial page was not reported ready")
@@ -31,7 +30,7 @@ func TestReloadFailureReleasesPageSetupAndClosesInvalidRuntime(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- worker.Reload(ctx) }()
 		setup := map[string]int{}
-		for range 4 {
+		for range 3 {
 			command := requireBiDiTestCommand(t, commands)
 			setup[command.Method]++
 			result := map[string]any{}
@@ -42,11 +41,10 @@ func TestReloadFailureReleasesPageSetupAndClosesInvalidRuntime(t *testing.T) {
 					t.Fatalf("missing subscription events: %+v", command)
 				}
 				result["subscription"] = "page-events"
-				if events[0] == "network.beforeRequestSent" {
-					result["subscription"] = "catalog-network"
+			case "script.callFunction":
+				if command.Params["functionDeclaration"] != chromeBridgeStartLoadFunction {
+					t.Fatalf("unexpected load bridge setup: %+v", command)
 				}
-			case "network.addDataCollector":
-				result["collector"] = "catalog"
 			case "script.addPreloadScript":
 				result["script"] = "preload"
 			default:
@@ -54,8 +52,8 @@ func TestReloadFailureReleasesPageSetupAndClosesInvalidRuntime(t *testing.T) {
 			}
 			writeBiDiTestMessage(t, peer, map[string]any{"type": "success", "id": command.ID, "result": result})
 		}
-		if setup["session.subscribe"] != 2 || setup["network.addDataCollector"] != 1 || setup["script.addPreloadScript"] != 1 {
-			t.Fatal("page setup did not install both subscriptions, collector and preload")
+		if setup["session.subscribe"] != 1 || setup["script.callFunction"] != 1 || setup["script.addPreloadScript"] != 1 {
+			t.Fatal("page setup did not install its subscription, load bridge and preload")
 		}
 		navigate := requireBiDiTestCommand(t, commands)
 		if navigate.Method != "browsingContext.navigate" || navigate.Params["url"] != aiStudioOrigin+"/prompts/new_chat?temporary=true" {
@@ -66,23 +64,24 @@ func TestReloadFailureReleasesPageSetupAndClosesInvalidRuntime(t *testing.T) {
 		}
 		cancel()
 		removed := map[string]bool{}
-		for range 3 {
+		for range 2 {
 			command := requireBiDiTestCommand(t, commands)
 			removed[command.Method] = true
-			if command.Method == "session.unsubscribe" {
-				ids, ok := command.Params["subscriptions"].([]any)
-				if !ok || len(ids) != 1 || ids[0] != "catalog-network" {
-					t.Fatalf("cleanup did not target its network subscription: %+v", command)
-				}
+			if command.Method == "script.callFunction" && command.Params["functionDeclaration"] != chromeBridgeEndLoadFunction {
+				t.Fatalf("cleanup did not release its load bridge: %+v", command)
 			}
 			writeBiDiTestMessage(t, peer, map[string]any{"type": "success", "id": command.ID, "result": map[string]any{}})
 		}
-		for _, method := range []string{"session.unsubscribe", "network.removeDataCollector", "script.removePreloadScript"} {
+		for _, method := range []string{"script.callFunction", "script.removePreloadScript"} {
 			if !removed[method] {
 				t.Fatalf("canceled page retained %s", method)
 			}
 		}
 		unload := requireBiDiTestCommand(t, commands)
+		if unload.Method == "script.evaluate" && unload.Params["expression"] == "window.__aistudioBridge?.destroy?.()" {
+			writeBiDiTestMessage(t, peer, map[string]any{"type": "success", "id": unload.ID, "result": map[string]any{}})
+			unload = requireBiDiTestCommand(t, commands)
+		}
 		if unload.Method != "browsingContext.navigate" || unload.Params["context"] != "old" || unload.Params["url"] != "about:blank" {
 			t.Fatalf("invalid runtime did not unload its page: %+v", unload)
 		}
@@ -175,6 +174,15 @@ func TestCloseDoesNotWaitForBusyProofLock(t *testing.T) {
 			t.Fatal("Close retained pending commands")
 		}
 	})
+}
+
+func TestServiceClosedTabDoesNotAbandonWorker(t *testing.T) {
+	worker := &Worker{closed: true}
+	worker.openTabs.Store(1)
+	worker.tabClosed()
+	if worker.Abandoned() || worker.closedReason != nil || worker.retiring {
+		t.Fatal("service shutdown was mistaken for a user closing the window")
+	}
 }
 
 // Exercise the real page/reset/reload code over the offline BiDi transport.
@@ -272,29 +280,25 @@ func (fixture *workerPageFixture) reply(t *testing.T, command bidiTestCommand) {
 		if command.Params["url"] == "about:blank" {
 			break
 		}
-		var headers []any
+		headers := make(map[string]string)
 		for _, name := range append([]string{"x-aistudio-visit-id"}, publicHeaderNames...) {
-			headers = append(headers, map[string]any{"name": name, "value": map[string]any{"type": "string", "value": "fixture"}})
+			headers[name] = "fixture"
 		}
 		for _, name := range pageCatalogRPCs {
-			request := map[string]any{"request": name, "method": http.MethodPost,
-				"url": "https://alkalimakersuite-pa.clients6.google.com/" + name, "headers": headers}
-			for _, method := range []string{"network.beforeRequestSent", "network.responseCompleted"} {
-				writeBiDiTestMessage(t, fixture.peer, map[string]any{"type": "event", "method": method, "params": map[string]any{"context": id, "request": request}})
+			payload, err := json.Marshal(bridgeLoadEvent{RPC: name, BodyB64: "W10=", Headers: headers, Image: true})
+			if err != nil {
+				t.Fatal(err)
 			}
+			writeBiDiTestMessage(t, fixture.peer, map[string]any{"type": "event", "method": "script.message", "params": map[string]any{
+				"channel": fixture.worker.chromeBridgeChID, "data": map[string]any{"type": "string", "value": "load|" + id + "|" + string(payload)},
+			}})
 		}
-		writeBiDiTestMessage(t, fixture.peer, map[string]any{"type": "event", "method": "network.responseCompleted",
-			"params": map[string]any{"context": id, "request": map[string]any{"url": aiStudioOrigin + "/generate_204", "method": http.MethodGet}}})
 	case "script.addPreloadScript":
 		result["script"] = "preload"
 		arguments := command.Params["arguments"].([]any)
 		channel := arguments[0].(map[string]any)["value"].(map[string]any)["channel"]
 		writeBiDiTestMessage(t, fixture.peer, map[string]any{"type": "event", "method": "script.message",
 			"params": map[string]any{"channel": channel, "data": map[string]any{"type": "object", "handle": "service"}}})
-	case "network.addDataCollector":
-		result["collector"] = "catalog"
-	case "network.getData":
-		result["bytes"] = map[string]any{"type": "string", "value": "[]"}
 	case "script.evaluate", "script.callFunction":
 		value := map[string]any{"type": "boolean", "value": true}
 		if command.Params["expression"] == "location.href" {

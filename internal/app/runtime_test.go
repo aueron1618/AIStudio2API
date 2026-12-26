@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -63,7 +62,7 @@ func retryTestRuntime(t *testing.T, generate func(context.Context, aistudio.Gene
 	service := &trackedService{
 		lifecycle: t.Context(), service: retryTestService{generate: generate}, pool: pool,
 		requests: newTestRequestRegistry(t), workers: &accountWorkerManager{},
-		publishStatus: func() {},
+		publishStatus: func() {}, refreshSystemProxy: func() bool { return false },
 	}
 	service.SetRequestPolicy(nil, config.DefaultMaxAccountSwitches)
 	return service
@@ -517,7 +516,7 @@ func TestModelGroupMembersPreserveChannelAndVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	selection, _, _ := service.buildMemberSelection(ctx, member, "", "", "", nil, false, true, false)
+	selection, _, _ := service.buildMemberSelection(ctx, member, "", "", "", nil, false, true)
 	if selection.Channel != aistudio.ChannelPlayground || selection.ModelID != "shared" {
 		t.Fatalf("member lost fixed route: %+v", selection)
 	}
@@ -648,10 +647,11 @@ func TestForwardTerminalErrorFinishesRequestBeforeDrain(t *testing.T) {
 	source := make(chan aistudio.Event, 1)
 	source <- aistudio.Event{Kind: aistudio.EventError, Err: errors.New("offline terminal error"), AntiTruncationToolCalls: 2}
 	destination := make(chan aistudio.Event)
-	var serving atomic.Pointer[aistudio.AccountLease]
-	serving.Store(lease)
-	go service.forwardEvents(ctx, ctx, cancel, request.ID,
-		aistudio.Event{Kind: aistudio.EventText, Text: "partial"}, source, destination, &serving, nil, &upstreamActivity{}, request.Model, nil)
+	attempt := &generateAttempt{
+		first: aistudio.Event{Kind: aistudio.EventText, Text: "partial"}, source: source, activity: &upstreamActivity{},
+	}
+	attempt.serving.Store(lease)
+	go service.forwardEvents(ctx, ctx, cancel, request.ID, attempt, destination, request.Model)
 	if event := <-destination; event.Kind != aistudio.EventText {
 		t.Fatalf("first event=%+v", event)
 	}
@@ -827,6 +827,40 @@ func TestDispatchQueuePreservesFIFOAcrossLiveScopeChanges(t *testing.T) {
 	if _, turn := queue.turn(second, selection); !turn {
 		t.Fatal("removing the head did not advance the queue")
 	}
+	queue.leave(second)
+}
+
+func TestDispatchQueueUsableAccountsFollowLiveScopes(t *testing.T) {
+	pool := aistudio.NewAccountPool(nil, 1)
+	pool.SetAPIKeyAccounts(map[string][]string{"first": {"a", "b"}, "second": {"a", "b"}})
+	queue := newDispatchQueue(pool)
+	selection := aistudio.AccountSelection{ModelID: "shared", Method: "generateContent"}
+	first := queue.join(aistudio.ContextWithAPIKey(t.Context(), "first"), selection)
+	second := queue.join(aistudio.ContextWithAPIKey(t.Context(), "second"), selection)
+	usable := func(demand *dispatchDemand) []string {
+		return excludeAccountIDs(dispatchAccounts(demand.selection), demand.failed)
+	}
+	if _, turn := queue.turnUsable(second, usable); turn {
+		t.Fatal("later waiter overtook the head on usable shared accounts")
+	}
+	queue.update(first, func(demand *dispatchDemand) { demand.failed = map[string]struct{}{"a": {}, "b": {}} })
+	if _, turn := queue.turnUsable(second, usable); !turn {
+		t.Fatal("unusable earlier accounts blocked the next request")
+	}
+	queue.update(first, func(demand *dispatchDemand) { demand.failed = nil })
+	pool.SetAPIKeyAccounts(map[string][]string{"first": {"a"}, "second": {"b"}})
+	if _, turn := queue.turnUsable(second, usable); !turn {
+		t.Fatal("updated independent scope remained blocked")
+	}
+	pool.SetAPIKeyAccounts(map[string][]string{"first": {"b"}, "second": {"b"}})
+	if _, turn := queue.turnUsable(second, usable); turn {
+		t.Fatal("updated shared scope lost original FIFO order")
+	}
+	queue.setStarting(first, true)
+	if _, turn := queue.turnUsable(second, usable); !turn {
+		t.Fatal("starting worker blocked the next request")
+	}
+	queue.leave(first)
 	queue.leave(second)
 }
 

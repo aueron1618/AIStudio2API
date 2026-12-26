@@ -3,21 +3,12 @@ description: 安装前端依赖并在同一节点内并行执行格式检查、O
 runs:
   using: composite
   steps:
-    - uses: actions/setup-node@v7
-      with:
-        node-version: '24.15.0'
-    - id: npm-cache
-      uses: actions/cache/restore@v5
-      with:
-        path: ~/.npm
-        key: npm-linux-${{ hashFiles('web/package-lock.json') }}
-        restore-keys: npm-linux-
+    - uses: ./.github/actions/web-install
     - name: Install And Check Frontend
       shell: bash
       working-directory: web
       run: |
         set -euo pipefail
-        npm ci --no-audit --no-fund --prefer-offline
         pids=()
         run_bg() {
           local name=$1; shift
@@ -41,8 +32,3 @@ runs:
           fi
         done
         exit "$fail"
-    - uses: actions/cache/save@v5
-      if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
-      with:
-        path: ~/.npm
-        key: npm-linux-${{ hashFiles('web/package-lock.json') }}

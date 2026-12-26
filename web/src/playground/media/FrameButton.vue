@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { useI18n } from '@/i18n'
 import UiIcon from '@/playground/ui/UiIcon.vue'
-import AddImageButton from './AddImageButton.vue'
+import AddMediaButton from './AddMediaButton.vue'
 import { frameURL, type VideoFrame } from './video'
 
 const props = defineProps<{
@@ -32,7 +32,14 @@ const source = computed(() => (props.frame ? frameURL(props.frame) : ''))
         <UiIcon name="close" :size="15" />
       </button>
     </div>
-    <AddImageButton v-else icon="addPhoto" :label="label" @images="emit('add', $event[0]!)" />
+    <AddMediaButton
+      v-else
+      icon="addPhoto"
+      :label="label"
+      :image="true"
+      :audio="false"
+      @files="emit('add', $event[0]!)"
+    />
   </div>
 </template>
 

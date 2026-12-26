@@ -6,12 +6,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
 // dispatchQueue 按到达先后协调取号请求，可用账户重叠的同条件请求按 FIFO 取用共同账户
-// mu 保护 waiters 切片及各 waiter 的 selection 和 starting 字段
+// mu 保护 waiters 切片及各 waiter 的 selection、starting 与 demand 字段
 type dispatchQueue struct {
 	mu      sync.Mutex
 	pool    *aistudio.AccountPool
@@ -25,6 +26,18 @@ type dispatchWaiter struct {
 	wake      chan struct{}
 	// starting 表示请求已取得账户、正在等它的 Worker 启动，排在后面的请求不必等它
 	starting bool
+	// demand 是判断请求此刻能用哪些账户的条件，修改时整体替换（受 queue.mu 保护）
+	demand *dispatchDemand
+}
+
+// dispatchDemand 是一个取号请求当前的账户条件，建立后只读
+type dispatchDemand struct {
+	ctx       context.Context
+	selection aistudio.AccountSelection
+	// failed 是 Worker 启动失败、本请求不再使用的账户
+	failed map[string]struct{}
+	// cooled 是本请求已等待冷却恢复的时长
+	cooled time.Duration
 }
 
 func newDispatchQueue(pool *aistudio.AccountPool) *dispatchQueue {
@@ -43,7 +56,10 @@ func dispatchKey(selection aistudio.AccountSelection) string {
 // join captures admission context while preserving arrival order across live binding updates.
 func (queue *dispatchQueue) join(ctx context.Context, selection aistudio.AccountSelection) *dispatchWaiter {
 	selection.AllowedAccountIDs = slices.Clone(selection.AllowedAccountIDs)
-	waiter := &dispatchWaiter{ctx: ctx, selection: selection, wake: make(chan struct{}, 1)}
+	waiter := &dispatchWaiter{
+		ctx: ctx, selection: selection, wake: make(chan struct{}, 1),
+		demand: &dispatchDemand{ctx: ctx, selection: selection},
+	}
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
 	queue.waiters = append(queue.waiters, waiter)
@@ -90,6 +106,62 @@ func (queue *dispatchQueue) turnLocked(waiter *dispatchWaiter, scope func(*dispa
 		return !taken
 	}) {
 		return nil, false
+	}
+	return reserved, true
+}
+
+// update 修改请求的账户条件
+func (queue *dispatchQueue) update(waiter *dispatchWaiter, change func(*dispatchDemand)) {
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	demand := *waiter.demand
+	change(&demand)
+	waiter.demand = &demand
+	waiter.selection = demand.selection
+}
+
+// demands 返回请求自己与排在它前面、条件相同、未在等 Worker 启动且账户范围重叠的请求的账户条件
+func (queue *dispatchQueue) demands(waiter *dispatchWaiter) (own *dispatchDemand, ahead []*dispatchDemand) {
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	scope := queue.selectionSnapshot()
+	selection := scope(waiter)
+	clone := func(other *dispatchWaiter, selection aistudio.AccountSelection) *dispatchDemand {
+		demand := *other.demand
+		demand.selection = selection
+		return &demand
+	}
+	for _, other := range queue.waiters {
+		if other == waiter {
+			break
+		}
+		otherSelection := scope(other)
+		if !other.starting && other.ctx.Err() == nil && dispatchKey(otherSelection) == dispatchKey(selection) && accountsOverlap(dispatchAccounts(otherSelection), dispatchAccounts(selection)) {
+			ahead = append(ahead, clone(other, otherSelection))
+		}
+	}
+	return clone(waiter, selection), ahead
+}
+
+// turn 返回请求这一轮要让给前面请求的账户；ok 为 false 表示它此刻能用的账户都要先让给前面的请求
+// usable 返回一个请求此刻能用的账户，请求自己没有能用的账户时不排队
+func (queue *dispatchQueue) turnUsable(waiter *dispatchWaiter, usable func(*dispatchDemand) []string) (reserved map[string]struct{}, ok bool) {
+	own, ahead := queue.demands(waiter)
+	if len(ahead) == 0 {
+		return nil, true
+	}
+	free := usable(own)
+	if len(free) == 0 {
+		return nil, true
+	}
+	reserved = make(map[string]struct{})
+	for _, demand := range ahead {
+		for _, accountID := range usable(demand) {
+			reserved[accountID] = struct{}{}
+		}
+		if free = excludeAccountIDs(free, reserved); len(free) == 0 {
+			return nil, false
+		}
 	}
 	return reserved, true
 }

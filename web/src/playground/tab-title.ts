@@ -61,9 +61,11 @@ export function useTabTitle(route: RouteLocationNormalizedLoaded): void {
     const name =
       route.name === 'library'
         ? t('pg.history')
-        : (videoPage.value && video.title) ||
-          (chat.value && panes[0]!.session.title) ||
-          t('nav.playground')
+        : route.name === 'images'
+          ? t('pg.historyImages')
+          : (videoPage.value && video.title) ||
+            (chat.value && panes[0]!.session.title) ||
+            t('nav.playground')
     return `${name} | AIStudio2API`
   })
 
