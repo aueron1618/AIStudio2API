@@ -470,6 +470,7 @@ func (service *trackedService) ApplyHotConfig(cfg config.Config) {
 			BuildNativeNonstream:   cfg.BuildNativeNonstream,
 			BuildChatProtocol:      cfg.BuildChatProtocol,
 			YouTubeLinks:           cfg.YouTubeLinks,
+			YouTubeLinksAgentic:    cfg.YouTubeLinksProcessing == config.YouTubeLinksProcessingAgentic,
 			DiscoverHiddenModels:   cfg.DiscoverHiddenModels,
 			StripThoughtSignatures: cfg.StripThoughtSignatures,
 			ContinuationRewrite:    cfg.ContinuationRewrite,
@@ -2991,6 +2992,7 @@ type generateAttempt struct {
 	err              error
 	cancel           context.CancelFunc
 	stopFirstEvent   func()
+	answering        atomic.Bool
 	done             chan struct{}
 	// serving 是正在生成回答的账户租约，续写轮换账户后为新账户的租约
 	serving atomic.Pointer[aistudio.AccountLease]
@@ -3700,6 +3702,11 @@ func (service *trackedService) runAttempt(
 		service.requests.logRequestProgress(request.ID, accountLabel, "WARN", "请求准备等待", "waited", waited, "current_step", current, "model", modelID)
 	})
 	ctx = aistudio.ContextWithStreamActivityObserver(ctx, attempt.activity.observe)
+	ctx = aistudio.ContextWithUpstreamEventObserver(ctx, func() {
+		if !attempt.answering.Swap(true) && attempt.stopFirstEvent != nil {
+			attempt.stopFirstEvent()
+		}
+	})
 	ctx = aistudio.ContextWithRegenerationObserver(ctx, func(regenerated int, reason string) {
 		service.requests.logRequestProgress(request.ID, accountLabel, "WARN", "重新生成", "attempt", regenerated, "model", modelID, "reason", reason)
 	})

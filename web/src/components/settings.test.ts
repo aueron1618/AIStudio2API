@@ -95,6 +95,7 @@ const config: ServiceConfig = {
   thinking_guard: false,
   user_message_rewrite: 'off',
   youtube_links: false,
+  youtube_links_processing: 'default',
   search_model_aliases: false,
   discover_hidden_models: false,
   google_search: false,

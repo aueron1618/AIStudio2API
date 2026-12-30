@@ -155,9 +155,9 @@ type goWAARuntime struct {
 	mainShown     chan struct{}
 	// settled 在页面就绪后关闭，前端模块补载与统计脚本等它关闭后再请求
 	settled chan struct{}
-	// loggingExtension 保存 GetLoggingContext 返回后立即发布的 X-Goog-Ext-519733851-Bin
+	// logging keeps the page context and its encoded header in one snapshot.
 	// loggingExtensionAt 记录发布时刻（UnixNano），供画廊按传播延迟（100 ms）判定是否携带
-	loggingExtension   atomic.Pointer[string]
+	logging            atomic.Pointer[pageLogging]
 	loggingExtensionAt atomic.Int64
 	// startupDone 在启动请求全部返回后关闭；preferencesReady 在 GetUserPreferences 写入 preferences 后关闭
 	// tokenReady 在 GenerateAccessToken 写入 accessToken、tokenStatus 与 tokenAt 后关闭；cookieBarDone 在 2a.json 结束后关闭
@@ -813,7 +813,7 @@ func (runtime *goWAARuntime) scheduleIncidents(at time.Time, apiKey string, visi
 		}
 		runtime.scheduleIncidents(at.Add(incidentsPollInterval), apiKey, visitID, extension)
 		runtime.vmMu.Unlock()
-		runtime.sendPageRPCs(ctx, apiKey, visitID, extension, []pageRPC{incidentsRPC})
+		runtime.sendPageRPCs(ctx, apiKey, visitID, runtime.currentLoggingExtension(), []pageRPC{incidentsRPC})
 	})
 }
 
@@ -1163,7 +1163,6 @@ func pageRuntime(options camoufoxnative.Options, client *http.Client, session *s
 		client:    client,
 		session:   session,
 		pageCache: cache,
-		pointer:   waa.NewPointer(),
 		rhythm:    account,
 		mainShown: make(chan struct{}),
 		requests:  make(map[*pageResponseBody]struct{}),
@@ -1172,13 +1171,16 @@ func pageRuntime(options camoufoxnative.Options, client *http.Client, session *s
 	runtime.ctx, runtime.cancel = context.WithCancel(context.Background())
 	session.pages.Add(1)
 	runtime.profile, runtime.userAgent, runtime.acceptLanguage = profileFromFingerprint(fingerprint)
+	var pointer camoufoxnative.PointerStyle
 	if options.StorageStatePath != "" {
 		if accountProfile, err := camoufoxnative.AccountProfileConfig(options); err == nil {
 			runtime.profile.ColorScheme = accountProfile.ColorScheme
 			runtime.profile.FrameRate = accountProfile.FrameRate
 			runtime.profile.HistoryLength = accountProfile.HistoryLength
+			pointer = accountProfile.Pointer
 		}
 	}
+	runtime.pointer = waa.NewPointer(pointer.Landing(), runtime.profile.FrameRate)
 	pagePath := "/prompts/new_chat"
 	if options.AuthUser > 0 {
 		pagePath = fmt.Sprintf("/u/%d/prompts/new_chat", options.AuthUser)
@@ -1302,10 +1304,36 @@ func (runtime *goWAARuntime) rpcHeaders(apiKey string) (http.Header, error) {
 	return headers, nil
 }
 
+type pageLogging struct {
+	body      []byte
+	extension string
+}
+
+func newPageLogging(body []byte) (*pageLogging, error) {
+	encoded, err := encodeJSPBFields(body)
+	if err != nil {
+		return nil, fmt.Errorf("编码官网日志上下文: %w", err)
+	}
+	return &pageLogging{body: body, extension: base64.StdEncoding.EncodeToString(encoded)}, nil
+}
+
+func (runtime *goWAARuntime) updateLogging(transform func([]byte) []byte) {
+	for current := runtime.logging.Load(); current != nil; current = runtime.logging.Load() {
+		body := transform(current.body)
+		if body == nil {
+			return
+		}
+		next, err := newPageLogging(body)
+		if err != nil || runtime.logging.CompareAndSwap(current, next) {
+			return
+		}
+	}
+}
+
 // currentLoggingExtension 返回本页 GetLoggingContext 响应后已发布的 X-Goog-Ext-519733851-Bin，尚未返回时为空
 func (runtime *goWAARuntime) currentLoggingExtension() string {
-	if value := runtime.loggingExtension.Load(); value != nil {
-		return *value
+	if value := runtime.logging.Load(); value != nil {
+		return value.extension
 	}
 	return ""
 }
@@ -1331,14 +1359,14 @@ func (runtime *goWAARuntime) loggingContextHeader(ctx context.Context, apiKey st
 	if response.StatusCode != http.StatusOK {
 		return "", nil, DecodeRPCError("GetLoggingContext", response.StatusCode, body)
 	}
-	encoded, err := encodeJSPBFields(body)
+	logging, err := newPageLogging(body)
 	if err != nil {
-		return "", nil, fmt.Errorf("编码官网日志上下文: %w", err)
+		return "", nil, err
 	}
-	extension := base64.StdEncoding.EncodeToString(encoded)
+	extension := logging.extension
 	now := time.Now()
 	runtime.loggingExtensionAt.Store(now.UnixNano())
-	runtime.loggingExtension.Store(&extension)
+	runtime.logging.Store(logging)
 	record := loggingContextRecord(body, now)
 	runtime.storage.updateAsync(func(items map[string]string) bool {
 		if items[loggingContextStorageKey] == record {
@@ -2093,7 +2121,11 @@ func (runtime *goWAARuntime) newChat(opened, confirmed time.Time) {
 
 // PageCatalog 返回页面载入时 GetLoggingContext、GetAiStudioBenefitTier 与 ListModels 的响应正文
 func (runtime *goWAARuntime) PageCatalog() camoufoxnative.PageCatalog {
-	return runtime.pageCatalog
+	catalog := runtime.pageCatalog
+	if logging := runtime.logging.Load(); logging != nil {
+		catalog.Logging = logging.body
+	}
+	return catalog
 }
 
 // PageModel 返回页面当前选中的模型短名（不含 models/ 前缀）
@@ -2132,7 +2164,11 @@ func (runtime *goWAARuntime) ProtocolHeaders(ctx context.Context) (http.Header, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return runtime.headers.Clone(), nil
+	headers := runtime.headers.Clone()
+	if extension := runtime.currentLoggingExtension(); extension != "" {
+		headers.Set("x-goog-ext-519733851-bin", extension)
+	}
+	return headers, nil
 }
 
 // SendProtected 以官网页面 XHR 的 Firefox 请求形状流式发送受保护请求

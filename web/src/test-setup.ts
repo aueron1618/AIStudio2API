@@ -7,6 +7,8 @@ vi.stubGlobal('window', {
   location: new URL('https://example.test/'),
   addEventListener: vi.fn(),
   removeEventListener: vi.fn(),
+  setTimeout: vi.fn(() => 0),
+  clearTimeout: vi.fn(),
 })
 beforeEach(() => {
   vi.stubGlobal('document', {
@@ -23,7 +25,11 @@ beforeEach(() => {
       disconnect() {}
     },
   )
-  vi.stubGlobal('window', { location: new URL('https://example.test/') })
+  vi.stubGlobal('window', {
+    location: new URL('https://example.test/'),
+    setTimeout: vi.fn(() => 0),
+    clearTimeout: vi.fn(),
+  })
   vi.stubGlobal(
     'requestAnimationFrame',
     vi.fn(() => 1),

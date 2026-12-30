@@ -384,8 +384,8 @@ jobs:
   docker:
     if: >-
       ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
-          needs.release.result == 'success' && needs.build-linux.result == 'success' }}
-    needs: [release, build-linux]
+          needs.build-linux.result == 'success' }}
+    needs: build-linux
     strategy:
       fail-fast: false
       matrix:

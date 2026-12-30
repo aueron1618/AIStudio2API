@@ -33,6 +33,7 @@ vi.mock('@/i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 
 vi.mock('@/console', () => ({
   useConsole: () => ({
+    loading: { config: false },
     closeNotice: vi.fn(),
     showNotice: vi.fn(),
     models: {
@@ -339,7 +340,11 @@ describe('fixed public channel URLs', () => {
   )
 
   it('uses one configured key and the Build endpoint for Build-only Live models', () => {
-    vi.stubGlobal('window', { location: { href: 'https://example.test/' } })
+    vi.stubGlobal('window', {
+      location: { href: 'https://example.test/' },
+      setTimeout: vi.fn(() => 0),
+      clearTimeout: vi.fn(),
+    })
     vi.stubGlobal(
       'WebSocket',
       class {

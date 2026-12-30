@@ -422,8 +422,7 @@ const bodyParts = computed(() =>
       <span v-if="request.first_event_ms !== undefined" class="log-field"
         ><span class="log-field-key" :title="labels.firstToken.title">{{
           labels.firstToken.text
-        }}</span
-        >&nbsp;{{ seconds(request.first_event_ms / 1000, 1) }}</span
+        }}</span>&nbsp;{{ seconds(request.first_event_ms / 1000, 1) }}</span
       >
     </div>
     <UiCollapse class="log-op-row log-op-detail" :open="open">

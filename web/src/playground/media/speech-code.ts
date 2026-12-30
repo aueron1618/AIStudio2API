@@ -413,6 +413,7 @@ with client.audio.speech.with_streaming_response.create(
     model="${input.model}",
     voice="${openAI.voice}",
     input="""${pyTriple(openAI.input)}""",${instructions}${responseFormat}
+    extra_body={"temperature": ${input.temperature}},
 ) as response:
     response.stream_to_file("speech.${format}")
 print("Audio has been saved to speech.${format}.")
@@ -439,6 +440,8 @@ const response = await client.audio.speech.create({
   model: '${input.model}',
   voice: '${openAI.voice}',
   input: \`${tsTemplate(openAI.input)}\`,${instructions}${responseFormat}
+  // @ts-expect-error temperature is not in the SDK types
+  temperature: ${input.temperature},
 });
 
 await writeFile('speech.${format}', Buffer.from(await response.arrayBuffer()));

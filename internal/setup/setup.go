@@ -76,7 +76,7 @@ type accountTarget interface {
 
 // Run 执行本机 Chrome 导入、文件导入或隔离登录，结果写入本机账户目录或远程实例
 // 上传到远程实例的账户若含 Chrome OAuth 材料，则留在前台持续续签
-func Run(ctx context.Context, cfg config.Config, args []string) error {
+func Run(ctx context.Context, cfg config.Config, args []string, systemProxy func() string) error {
 	camoufoxnative.ConfigureSource(cfg.CamoufoxPath, cfg.CamoufoxVersion)
 	options, err := parseSetupFlags(args, cfg)
 	if err != nil {
@@ -90,7 +90,11 @@ func Run(ctx context.Context, cfg config.Config, args []string) error {
 		if err != nil {
 			return err
 		}
-		return renewRemote(ctx, renewals, i18n.Stdout, pushTo(client))
+		return renewRemote(ctx, renewals, i18n.Stdout, pushTo(client, systemProxy))
+	}
+	configuredProxy := options.egress
+	if options.egress == "" {
+		options.egress = systemProxy()
 	}
 	input := bufio.NewReader(os.Stdin)
 	var target accountTarget
@@ -102,7 +106,7 @@ func Run(ctx context.Context, cfg config.Config, args []string) error {
 				return err
 			}
 		}
-		remote = &remoteTarget{client: client, origin: options.remote, token: token, proxy: options.egress}
+		remote = &remoteTarget{client: client, origin: options.remote, token: token, proxy: configuredProxy}
 		target = remote
 	} else {
 		if err := validateSetupRoot(cfg.AuthStates); err != nil {
@@ -120,7 +124,7 @@ func Run(ctx context.Context, cfg config.Config, args []string) error {
 	if err := saveRenewals(remote.renewals); err != nil || importErr != nil {
 		return errors.Join(importErr, err)
 	}
-	return renewRemote(ctx, remote.renewals, i18n.Stdout, pushTo(client))
+	return renewRemote(ctx, remote.renewals, i18n.Stdout, pushTo(client, systemProxy))
 }
 
 func importAccounts(ctx context.Context, cfg config.Config, target accountTarget, options setupOptions, input io.Reader) error {
@@ -263,16 +267,16 @@ func readPairingToken(input *bufio.Reader, output io.Writer) (string, error) {
 	return token, nil
 }
 
-// remoteOrigin 校验远程实例地址只含协议、主机与反向代理的子目录，不以 / 结尾，非本机地址必须使用 HTTPS
+// remoteOrigin 校验远程实例地址，只有本机和私有 IP 地址允许使用 HTTP
 func remoteOrigin(raw string) (string, error) {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", fmt.Errorf("--remote 必须是远程实例的 origin，例如 https://example.com")
 	}
 	ip := net.ParseIP(parsed.Hostname())
-	loopback := strings.EqualFold(parsed.Hostname(), "localhost") || ip != nil && ip.IsLoopback()
-	if parsed.Scheme != "https" && (parsed.Scheme != "http" || !loopback) {
-		return "", fmt.Errorf("--remote 必须使用 HTTPS；只有本机地址可以使用 HTTP")
+	local := strings.EqualFold(parsed.Hostname(), "localhost") || ip != nil && (ip.IsLoopback() || ip.IsPrivate())
+	if parsed.Scheme != "https" && (parsed.Scheme != "http" || !local) {
+		return "", fmt.Errorf("--remote 必须使用 HTTPS；只有本机与局域网地址可以使用 HTTP")
 	}
 	return parsed.Scheme + "://" + parsed.Host + strings.TrimRight(parsed.EscapedPath(), "/"), nil
 }

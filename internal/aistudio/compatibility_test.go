@@ -205,7 +205,7 @@ func TestAttachYouTubeMediaPreservesText(t *testing.T) {
 			{Text: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
 		},
 	}
-	attached := attachYouTubeMedia(content)
+	attached := attachYouTubeMedia(content, false)
 	if len(attached.Parts) != 2 {
 		t.Fatalf("expected 2 parts (1 text + 1 external media), got %d: %#v", len(attached.Parts), attached.Parts)
 	}
@@ -216,7 +216,7 @@ func TestAttachYouTubeMediaPreservesText(t *testing.T) {
 		t.Fatalf("expected external media part")
 	}
 	for _, text := range []string{"  https://example.com/article  ", "  https://youtube.com/playlist?list=abc  "} {
-		got := attachYouTubeMedia(Content{Role: RoleUser, Parts: []Part{{Text: text}}})
+		got := attachYouTubeMedia(Content{Role: RoleUser, Parts: []Part{{Text: text}}}, false)
 		if len(got.Parts) != 1 || got.Parts[0].Text != text {
 			t.Errorf("ordinary text changed: %#v", got)
 		}
@@ -232,7 +232,7 @@ func TestAttachYouTubeMediaVideoIDs(t *testing.T) {
 		{"Template: https://www.youtube.com/watch?v=VIDEO_ID", "", "Template: https://www.youtube.com/watch?v=VIDEO_ID"},
 		{"See https://youtu.be/abc", "", "See https://youtu.be/abc"},
 	} {
-		got := attachYouTubeMedia(Content{Role: RoleUser, Parts: []Part{{Text: test.text}}})
+		got := attachYouTubeMedia(Content{Role: RoleUser, Parts: []Part{{Text: test.text}}}, false)
 		var media, rest string
 		for _, part := range got.Parts {
 			if part.ExternalMedia != nil {

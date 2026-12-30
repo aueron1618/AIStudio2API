@@ -40,7 +40,24 @@ type upstreamCallContextKey struct{}
 
 type upstreamCallObserver func(accountLabel, model, channel string, search bool, parameters *UpstreamGenerationParameters) func(state string, rateLimited bool)
 
-// ContextWithUpstreamCallObserver 记录每次实际发往上游的生成调用和发送参数，返回在调用结束时写入终态与是否 429 的结算函数
+type upstreamEventContextKey struct{}
+
+// ContextWithUpstreamEventObserver 注册收到上游语义事件的回调，不输出给客户端的思考与工具步骤同样触发，回调会被多次调用
+func ContextWithUpstreamEventObserver(ctx context.Context, observer func()) context.Context {
+	return context.WithValue(ctx, upstreamEventContextKey{}, observer)
+}
+
+// reportUpstreamEvent 通知收到上游语义事件，并在 MCP 工具被调用或 agent 后台任务输出时记下请求不能再次发送
+func reportUpstreamEvent(ctx context.Context, event Event, agent bool) {
+	if agent || !serverToolReplayable(event) {
+		generationState(ctx).unrepeatable.Store(true)
+	}
+	if observer, ok := ctx.Value(upstreamEventContextKey{}).(func()); ok {
+		observer()
+	}
+}
+
+// ContextWithUpstreamCallObserver records upstream calls and their prepared parameters.
 func ContextWithUpstreamCallObserver(ctx context.Context, observer upstreamCallObserver) context.Context {
 	return context.WithValue(ctx, upstreamCallContextKey{}, observer)
 }

@@ -348,6 +348,8 @@ func TestLoginAccountPreservesNativeRenewalMaterial(t *testing.T) {
 				return aistudio.IsolatedLoginResult{Email: email, StorageState: next}, nil
 			})
 			_, err = admin.LoginAccount(ctx, created.ID, nil)
+			// Join background verification before reopening runtime-state.json on Windows.
+			admin.cancelTransition(created.ID)
 			storedAccount.ConfigPath = configPath
 			if (err != nil) != test.wantError || calls != 1 || test.canceled && !errors.Is(err, context.Canceled) {
 				t.Fatalf("relogin calls=%d error=%v", calls, err)

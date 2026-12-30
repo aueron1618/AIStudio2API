@@ -18,9 +18,6 @@ import (
 
 var errStopSequenceMatched = errors.New("stop sequence matched")
 
-// regenerations 是上游以函数调用格式错误、意外的工具调用或响应格式异常结束、流中断或流尾 5xx 错误且客户端没有收到内容时重新生成的次数上限
-const regenerations = 3
-
 type tokenCountResult struct {
 	count TokenCount
 	err   error
@@ -698,44 +695,63 @@ func applySpeechTranscript(contents []Content, model Model, speech *SpeechConfig
 	if model.Capabilities["speech_metadata"] {
 		return SplitSpeakerSegments(contents, speech, model)
 	}
-	result := foldSpeechMetadata(contents)
-	for contentIndex, content := range result {
-		parts := append([]Part(nil), content.Parts...)
-		for partIndex, part := range parts {
-			text := strings.TrimSpace(part.Text)
-			if text == "" || strings.HasPrefix(text, "## Transcript:") {
-				continue
-			}
-			parts[partIndex].Text = "## Transcript:\n" + text
-			result[contentIndex].Parts = parts
-			return result, speech
-		}
-	}
-	return result, speech
+	return foldSpeechMetadata(contents, speech), speech
 }
 
 // foldSpeechMetadata 将分段说话人与风格拼回台词文本，供不支持 speech_metadata 的 TTS 模型使用
-func foldSpeechMetadata(contents []Content) []Content {
-	result := append([]Content(nil), contents...)
-	for contentIndex, content := range result {
-		if !slices.ContainsFunc(content.Parts, func(part Part) bool { return part.SpeechMetadata != nil }) {
+func foldSpeechMetadata(contents []Content, speech *SpeechConfig) []Content {
+	result := slices.Clone(contents)
+	var styles []string
+	var script *Part
+	for index, content := range result {
+		var lines []string
+		parts := []Part{{}}
+		for _, part := range content.Parts {
+			text, metadata := strings.TrimSpace(part.Text), part.SpeechMetadata
+			switch {
+			case text == "":
+				parts = append(parts, part)
+				continue
+			case metadata == nil:
+			case metadata.Speaker != "" && metadata.Style != "":
+				text = metadata.Speaker + ": [" + metadata.Style + "] " + text
+			case metadata.Speaker != "":
+				text = metadata.Speaker + ": " + text
+			case metadata.Style != "" && !slices.Contains(styles, metadata.Style):
+				styles = append(styles, metadata.Style)
+			}
+			lines = append(lines, text)
+		}
+		if len(lines) == 0 {
 			continue
 		}
-		parts := append([]Part(nil), content.Parts...)
-		for index, part := range parts {
-			if part.SpeechMetadata == nil {
-				continue
-			}
-			if part.SpeechMetadata.Speaker != "" {
-				part.Text = part.SpeechMetadata.Speaker + ": " + part.Text
-			}
-			if part.SpeechMetadata.Style != "" {
-				part.Text = part.SpeechMetadata.Style + "\n\n" + part.Text
-			}
-			part.SpeechMetadata = nil
-			parts[index] = part
+		parts[0].Text = strings.Join(lines, "\n")
+		result[index].Parts = parts
+		if script == nil {
+			script = &parts[0]
 		}
-		result[contentIndex].Parts = parts
+	}
+	if script == nil {
+		return result
+	}
+	directions, heading, transcript := cutTranscript(script.Text)
+	if strings.TrimSpace(transcript) == "" {
+		directions, heading, transcript = "", "", script.Text
+	}
+	if len(speech.Speakers) > 0 {
+		names := newSpeechScript(result, speech.Speakers, 0)
+		if heading == "" {
+			start := names.transcriptStart(transcript)
+			directions, transcript = transcript[:start], transcript[start:]
+		}
+		transcript = names.inlineDirections(transcript)
+	}
+	if heading == "" && !strings.Contains(transcript, "## Transcript:") {
+		heading = "## Transcript:\n"
+	}
+	script.Text = directions + heading + transcript
+	if len(styles) > 0 {
+		script.Text = strings.Join(styles, "\n") + "\n\n" + script.Text
 	}
 	return result
 }
@@ -786,6 +802,8 @@ func validateGenerateEntry(request GenerateRequest, entry modelEntry) error {
 }
 
 func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan Event, error) {
+	state := generationState(ctx)
+	ctx = ContextWithGenerationState(ctx, state, request.Tools)
 	lease, leased := AccountLeaseFromContext(ctx)
 	build := leased && lease.Channel() == ChannelBuild
 	var entry modelEntry
@@ -906,6 +924,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		accountCtx, request.AccountID, wireRequest.AccountID = next, accountID, accountID
 	}
 	sendRequest := func() (*RPCResponse, func(io.Reader, func(Event) error) error, error) {
+		state.Restart()
 		switch {
 		case assistant:
 			return c.sendAssistant(accountCtx, wireRequest, entry)
@@ -1063,6 +1082,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				emit = antiTruncation.emitter(emit)
 			}
 			err := decodeStream(observeStreamActivity(ctx, response.Body), func(event Event) error {
+				reportUpstreamEvent(ctx, event, false)
 				turn.turnToken = cmp.Or(event.TurnToken, turn.turnToken)
 				roundUsage = cmp.Or(event.FrameUsage, roundUsage)
 				return emit(event)
@@ -1074,7 +1094,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		}
 		err := decodeResponse()
 		response.finish(err)
-		for regenerated := 0; regenerated < regenerations; regenerated++ {
+		for !state.Exhausted() {
 			// Assistant format recovery already runs inside its trajectory.
 			if assistant && (err == nil || !regenerable(ctx, err, finish, committed)) {
 				break
@@ -1092,10 +1112,18 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				}
 				emittedText = text
 			}
+			if !Resendable(ctx, err) {
+				err = NotResent(ctx, err)
+				break
+			}
+			attempt := int(state.claim())
+			if attempt == 0 {
+				break
+			}
 			if err != nil {
-				reportRegeneration(ctx, regenerated+1, err.Error())
+				reportRegeneration(ctx, attempt, err.Error())
 			} else {
-				reportRegeneration(ctx, regenerated+1, fmt.Sprintf("结束原因 %s", finish.FinishReason))
+				reportRegeneration(ctx, attempt, fmt.Sprintf("结束原因 %s", finish.FinishReason))
 			}
 			stopClose()
 			_ = response.Body.Close()

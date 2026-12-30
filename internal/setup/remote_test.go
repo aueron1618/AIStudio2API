@@ -21,7 +21,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// TestSetupRemoteOrigin 验证远程地址只接受 HTTPS 与本机 HTTP，可带反向代理的子目录
+// TestSetupRemoteOrigin 验证远程地址只接受 HTTPS 与本机、局域网的 HTTP，可带反向代理的子目录
 func TestSetupRemoteOrigin(t *testing.T) {
 	for raw, want := range map[string]string{
 		"https://example.com":       "https://example.com",
@@ -29,7 +29,10 @@ func TestSetupRemoteOrigin(t *testing.T) {
 		"http://127.0.0.1:2048":     "http://127.0.0.1:2048",
 		"http://localhost:2048":     "http://localhost:2048",
 		"http://[::1]:2048":         "http://[::1]:2048",
-		"http://192.168.1.2:2048":   "",
+		"http://192.168.1.2:2048":   "http://192.168.1.2:2048",
+		"http://10.0.0.5:2048/":     "http://10.0.0.5:2048",
+		"http://[fd00::5]:2048":     "http://[fd00::5]:2048",
+		"http://8.8.8.8:2048":       "",
 		"http://example.com":        "",
 		"https://example.com/ais/":  "https://example.com/ais",
 		"https://u:p@example.com":   "",
@@ -281,13 +284,13 @@ func TestRemoteRenewalPersistenceAndCookiePush(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 	})}
 	state := renewalState{renewal: stored[0]}
-	if err := pushRenewal(t.Context(), client, &state); err != nil || calls != 1 {
+	if err := pushRenewal(t.Context(), client, &state, state.renewal.Proxy); err != nil || calls != 1 {
 		t.Fatalf("renewal push calls=%d error=%v", calls, err)
 	}
 	refreshRemoteCookies = func(context.Context, aistudio.AuthSource, aistudio.ChromeOAuthMaterial, string) ([]aistudio.StateCookie, *aistudio.BoundSession, error) {
 		return nil, nil, context.Canceled
 	}
-	if err := pushRenewal(t.Context(), client, &state); !errors.Is(err, context.Canceled) || calls != 1 {
+	if err := pushRenewal(t.Context(), client, &state, state.renewal.Proxy); !errors.Is(err, context.Canceled) || calls != 1 {
 		t.Fatal("canceled cookie refresh still made a remote request")
 	}
 }
@@ -313,15 +316,15 @@ func TestRemoteRenewalReusesUndeliveredCookies(t *testing.T) {
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 	})}
 	state := renewalState{renewal: remoteRenewal{Origin: "https://fixture.invalid", Account: "user@example.test", Token: "renewal-fixture"}}
-	if err := pushRenewal(t.Context(), client, &state); err == nil || minted != 1 || state.cookies == nil {
+	if err := pushRenewal(t.Context(), client, &state, ""); err == nil || minted != 1 || state.cookies == nil {
 		t.Fatal("failed delivery did not retain the minted session")
 	}
 	mintedAt := state.mintedAt
-	if err := pushRenewal(t.Context(), client, &state); err == nil || minted != 1 || state.mintedAt != mintedAt {
+	if err := pushRenewal(t.Context(), client, &state, ""); err == nil || minted != 1 || state.mintedAt != mintedAt {
 		t.Fatal("retry minted a second session before the first expired")
 	}
 	state.mintedAt = time.Now().Add(-renewalInterval)
-	if err := pushRenewal(t.Context(), client, &state); err != nil || minted != 2 || pushes != 3 || state.cookies != nil {
+	if err := pushRenewal(t.Context(), client, &state, ""); err != nil || minted != 2 || pushes != 3 || state.cookies != nil {
 		t.Fatal("expired pending session was not replaced and released after delivery")
 	}
 }
@@ -346,7 +349,7 @@ func TestRemoteRenewalStopsRevokedAccounts(t *testing.T) {
 			})}
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
-			if err := renewRemote(ctx, []remoteRenewal{revoked}, io.Discard, pushTo(client)); err != nil || ctx.Err() != nil {
+			if err := renewRemote(ctx, []remoteRenewal{revoked}, io.Discard, pushTo(client, func() string { return "" })); err != nil || ctx.Err() != nil {
 				t.Fatalf("revoked renewal did not stop immediately: %v", err)
 			}
 			stored, err := readRenewals()
